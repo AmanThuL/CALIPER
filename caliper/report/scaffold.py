@@ -85,10 +85,27 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Set the repository variable CALIPER_PACKAGE_SPEC (Settings, Secrets and variables,
+      # Actions, Variables) to what pip should install. There is deliberately no default:
+      # a package name you have not verified could belong to anyone. Use a source you
+      # control, pinned:
+      #   git+https://github.com/OWNER/REPOSITORY@FULL_COMMIT_SHA
+      #   a package and exact version from your internal index
+      #   the published package and exact version, once you have checked who owns it
+      # This workflow was written by Caliper @VERSION@.
       # Installed before the checkout, so nothing in the pull request takes part in it.
       - name: Install Caliper
+        env:
+          CALIPER_PACKAGE_SPEC: ${{ vars.CALIPER_PACKAGE_SPEC }}
         run: |
-          python -m pip install "caliper-quality==@VERSION@"
+          case "$CALIPER_PACKAGE_SPEC" in
+            "" | -*)
+              echo "::error::Set the repository variable CALIPER_PACKAGE_SPEC to a pinned" \
+                "source of Caliper (see the comment in .github/workflows/caliper.yml)."
+              exit 1
+              ;;
+          esac
+          python -m pip install -- "$CALIPER_PACKAGE_SPEC"
           install-engines
 
       - uses: actions/checkout@v4

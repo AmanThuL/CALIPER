@@ -56,6 +56,49 @@ def test_workflow_installs_before_checkout_and_runs_in_shadow_mode():
     assert "flags=(--shadow)" in SCRIPTS["Gate"]
 
 
+@pytest.mark.parametrize(
+    ("spec", "installed"),
+    [
+        (None, False),
+        ("", False),
+        ("--index-url=https://example.invalid/simple", False),
+        ("git+https://example.invalid/o/r@0123abc", True),
+        ("name==1.0; echo injected", True),
+    ],
+)
+def test_install_step_needs_an_explicit_source(tmp_path: Path, spec, installed):
+    for tool in ("python", "install-engines"):
+        stub = tmp_path / "bin" / tool
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(f'#!/bin/sh\nfor a in "$@"; do echo "{tool}:$a"; done\necho {tool}\n')
+        stub.chmod(0o755)
+    environment = {"PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+    if spec is not None:
+        environment["CALIPER_PACKAGE_SPEC"] = spec
+    result = subprocess.run(
+        ["bash", "-e", "-c", SCRIPTS["Install Caliper"]],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    lines = result.stdout.splitlines()
+    if installed:
+        # The value reaches pip as one argument, never as shell text.
+        assert result.returncode == 0 and f"python:{spec}" in lines
+        assert "install-engines" in lines and "injected" not in lines
+    else:
+        assert result.returncode == 1 and "CALIPER_PACKAGE_SPEC" in result.stdout
+        assert "python" not in lines
+
+
+def test_workflow_names_no_package_to_install():
+    assert "caliper-quality" not in workflow()
+    step = next(s for s in STEPS if s.get("name") == "Install Caliper")
+    assert step["env"] == {"CALIPER_PACKAGE_SPEC": "${{ vars.CALIPER_PACKAGE_SPEC }}"}
+
+
 @pytest.mark.parametrize("name", sorted(SCRIPTS))
 def test_workflow_scripts_are_valid_bash(name):
     assert subprocess.run(["bash", "-n", "-c", SCRIPTS[name]], check=False).returncode == 0

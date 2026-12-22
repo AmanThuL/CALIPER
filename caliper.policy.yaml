@@ -1,0 +1,8 @@
+# Caliper's policy for its own repository. Only what differs from the built-in defaults.
+version: 1
+
+# Paths that hold deliberate violations: the golden repositories and the security corpus.
+# The rest of test/ is analysed like any other code.
+extend_exclude:
+  - "sample/**"
+  - "test/security/corpus/**"

@@ -334,7 +334,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     if written:
         print(
             "Commit these files in their own pull request. The workflow runs in shadow mode: "
-            "it reports and blocks nothing."
+            "it reports and blocks nothing. Set the repository variable CALIPER_PACKAGE_SPEC "
+            "to a pinned source of Caliper first."
         )
     return ExitCode.PASS
 

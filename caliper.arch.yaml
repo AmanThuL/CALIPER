@@ -1,0 +1,53 @@
+# The layering of Caliper itself, top to bottom. A file belongs to the first layer whose
+# paths match it, so the narrow entries (a renderer kept in schema/, the engine base
+# classes) come before the packages that would otherwise claim them.
+version: 1
+
+layers:
+  - name: entry
+    paths: ["caliper/cli.py", "caliper/mcp/**"]
+    may_import: [report, core, analysis, engine-api, ingest, graph, config, schema, foundation]
+  - name: report
+    paths: ["caliper/report/**", "caliper/schema/sarif.py"]
+    may_import: [core, analysis, engine-api, ingest, graph, config, schema, foundation]
+  - name: core
+    paths: ["caliper/core/**"]
+    may_import: [analysis, engine-api, ingest, graph, config, schema, foundation]
+  # What engines and the packages behind them share: the protocol and safe subprocesses.
+  - name: engine-api
+    paths: ["caliper/engines/base.py"]
+    may_import: [ingest, graph, config, schema, foundation]
+  - name: analysis
+    paths:
+      - "caliper/engines/**"
+      - "caliper/registry/**"
+      - "caliper/integrity/**"
+      - "caliper/history/**"
+    may_import: [engine-api, ingest, graph, config, schema, foundation]
+  - name: ingest
+    paths: ["caliper/ingest/**"]
+    may_import: [graph, config, schema, foundation]
+  - name: graph
+    paths: ["caliper/graph/**"]
+    may_import: [config, schema, foundation]
+  - name: config
+    paths: ["caliper/config/**"]
+    may_import: [schema, foundation]
+  - name: schema
+    paths: ["caliper/schema/**"]
+    may_import: [foundation]
+    severity: block
+  - name: foundation
+    paths: ["caliper/*.py"]
+    may_import: []
+
+forbidden:
+  - name: no-test-or-release-code-in-the-product
+    from: ["caliper/**"]
+    to: ["test/**", "build_tools/**", "sample/**"]
+
+cycles:
+  severity: review
+
+scope:
+  always_allowed: ["test/**", "tests/**", "docs/**", "*.md", "*.lock"]
