@@ -135,6 +135,7 @@ registry:
   request_timeout_s: 5
   max_workers: 8
   cache_dir: null             # null: <engine dir>/cache
+  python_env: null            # venv with the project's libraries; null: .venv or venv
   allowlist: {pypi: [], npm: []}         # never checked
   private_packages: {pypi: [], npm: []}  # e.g. "acme-*", "@acme/*"
   private_indexes: {pypi: [], npm: []}   # index URL prefixes
@@ -190,7 +191,7 @@ include_tests:
   TIR: true
   FLOC: false
   NCS: true
-  TSI: true     # `.unwrap()`-style escapes are still ignored in tests by the metric
+  TSI: false    # escape hatches in tests are not production type-safety debt
   PRV: true
 
 # Per-language threshold overrides, e.g. {python: {gm_max_loc: 800}}.

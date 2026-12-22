@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "engines": {
+    "biome": {
+      "version": "2.6.12",
+      "format": "tar",
+      "member": "package/biome",
+      "platforms": {
+        "darwin-arm64": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-darwin-arm64/-/cli-darwin-arm64-2.6.12.tgz",
+          "sha256": "0dc29a19d487997a8f7e89a16e68068713a15d4b0912b42024ae491cae13617e"
+        },
+        "darwin-x64": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-darwin-x64/-/cli-darwin-x64-2.6.12.tgz",
+          "sha256": "988ad1e9933fdda5094274349a86743640b3893f205aee4732242727fe661f89"
+        },
+        "linux-arm64": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-linux-arm64/-/cli-linux-arm64-2.6.12.tgz",
+          "sha256": "e2808fe61781b5844d3ff94ba20525cea51d72733530c541713df09d1b61b38e"
+        },
+        "linux-arm64-musl": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-linux-arm64-musl/-/cli-linux-arm64-musl-2.6.12.tgz",
+          "sha256": "0d509673ab5e7f393346d014b7c1b539a40da230833b26a5ff33141ad6fad4b0"
+        },
+        "linux-x64": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-linux-x64/-/cli-linux-x64-2.6.12.tgz",
+          "sha256": "d47b4ed592bfe7d95fb3d45c92d22b773f44bddc6ff842ec7eefeb086cd10818"
+        },
+        "linux-x64-musl": {
+          "url": "https://registry.npmjs.org/@biomejs/cli-linux-x64-musl/-/cli-linux-x64-musl-2.6.12.tgz",
+          "sha256": "ed1d27366b74e991bf224c37d7a04cfd84636a3a79184d29a2af246d6396d5c1"
+        }
+      }
+    },
+    "pmd": {
+      "version": "7.30.0",
+      "format": "zip",
+      "root": "pmd-bin-7.30.0",
+      "requires": "java",
+      "platforms": {
+        "any": {
+          "url": "https://github.com/pmd/pmd/releases/download/pmd_releases%2F7.30.0/pmd-dist-7.30.0-bin.zip",
+          "sha256": "14fbf34dbcb51e895e27c33898cd6d7e9d028b1cc22ae23a5e8b100f7538446e"
+        }
+      }
+    }
+  }
+}

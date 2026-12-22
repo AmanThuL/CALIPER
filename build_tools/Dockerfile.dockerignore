@@ -1,0 +1,9 @@
+**
+!caliper
+!config
+!engine/engines.lock.json
+!CHANGELOG.md
+!README.md
+!pyproject.toml
+!uv.lock
+**/__pycache__

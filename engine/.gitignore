@@ -1,0 +1,5 @@
+# Downloaded by `uv run install-engines`; only the lock file is versioned.
+/bin/
+/cache/
+/installed/
+/pmd-bin-*/

@@ -215,6 +215,8 @@ class RegistryPolicy(_Config):
     max_workers: PositiveInt = 8
     cache_dir: str | None = None
     """Directory of the offline Bloom filters; None selects the engine directory."""
+    python_env: str | None = None
+    """Virtual environment holding the libraries; None detects ``.venv`` or ``venv``."""
     allowlist: Ecosystems = Field(default_factory=Ecosystems)
     """Package names (globs allowed) that are never checked."""
     private_packages: Ecosystems = Field(default_factory=Ecosystems)
