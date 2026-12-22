@@ -1,0 +1,266 @@
+"""CoC, FLOC and NCS."""
+
+from __future__ import annotations
+
+import textwrap
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from caliper.core import scoring
+from caliper.core.metrics._structural import JudgedFunction, outermost
+from caliper.graph.ir import FunctionIR
+from caliper.ingest.context import AnalysisContext
+from caliper.schema.v1_1 import MetricStatus
+
+from .conftest import Change, of, run
+
+
+def nested_ifs(name: str, depth: int, tail: str = "return 0", args: str = "x") -> str:
+    """A function of cognitive complexity depth*(depth+1)/2 and nesting ``depth``."""
+    lines = [f"def {name}({args}):"]
+    lines += ["    " * (level + 1) + f"if x > {level}:" for level in range(depth)]
+    lines.append("    " * (depth + 1) + "x += 1")
+    lines.append(f"    {tail}")
+    return "\n".join(lines) + "\n"
+
+
+HOT = nested_ifs("hot", 7)  # complexity 28
+WARM = nested_ifs("warm", 6)  # complexity 21
+CALM = "def calm(x):\n    return x\n"
+
+
+def test_new_complex_function_is_reviewed(change: Change) -> None:
+    result = run(change({"a.py": CALM}, {"a.py": CALM + "\n\n" + HOT}), "CoC")
+    [finding] = of(result, "COC-001")
+    assert (finding.symbol, finding.value, finding.threshold) == ("hot", 28, 25)
+    assert finding.severity == "review"
+    assert finding.start_line == 5
+    assert finding.evidence["snippet"] == "def hot(x):"
+    assert result.values["max_cognitive"] == 28
+    total = result.values["total_loc"]
+    assert result.score == scoring.score_coc([0, 28], total)
+
+
+def test_untouched_complex_function_in_a_changed_file_is_only_information(change: Change) -> None:
+    result = run(change({"a.py": HOT + CALM}, {"a.py": HOT + CALM + "\n\ny = 1\n"}), "CoC")
+    assert not of(result, "COC-001")
+    [finding] = of(result, "COC-002")
+    assert (finding.symbol, finding.threshold, finding.severity) == ("hot", 15, "info")
+
+
+def test_elevated_new_function_is_information(change: Change) -> None:
+    result = run(change({"a.py": CALM}, {"a.py": CALM + WARM}), "CoC")
+    assert [f.rule_id for f in result.findings] == ["COC-002"]
+
+
+def test_the_limit_itself_passes(change: Change) -> None:
+    # 1+2+3+4+5+6 = 21, plus four flat `if`s = 25.
+    source = nested_ifs("edge", 6, tail="\n    ".join(["if x: x = 1"] * 4) + "\n    return 0")
+    result = run(change({"a.py": CALM}, {"a.py": source}), "CoC")
+    assert result.values["max_cognitive"] == 25
+    assert not of(result, "COC-001")
+
+
+def test_pure_deletion_inside_a_function_modifies_it(change: Change) -> None:
+    before = nested_ifs("hot", 7, tail="x += 2\n    return x")
+    after = before.replace("    x += 2\n", "")
+    ctx = change({"a.py": before + CALM}, {"a.py": after + CALM})
+    assert ctx.changed_lines("a.py") == frozenset()
+    [finding] = of(run(ctx, "CoC"), "COC-001")
+    assert "it was 28 at base" in finding.message
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda s: s.replace("def hot(x):\n", "def hot(x):\n    # why\n"),
+        lambda s: s.replace("def hot(x):\n", 'def hot(x):\n    """Explain."""\n'),
+        lambda s: s + "\n\nZ = 1\n",
+    ],
+    ids=["comment", "docstring", "elsewhere"],
+)
+def test_edits_that_do_not_touch_the_code_of_a_function(change: Change, edit) -> None:
+    result = run(change({"a.py": HOT}, {"a.py": edit(HOT)}), "CoC")
+    assert not of(result, "COC-001")
+
+
+def test_reformatting_and_moving_do_not_modify_a_function(change: Change) -> None:
+    reflowed = HOT.replace("        x += 1\n", "        x += (\n            1\n        )\n")
+    moved = change({"a.py": HOT + "\n\n" + CALM}, {"a.py": CALM + "\n\n" + HOT})
+    assert not of(run(moved, "CoC"), "COC-001")
+    # Parentheses are tokens, so this one counts.
+    assert of(run(change({"a.py": HOT}, {"a.py": reflowed}), "CoC"), "COC-001")
+    split = HOT.replace("def hot(x):", "def hot(\n    x\n):")
+    assert not of(run(change({"a.py": HOT}, {"a.py": split}), "CoC"), "COC-001")
+
+
+def test_dedenting_a_line_modifies_a_function(change: Change) -> None:
+    before = nested_ifs("hot", 7, tail="if x:\n        x = 1\n        if x:\n            x = 2")
+    after = before.replace("        if x:\n            x = 2", "    if x:\n        x = 2")
+    result = run(change({"a.py": before}, {"a.py": after}), "CoC")
+    [finding] = of(result, "COC-001")
+    assert "at base" in finding.message
+
+
+def test_deleting_the_function_after_it_does_not_modify_it(change: Change) -> None:
+    result = run(change({"a.py": HOT + "\n\n" + CALM}, {"a.py": HOT}), "CoC")
+    assert not of(result, "COC-001")
+
+
+def test_renamed_file_is_not_new_code(change: Change) -> None:
+    ctx = change({"a.py": HOT}, {"a.py": None, "b.py": HOT})
+    assert ctx.changes["b.py"].status == "renamed"
+    assert not of(run(ctx, "CoC"), "COC-001")
+
+
+def test_added_file(change: Change) -> None:
+    result = run(change({"a.py": CALM}, {"b.py": HOT}), "CoC")
+    assert [f.path for f in of(result, "COC-001")] == ["b.py"]
+
+
+def test_outer_function_reports_the_nest_once(change: Change) -> None:
+    inner = textwrap.indent(HOT, "    ")
+    source = "def outer(x):\n    if x:\n        x = 2\n" + inner + "    return hot\n"
+    result = run(change({"a.py": CALM}, {"a.py": source}), "CoC")
+    [finding] = result.findings
+    assert finding.symbol == "outer"
+    assert finding.evidence["nested"] == [{"name": "outer.hot", "cognitive": 28}]
+    assert result.values["functions"] == 1
+
+
+def test_decorator_factory_reports_the_function_that_holds_the_logic(change: Change) -> None:
+    inner = textwrap.indent(HOT, "    ")
+    source = "def factory():\n" + inner + "    return hot\n"
+    result = run(change({"a.py": CALM}, {"a.py": source}), "CoC")
+    assert [f.symbol for f in result.findings] == ["factory.hot"]
+
+
+def test_typescript_namespace_function_is_judged_by_its_members(change: Change) -> None:
+    member = """
+      function m{n}(x: number) {{
+        if (x > 0) {{ if (x > 1) {{ if (x > 2) {{ return 1; }} }} }}
+        return 0;
+      }}
+    """
+    body = "".join(textwrap.dedent(member.format(n=n)) for n in range(6))
+    source = f"export function api() {{\n{body}\n  return {{ m0 }};\n}}\n"
+    result = run(change({"a.ts": "export const a = 1;\n"}, {"a.ts": source}), "CoC")
+    assert result.values["max_cognitive"] == 6  # not 36 for the wrapper
+    assert not result.findings
+
+
+def test_typescript_complex_method(change: Change) -> None:
+    opening = "".join(f"if (x > {n}) {{ " for n in range(7))
+    source = f"export class A {{\n  run(x: number) {{\n    {opening}x++; {'}' * 7}\n  }}\n}}\n"
+    result = run(change({"a.ts": "export const a = 1;\n"}, {"a.ts": source}), "CoC")
+    assert [(f.rule_id, f.symbol) for f in result.findings] == [("COC-001", "A.run")]
+
+
+def test_full_repository_scan_gates_every_function(full) -> None:
+    result = run(full({"a.py": HOT, "b.py": CALM}), "CoC")
+    assert [f.rule_id for f in result.findings] == ["COC-001"]
+    assert result.scope == "FULL_REPO"
+
+
+def test_no_source_in_the_change_is_not_scored(change: Change) -> None:
+    ctx = change({"a.py": CALM, "README.md": "a\n"}, {"README.md": "b\n"})
+    for abbr in ("CoC", "FLOC", "NCS", "GM", "DEP"):
+        result = run(ctx, abbr)
+        assert (result.status, result.score) == (MetricStatus.NOT_APPLICABLE, None), abbr
+
+
+def test_oversized_file_is_not_scored_as_clean(change: Change) -> None:
+    big = "x = 1\n" * 400_000
+    result = run(change({"a.py": CALM}, {"b.py": big}), "CoC")
+    assert (result.status, result.score) == (MetricStatus.NOT_RUN, None)
+
+
+def test_parser_failure_is_incomplete(change: Change, monkeypatch: pytest.MonkeyPatch) -> None:
+    import caliper.graph
+
+    def broken(path: str, *_: object) -> None:
+        raise RecursionError(path)
+
+    ctx: AnalysisContext = change({"a.py": CALM}, {"a.py": HOT})
+    monkeypatch.setattr(caliper.graph, "parse_module", broken)
+    for abbr in ("CoC", "FLOC", "NCS", "GM", "MCD", "DEP", "AEI"):
+        result = run(ctx, abbr)
+        assert (result.status, result.score) == (MetricStatus.INCOMPLETE, None), abbr
+        assert [c.engine for c in result.incomplete] == ["parser"], abbr
+
+
+def long_function(name: str, lines: int) -> str:
+    return f"def {name}():\n" + "".join(f"    v{n} = {n}\n" for n in range(lines))
+
+
+def test_floc_flags_new_long_functions_only(change: Change) -> None:
+    old = long_function("old", 70)
+    head = old + long_function("fits", 60) + long_function("new", 61)
+    result = run(change({"a.py": old}, {"a.py": head}), "FLOC")
+    assert [(f.rule_id, f.symbol, f.value, f.threshold) for f in result.findings] == [
+        ("FLOC-001", "new", 61, 60)
+    ]
+    assert result.values == {"functions": 3, "max_sloc": 70, "functions_over_limit": 2}
+    assert result.score is None
+
+
+def test_floc_reports_a_long_nest_once(change: Change) -> None:
+    inner = textwrap.indent(long_function("inner", 80), "    ")
+    source = "def outer():\n" + inner + "    return inner\n"
+    result = run(change({"a.py": CALM}, {"a.py": source}), "FLOC")
+    assert [f.symbol for f in result.findings] == ["outer"]
+
+
+def test_ncs_and_policy_override(change: Change) -> None:
+    ctx = change({"a.py": CALM}, {"a.py": CALM + nested_ifs("deep", 5) + nested_ifs("ok", 4)})
+    result = run(ctx, "NCS")
+    assert [(f.rule_id, f.symbol, f.value, f.threshold) for f in result.findings] == [
+        ("NCS-001", "deep", 5, 4)
+    ]
+    assert result.values["max_depth"] == 5
+
+    policy = {
+        "caliper.policy.yaml": "languages:\n  python: {ncs_max_depth: 3}\n",
+        "a.py": CALM,
+    }
+    result = run(change(policy, {"a.py": CALM + nested_ifs("ok", 4)}), "NCS")
+    assert [f.threshold for f in result.findings] == [3]
+
+
+@st.composite
+def functions(draw: st.DrawFn, qualname: str = "f", start: int = 1, depth: int = 0):
+    """A nest of functions with line ranges inside each other, and its last line."""
+    own = draw(st.integers(0, 3))
+    found: list[FunctionIR] = []
+    inner_total = 0
+    line = start + 1
+    for index in range(draw(st.integers(0, 0 if depth > 2 else 3))):
+        nested, line = draw(functions(f"{qualname}.g{index}", line, depth + 1))
+        found += nested
+        inner_total += nested[0].cognitive
+        line += 1
+    name = qualname.rsplit(".", 1)[-1]
+    outer = FunctionIR(qualname, name, start, line, 1, own + inner_total, 0, 0, True, False, ())
+    return [outer, *found], line
+
+
+@given(st.lists(functions(), max_size=3))
+def test_every_complexity_is_attributed_exactly_once(trees) -> None:
+    judged = []
+    offset = 0
+    for index, (tree, last) in enumerate(trees):
+        for f in tree:
+            qualname = f"f{index}{f.qualname[1:]}"
+            moved = FunctionIR(
+                qualname, f.name, f.start_line + offset, f.end_line + offset,
+                1, f.cognitive, 0, 0, True, False, (),
+            )  # fmt: skip
+            judged.append(JudgedFunction(moved, True, None))
+        offset += last
+    chosen = outermost(judged, lambda o, i: o.cognitive != sum(f.cognitive for f in i))
+    names = [c.function.qualname for c, _ in chosen]
+    assert not any(a.startswith(b + ".") for a in names for b in names)
+    roots = [j.function for j in judged if "." not in j.function.qualname]
+    assert sum(c.function.cognitive for c, _ in chosen) == sum(f.cognitive for f in roots)
