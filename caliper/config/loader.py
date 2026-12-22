@@ -1,4 +1,4 @@
-"""Load configuration from the shipped defaults and from a repository Snapshot."""
+"""Load configuration from the shipped defaults and from a repository tree."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import yaml
 from pydantic import BaseModel, ValidationError
@@ -16,15 +16,24 @@ from pydantic import BaseModel, ValidationError
 from caliper.config.models import ArchContract, Languages, Policy
 from caliper.errors import ConfigError
 
-if TYPE_CHECKING:
-    from caliper.ingest.snapshot import Snapshot
-
 POLICY_PATHS = ("caliper.policy.yaml", ".caliper/policy.yaml")
 CONTRACT_PATHS = ("caliper.arch.yaml", ".caliper/arch.yaml")
 MAX_CONFIG_BYTES = 1_000_000
 
 # Mappings whose key set is defined by the shipped defaults.
 _CLOSED_MAPPINGS = frozenset({("rules",), ("engines",), ("include_tests",)})
+
+
+class ConfigSource(Protocol):
+    """A tree configuration files are read from; every ingest snapshot is one."""
+
+    def files(self) -> list[str]:
+        """POSIX paths of the files."""
+        ...
+
+    def read(self, path: str) -> bytes | None:
+        """Contents, or None when ``path`` is not a file."""
+        ...
 
 
 def data_path(name: str) -> Path:
@@ -154,7 +163,9 @@ class LoadedContract:
     digest: str
 
 
-def _find(snapshot: Snapshot, candidates: tuple[str, ...], kind: str) -> tuple[str, bytes] | None:
+def _find(
+    snapshot: ConfigSource, candidates: tuple[str, ...], kind: str
+) -> tuple[str, bytes] | None:
     present = set(snapshot.files())
     found = [c for c in candidates if c in present]
     if len(found) > 1:
@@ -175,7 +186,7 @@ def _read_file(path: Path) -> bytes:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
 
-def load_policy(snapshot: Snapshot | None = None, *, path: Path | None = None) -> LoadedPolicy:
+def load_policy(snapshot: ConfigSource | None = None, *, path: Path | None = None) -> LoadedPolicy:
     """Effective policy from an explicit file, else the snapshot, else the defaults."""
     if path is not None:
         data = _read_file(path)
@@ -189,7 +200,7 @@ def load_policy(snapshot: Snapshot | None = None, *, path: Path | None = None) -
 
 
 def load_contract(
-    snapshot: Snapshot | None = None, *, path: Path | None = None
+    snapshot: ConfigSource | None = None, *, path: Path | None = None
 ) -> LoadedContract | None:
     """Architecture contract from an explicit file or the snapshot, None if neither."""
     if path is not None:

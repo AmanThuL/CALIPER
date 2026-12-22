@@ -52,6 +52,7 @@ body{{margin:0;padding:24px;background:var(--page);color:var(--ink);
  font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}}
 main{{max-width:960px;margin:0 auto}}
 h1{{font-size:20px;margin:0}} h2{{font-size:15px;margin:0 0 2px}} h3{{font-size:13px;margin:0}}
+h1,h2{{overflow-wrap:anywhere}}
 p{{margin:0}} .sub{{color:var(--ink2);font-size:13px}}
 .badge{{display:inline-block;border:1px solid var(--axis);border-radius:10px;padding:0 8px;
  font-size:12px;color:var(--ink2)}}
@@ -72,7 +73,7 @@ svg text{{fill:var(--ink2);font-size:11px;font-variant-numeric:tabular-nums}}
 .dot{{fill:var(--series);stroke:var(--surface);stroke-width:2}}
 .hit{{fill:transparent}} g.point:hover .dot,g.point:focus .dot{{r:6}}
 .bars{{list-style:none;margin:8px 0 0;padding:0}}
-.bars li{{display:grid;grid-template-columns:minmax(0,240px) 1fr;gap:10px;align-items:center;
+.bars li{{display:grid;grid-template-columns:minmax(0,min(40%,240px)) 1fr;gap:10px;align-items:center;
  min-height:28px}} .bars .name{{text-align:right;font-size:12px;overflow-wrap:break-word}}
 .track{{display:flex;align-items:center;gap:8px;border-left:1px solid var(--axis);
  align-self:stretch;font-size:11px;color:var(--ink2);padding-right:40px}}
@@ -182,6 +183,11 @@ def _line_chart(
     return "".join(parts)
 
 
+def _breakable(name: str) -> str:
+    """Escaped, with rule codes wrapping at underscores rather than mid-word."""
+    return escape(name).replace("_", "_<wbr>")
+
+
 def _bars(rows: Sequence[tuple[str, int, str, str]]) -> str:
     """Horizontal bars of (name, count, fill class, tooltip), one baseline, value at the tip.
 
@@ -189,7 +195,7 @@ def _bars(rows: Sequence[tuple[str, int, str, str]]) -> str:
     """
     longest = max(count for _, count, _, _ in rows) or 1
     lines = "".join(
-        f'<li tabindex="0" title="{escape(tip)}"><span class="name">{escape(name)}</span>'
+        f'<li tabindex="0" title="{escape(tip)}"><span class="name">{_breakable(name)}</span>'
         f'<span class="track"><span class="bar {fill}" style="flex-basis:{100 * count / longest:.1f}%">'
         f"</span><span>{count}</span></span></li>"
         for name, count, fill, tip in rows
@@ -250,6 +256,8 @@ def _profile_card(runs: Sequence[RunRecord]) -> str:
     subtitle = f"0 to 5, higher is better, tree-wide runs. {_ADVISORY}; never affects a verdict."
     series = [(name, [r.pillars[i] for r in tree]) for i, name in enumerate(_PILLARS)]
     series.append((f"Caliper Index ({_ADVISORY})", [r.caliper_index for r in tree]))
+    if all(v is None for _, values in series for v in values):
+        return _card(title, subtitle, _empty("No tree-wide run with scores yet."))
     panels = []
     for name, values in series:
         points = [
@@ -257,14 +265,20 @@ def _profile_card(runs: Sequence[RunRecord]) -> str:
             for r, v in zip(tree, values, strict=True)
             if v is not None
         ]
-        if not points:
-            continue
-        chart = _line_chart(
-            points, width=420, height=150, top=5.0, ticks=(0, 1, 2, 3, 4, 5), unit="", label=name
+        chart = (
+            _line_chart(
+                points,
+                width=420,
+                height=150,
+                top=5.0,
+                ticks=(0, 1, 2, 3, 4, 5),
+                unit="",
+                label=name,
+            )
+            if points
+            else _empty("not measured in tree-wide runs")
         )
         panels.append(f"<div><h3>{escape(name)}</h3>{chart}</div>")
-    if not panels:
-        return _card(title, subtitle, _empty("No tree-wide run with scores yet."))
     rows = [
         [_date(r.commit_time), r.head[:10]]
         + ["–" if v is None else f"{v:.2f}" for v in (*r.pillars, r.caliper_index)]

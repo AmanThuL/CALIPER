@@ -65,7 +65,8 @@ def test_shows_trend_profile_verdicts_triggers_and_regressions() -> None:
     assert "Caliper Index (Advisory — Uncalibrated)" in html
     assert "COC-001 CODE" in html
     assert "PASS → REVIEW" in html
-    assert "P3 Security</h3>" not in html  # never scored, so no empty axis pretending to be data
+    # Never scored: said so in words, with no empty axis pretending to be data.
+    assert 'P3 Security</h3><p class="sub">not measured in tree-wide runs</p>' in html
 
 
 def test_repository_text_is_escaped() -> None:

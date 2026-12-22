@@ -71,7 +71,7 @@ def make_report() -> MakeReport:
         }
         data: dict[str, Any] = {
             "mode": Scope.PR_DIFF,
-            "repo": "/work/repo",
+            "repo": "repo",
             "base": "a" * 40,
             "head": "worktree",
             "verdict": decision.verdict,

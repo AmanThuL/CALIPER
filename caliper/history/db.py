@@ -21,6 +21,7 @@ from caliper.ingest.gitio import GitRepo
 from caliper.schema.v1_1 import MetricStatus, Report, Scope, Verdict
 
 __all__ = [
+    "DB_SCHEMA_VERSION",
     "Comparison",
     "HistoryDB",
     "MetricRow",
@@ -79,6 +80,7 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX runs_by_time ON runs (repo, mode, commit_time, id)",
     ),
 )
+DB_SCHEMA_VERSION = len(_MIGRATIONS)
 
 # Leading columns of `runs` that map one to one onto RunRecord.
 _RUN_FIELDS = (

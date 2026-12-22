@@ -7,7 +7,6 @@ textfile collector requires.
 from __future__ import annotations
 
 from collections import Counter
-from pathlib import PurePosixPath
 
 from caliper.schema.v1_1 import Report, Verdict
 
@@ -24,7 +23,7 @@ def _number(value: float) -> str:
 
 
 def render_prometheus(report: Report) -> str:
-    common = {"repo": PurePosixPath(report.repo).name, "mode": report.mode.value}
+    common = {"repo": report.repo, "mode": report.mode.value}
     lines: list[str] = []
 
     def gauge(name: str, help_text: str, samples: list[_Sample]) -> None:

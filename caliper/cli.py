@@ -19,7 +19,6 @@ from caliper.config.loader import load_policy
 from caliper.config.models import RULE_CATALOG, Policy
 from caliper.core.pipeline import analyze, analyze_scan, default_base, default_head, is_commit
 from caliper.errors import CaliperError, UsageError
-from caliper.history import db as history_db
 from caliper.history.calibration import (
     CalibrationReport,
     Correlation,
@@ -29,7 +28,7 @@ from caliper.history.calibration import (
     load_benchmark,
 )
 from caliper.history.dashboard import write_dashboard
-from caliper.history.db import HistoryDB, default_db_path, state_dir
+from caliper.history.db import DB_SCHEMA_VERSION, HistoryDB, default_db_path, state_dir
 from caliper.history.shadow import ShadowLog, default_shadow_path
 from caliper.ingest.context import (
     AnalysisContext,
@@ -295,7 +294,7 @@ def versions() -> dict[str, str | int]:
         "policy": 1,
         "architecture_contract": 1,
         "languages": 1,
-        "tracking_database": len(history_db._MIGRATIONS),
+        "tracking_database": DB_SCHEMA_VERSION,
         "registry_index": bloom.FORMAT_VERSION,
     }
 
@@ -411,7 +410,15 @@ def _cmd_shadow_label(args: argparse.Namespace) -> int:
     if args.rule not in RULE_CATALOG:
         raise UsageError(f"unknown rule id {args.rule}")
     pr = _pr_id(args.pr)
-    _shadow_log(args).label(pr, args.rule, args.label, fingerprint=args.fingerprint, path=args.path)
+    path = args.path
+    # The log is shared for calibration: it holds repository paths only.
+    if path and Path(path).is_absolute():
+        root, resolved = _repo_root(args.repo), Path(path).resolve()
+        if root is not None and resolved.is_relative_to(root):
+            path = resolved.relative_to(root).as_posix()
+        else:
+            path = resolved.name
+    _shadow_log(args).label(pr, args.rule, args.label, fingerprint=args.fingerprint, path=path)
     print(f"labelled {args.rule} on {pr} as {args.label}")
     return ExitCode.PASS
 

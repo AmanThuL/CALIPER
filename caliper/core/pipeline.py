@@ -15,6 +15,7 @@ from typing import Any
 
 from caliper.core.metrics import METRIC_PILLARS, Metric, get_metric
 from caliper.core.profile import build_profile
+from caliper.core.redact import redact_report, repository_name
 from caliper.core.verdict import decide
 from caliper.engines.base import Engine, EngineResult
 from caliper.engines.hub import EngineHub
@@ -321,9 +322,9 @@ def _assemble(
         ctx.add_note(
             "METRICS_RESTRICTED", f"the verdict covers only these metrics: {', '.join(ran)}"
         )
-    return Report(
+    report = Report(
         mode=ctx.mode,
-        repo=str(ctx.repo),
+        repo=repository_name(ctx.repo),
         base=ctx.base.label if ctx.base is not None else None,
         head=ctx.head.label,
         verdict=decision.verdict,
@@ -338,6 +339,7 @@ def _assemble(
         coverage=coverage,
         config=ctx.config,
     )
+    return redact_report(report, ctx.repo)
 
 
 def is_commit(git: GitRepo, ref: str) -> bool:

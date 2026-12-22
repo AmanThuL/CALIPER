@@ -38,6 +38,7 @@ from caliper.core.pipeline import (
     default_head,
     shared_engine_factories,
 )
+from caliper.core.redact import redactor
 from caliper.engines.base import engine_home
 from caliper.errors import CaliperError, GitError, UsageError
 from caliper.ingest.context import AnalysisContext, build_pr_context
@@ -412,9 +413,10 @@ class CaliperService:
             with self._lock:
                 text, data = handler(arguments)
         except CaliperError as exc:
-            return _error(f"caliper: {exc}")
+            return _error(redactor(self.root)(f"caliper: {exc}"))
         except Exception as exc:
-            return _error(f"caliper: internal error: {type(exc).__name__}: {exc}")
+            message = f"caliper: internal error: {type(exc).__name__}: {exc}"
+            return _error(redactor(self.root)(message))
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=text)], structuredContent=data
         )

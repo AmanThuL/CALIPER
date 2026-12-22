@@ -323,3 +323,18 @@ def test_check_packages_without_any_index_is_unknown_not_safe(repo, monkeypatch,
     result = call(service, "caliper_check_packages", {"ecosystem": "npm", "names": ["left-pad"]})
     [package] = result.structuredContent["results"]
     assert package["status"] == "unknown" and not package["safe_to_use"]
+
+
+def test_no_result_names_the_machine(service, repo):
+    repo.write("app.py", "BAD = 1\n")
+    (repo.path / "sub").mkdir()
+    results = [
+        call(service, "caliper_gate_diff", {}),
+        call(service, "caliper_gate_diff", {"repo": "../elsewhere"}),
+        call(service, "caliper_gate_diff", {"base": "no-such-ref"}),
+        call(service, "caliper_gate_diff", {"repo": "missing"}),
+    ]
+    for result in results:
+        sent = result.model_dump_json()
+        assert str(repo.path.parent) not in sent, text_of(result)
+    assert results[0].structuredContent["repo"] == repo.path.name
