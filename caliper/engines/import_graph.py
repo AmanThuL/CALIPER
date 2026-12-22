@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 from caliper._version import __version__
 from caliper.engines.base import EngineResult
-from caliper.graph.imports import _NODE_BUILTINS, build_import_graph
+from caliper.graph.imports import NODE_BUILTINS, build_import_graph
 from caliper.graph.ir import ImportGraph, ImportIR, ModuleIR
 from caliper.graph.scc import Cycle, CycleDelta, compare_cycles
 from caliper.ingest.context import AnalysisContext
@@ -149,7 +149,7 @@ def _with_builtins(graph: ImportGraph, load: Callable[[str], ModuleIR | None]) -
             continue
         for item in module.imports:
             name = item.module.removeprefix("node:").split("/")[0]
-            if item.module.startswith("node:") or name in _NODE_BUILTINS:
+            if item.module.startswith("node:") or name in NODE_BUILTINS:
                 found.setdefault(name, []).append((path, item))
     for name, uses in found.items():
         graph.external[name] = sorted(

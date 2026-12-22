@@ -13,7 +13,6 @@ IIFE wrappers are transparent: their contents are reported individually.
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from functools import cache
 
@@ -634,26 +633,21 @@ def analyze(tree: Tree, source: bytes, grammar: str) -> Parts:
     for node, _ in syntax.ordered(found, "node"):
         extractor.visit(node)
 
-    scores = cognitive.measure(root, grammar)
+    reported = {syntax.span(record.node) for record in extractor.functions}
+    scores = cognitive.measure(root, grammar, reported)
     functions: list[FunctionIR] = []
     for record in extractor.functions:
         node = record.node
         score = scores.get(syntax.span(node), cognitive.Complexity(0, 0))
         if record.anonymous and score.cognitive == 0:
             continue
-        body = node.child_by_field_name("body")
-        sloc = 0
-        if body is not None:
-            sloc = bisect_right(ordered_lines, syntax.end_line(body)) - bisect_left(
-                ordered_lines, syntax.start_line(body)
-            )
         functions.append(
             FunctionIR(
                 ".".join(record.chain),
                 record.name,
                 record.first_line,
                 syntax.end_line(node),
-                sloc,
+                syntax.body_sloc(node, ordered_lines),
                 score.cognitive,
                 score.nesting,
                 _parameter_count(node),

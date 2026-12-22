@@ -49,7 +49,7 @@ _EMITTED = {
     ".mjs": (".mts", ".d.mts"),
     ".cjs": (".cts", ".d.cts"),
 }
-_NODE_BUILTINS = frozenset(
+NODE_BUILTINS = frozenset(
     {
         "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
         "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http",
@@ -234,33 +234,40 @@ class _PythonResolver:
             return found, self.directory_of(found)
         return None, directory if directory in self.directories else None
 
+    def locate(self, item: ImportIR, importer: str) -> tuple[str | None, str | None, str | None]:
+        """(file, package directory, external name) for the module an import names."""
+        if item.level:
+            return (*self.relative(item, importer), None)
+        found, directory = self.absolute(item.module, importer)
+        if found is not None:
+            return found, directory, None
+        top = item.module.split(".")[0]
+        if directory is None:
+            # Unresolved inside a local package is not a third-party name.
+            return None, None, None if self.absolute(top, importer)[0] else top
+        if item.module in sys.stdlib_module_names or self.is_loose_folder(directory, item):
+            return None, None, top
+        return None, directory, None
+
     def resolve(self, item: ImportIR, importer: str) -> tuple[list[str], str | None]:
         """Target files and, when the import is not local, its top-level external name."""
-        if item.level:
-            found, directory = self.relative(item, importer)
-        else:
-            found, directory = self.absolute(item.module, importer)
-            if found is None:
-                top = item.module.split(".")[0]
-                if directory is None:
-                    # Unresolved inside a local package is not a third-party name.
-                    return [], None if self.absolute(top, importer)[0] else top
-                if item.module in sys.stdlib_module_names or self.is_loose_folder(directory, item):
-                    return [], top
+        found, directory, outside = self.locate(item, importer)
+        if outside:
+            return [], outside
         if not item.names:
             return [found] if found else [], None
-        targets: list[str] = []
-        for name in item.names:
-            submodule = None
-            if directory is not None and name != "*":
-                stem = f"{directory}/{name}" if directory else name
-                submodule = self.at(stem)
-                if submodule is None and stem in self.directories:
-                    continue
-            target = submodule or found
-            if target is not None:
-                targets.append(target)
-        return targets, None
+        targets = (self.taken(name, found, directory) for name in item.names)
+        return [target for target in targets if target is not None], None
+
+    def taken(self, name: str, found: str | None, directory: str | None) -> str | None:
+        """The file that ``name`` comes from: a submodule, else the module itself."""
+        if directory is None or name == "*":
+            return found
+        stem = f"{directory}/{name}" if directory else name
+        submodule = self.at(stem)
+        if submodule is None and stem in self.directories:
+            return None
+        return submodule or found
 
 
 @dataclass
@@ -268,6 +275,47 @@ class _TsConfig:
     base_url: str | None = None
     paths: dict[str, list[str]] = field(default_factory=dict)
     paths_dir: str = ""
+
+
+def _apply_options(config: _TsConfig, options: object, directory: str) -> None:
+    if not isinstance(options, dict):
+        return
+    if isinstance(options.get("baseUrl"), str):
+        config.base_url = _join(directory, options["baseUrl"])
+    if isinstance(options.get("paths"), dict):
+        config.paths = {
+            key: [t for t in value if isinstance(t, str)]
+            for key, value in options["paths"].items()
+            if isinstance(value, list)
+        }
+        config.paths_dir = directory
+
+
+def _match_alias(specifier: str, paths: dict[str, list[str]]) -> tuple[str, str] | None:
+    """The most specific ``paths`` pattern that fits, and what its ``*`` stands for."""
+
+    def specificity(pattern: str) -> tuple[bool, int]:
+        return "*" not in pattern, len(pattern.split("*")[0])
+
+    for pattern in sorted(paths, key=specificity, reverse=True):
+        head, star, tail = pattern.partition("*")
+        if not star:
+            if specifier == pattern:
+                return pattern, ""
+        elif len(specifier) >= len(head) + len(tail) and (
+            specifier.startswith(head) and specifier.endswith(tail)
+        ):
+            return pattern, specifier[len(head) : len(specifier) - len(tail)]
+    return None
+
+
+def _package_name(specifier: str) -> str | None:
+    """The npm package a bare specifier names, if it can name one."""
+    if not specifier or specifier.startswith(("#", "~", "@/")) or ":" in specifier:
+        return None
+    parts = specifier.split("/")
+    name = "/".join(parts[:2]) if specifier.startswith("@") else parts[0]
+    return None if name in NODE_BUILTINS else name
 
 
 class _ScriptResolver:
@@ -284,42 +332,37 @@ class _ScriptResolver:
         raw = load_jsonc(data)
         directory = posixpath.dirname(path)
         config = _TsConfig()
-        extends = raw.get("extends")
-        for parent in [extends] if isinstance(extends, str) else extends or []:
-            if isinstance(parent, str) and parent.startswith("."):
-                target = _join(directory, parent)
-                inherited = self.load(target, seen) or self.load(f"{target}.json", seen)
-                if inherited:
-                    config.base_url = (
-                        inherited.base_url if inherited.base_url is not None else config.base_url
-                    )
-                    if inherited.paths:
-                        config.paths, config.paths_dir = inherited.paths, inherited.paths_dir
-        options = raw.get("compilerOptions")
-        options = options if isinstance(options, dict) else {}
-        if isinstance(options.get("baseUrl"), str):
-            config.base_url = _join(directory, options["baseUrl"])
-        if isinstance(options.get("paths"), dict):
-            config.paths = {
-                key: [t for t in value if isinstance(t, str)]
-                for key, value in options["paths"].items()
-                if isinstance(value, list)
-            }
-            config.paths_dir = directory
-        # Solution-style configs keep the aliases in the projects they reference.
-        references = raw.get("references")
-        if not config.paths and isinstance(references, list):
-            for reference in references:
-                if isinstance(reference, dict) and isinstance(reference.get("path"), str):
-                    target = _join(directory, reference["path"])
-                    child = self.load(target, seen) or self.load(
-                        _join(target, "tsconfig.json"), seen
-                    )
-                    if child and child.paths:
-                        config.paths, config.paths_dir = child.paths, child.paths_dir
-                        config.base_url = child.base_url
-                        break
+        self.inherit(config, raw.get("extends"), directory, seen)
+        _apply_options(config, raw.get("compilerOptions"), directory)
+        if not config.paths:
+            self.borrow(config, raw.get("references"), directory, seen)
         return config
+
+    def inherit(self, config: _TsConfig, extends: object, directory: str, seen: set[str]) -> None:
+        parents = [extends] if isinstance(extends, str) else extends
+        for parent in parents if isinstance(parents, list) else []:
+            if not (isinstance(parent, str) and parent.startswith(".")):
+                continue  # configs shipped in packages are not read
+            target = _join(directory, parent)
+            inherited = self.load(target, seen) or self.load(f"{target}.json", seen)
+            if inherited is None:
+                continue
+            if inherited.base_url is not None:
+                config.base_url = inherited.base_url
+            if inherited.paths:
+                config.paths, config.paths_dir = inherited.paths, inherited.paths_dir
+
+    def borrow(self, config: _TsConfig, references: object, directory: str, seen: set[str]) -> None:
+        """Solution-style configs keep the aliases in the projects they reference."""
+        for reference in references if isinstance(references, list) else []:
+            if not (isinstance(reference, dict) and isinstance(reference.get("path"), str)):
+                continue
+            target = _join(directory, reference["path"])
+            child = self.load(target, seen) or self.load(_join(target, "tsconfig.json"), seen)
+            if child and child.paths:
+                config.paths, config.paths_dir = child.paths, child.paths_dir
+                config.base_url = child.base_url
+                return
 
     def config_for(self, directory: str) -> _TsConfig | None:
         for ancestor in _ancestors(directory):
@@ -345,47 +388,86 @@ class _ScriptResolver:
         specifier = item.module.split("?")[0]
         typescript = language_of(importer) == "typescript"
         directory = posixpath.dirname(importer)
-        if specifier in (".", "..") or specifier.startswith(("./", "../", "/")):
-            if specifier.startswith("/"):
-                return [], None
+        if specifier.startswith("/"):
+            return [], None
+        if specifier in (".", "..") or specifier.startswith(("./", "../")):
             found = self.at(_join(directory, specifier), typescript)
             return [found] if found else [], None
 
         config = self.config_for(directory)
         if config is not None:
+            found, alias_only = self.aliased(specifier, config, typescript)
+            if found or alias_only:
+                return [found] if found else [], None
+        return [], _package_name(specifier)
+
+    def aliased(
+        self, specifier: str, config: _TsConfig, typescript: bool
+    ) -> tuple[str | None, bool]:
+        """The file ``paths``/``baseUrl`` give, and whether the specifier is only an alias."""
+        match = _match_alias(specifier, config.paths)
+        if match is not None:
+            pattern, middle = match
             base = config.base_url if config.base_url is not None else config.paths_dir
-
-            def specificity(pattern: str) -> tuple[bool, int]:
-                return "*" not in pattern, len(pattern.split("*")[0])
-
-            for pattern in sorted(config.paths, key=specificity, reverse=True):
-                head, star, tail = pattern.partition("*")
-                if star:
-                    fits = len(specifier) >= len(head) + len(tail)
-                    if not (fits and specifier.startswith(head) and specifier.endswith(tail)):
-                        continue
-                    middle = specifier[len(head) : len(specifier) - len(tail)]
-                elif specifier != pattern:
-                    continue
-                else:
-                    middle = ""
-                for target in config.paths[pattern]:
-                    found = self.at(_join(base, target.replace("*", middle)), typescript)
-                    if found:
-                        return [found], None
-                if pattern != "*":
-                    return [], None  # an alias that points nowhere is still not a package
-                break
-            if config.base_url is not None:
-                found = self.at(_join(config.base_url, specifier), typescript)
+            for target in config.paths[pattern]:
+                found = self.at(_join(base, target.replace("*", middle)), typescript)
                 if found:
-                    return [found], None
+                    return found, True
+            if pattern != "*":
+                return None, True  # an alias that points nowhere is still not a package
+        if config.base_url is None:
+            return None, False
+        return self.at(_join(config.base_url, specifier), typescript), False
 
-        if not specifier or specifier.startswith(("#", "~", "@/")) or ":" in specifier:
-            return [], None
-        parts = specifier.split("/")
-        name = "/".join(parts[:2]) if specifier.startswith("@") else parts[0]
-        return [], None if name in _NODE_BUILTINS else name
+
+Pair = tuple[str, str]
+Uses = dict[Pair, list[ImportIR]]
+
+
+def _collect(
+    sources: list[str],
+    load: Callable[[str], ModuleIR | None],
+    ids: dict[str, str],
+    python: _PythonResolver,
+    script: _ScriptResolver,
+) -> tuple[dict[str, list[tuple[str, ImportIR]]], Uses, Uses]:
+    """Resolve every import into external uses, runtime pairs and type-only pairs."""
+    external: dict[str, list[tuple[str, ImportIR]]] = {}
+    runtime: Uses = {}
+    typed: Uses = {}
+    for path in sources:
+        module = load(path)
+        if module is None:
+            continue
+        resolver = python if module.lang == "python" else script
+        stub = path.endswith((".pyi", ".d.ts", ".d.mts", ".d.cts"))
+        for item in module.imports:
+            targets, outside = resolver.resolve(item, path)
+            if outside:
+                external.setdefault(outside, []).append((path, item))
+            uses = typed if item.type_only or stub else runtime
+            for target in targets:
+                if target != path:
+                    uses.setdefault((ids[path], ids[target]), []).append(item)
+    return external, runtime, typed
+
+
+def _assemble(modules: dict[str, str], runtime: Uses, typed: Uses) -> ImportGraph:
+    edges: dict[str, set[str]] = {module_id: set() for module_id in sorted(modules)}
+    type_edges: dict[str, set[str]] = {}
+    edge_lines: dict[Pair, int] = {}
+    deferred: set[Pair] = set()
+    for (source, target), items in sorted(typed.items()):
+        if (source, target) not in runtime:
+            type_edges.setdefault(source, set()).add(target)
+            edge_lines[source, target] = min(i.line for i in items)
+    for (source, target), items in sorted(runtime.items()):
+        edges[source].add(target)
+        top_level = [i.line for i in items if not i.in_function]
+        edge_lines[source, target] = min(top_level or [i.line for i in items])
+        if not top_level:
+            deferred.add((source, target))
+    return ImportGraph(dict(sorted(modules.items())), edges, edge_lines, {}, type_edges, deferred)
 
 
 def build_import_graph(
@@ -404,45 +486,8 @@ def build_import_graph(
 
     modules = python.module_ids() | {path: path for path in script_files}
     ids = {path: module_id for module_id, path in modules.items()}
-    external: dict[str, list[tuple[str, ImportIR]]] = {}
-    runtime: dict[tuple[str, str], list[ImportIR]] = {}
-    typed: dict[tuple[str, str], list[ImportIR]] = {}
-    for path in sources:
-        module = load(path)
-        if module is None:
-            continue
-        resolver = python if module.lang == "python" else script
-        stub = path.endswith((".pyi", ".d.ts", ".d.mts", ".d.cts"))
-        for item in module.imports:
-            targets, outside = resolver.resolve(item, path)
-            if outside:
-                external.setdefault(outside, []).append((path, item))
-            for target in targets:
-                if target != path:
-                    pair = (ids[path], ids[target])
-                    (typed if item.type_only or stub else runtime).setdefault(pair, []).append(item)
-
-    edges: dict[str, set[str]] = {module_id: set() for module_id in sorted(modules)}
-    type_edges: dict[str, set[str]] = {}
-    edge_lines: dict[tuple[str, str], int] = {}
-    deferred: set[tuple[str, str]] = set()
-    for (source, target), items in sorted(typed.items()):
-        if (source, target) not in runtime:
-            type_edges.setdefault(source, set()).add(target)
-            edge_lines[source, target] = min(i.line for i in items)
-    for (source, target), items in sorted(runtime.items()):
-        edges[source].add(target)
-        top_level = [i.line for i in items if not i.in_function]
-        edge_lines[source, target] = min(top_level or [i.line for i in items])
-        if not top_level:
-            deferred.add((source, target))
-    for found in external.values():
-        found.sort(key=lambda pair: (pair[0], pair[1].line, pair[1].module))
-    return ImportGraph(
-        dict(sorted(modules.items())),
-        edges,
-        edge_lines,
-        dict(sorted(external.items())),
-        type_edges,
-        deferred,
-    )
+    external, runtime, typed = _collect(sources, load, ids, python, script)
+    graph = _assemble(modules, runtime, typed)
+    for name, found in sorted(external.items()):
+        graph.external[name] = sorted(found, key=lambda u: (u[0], u[1].line, u[1].module))
+    return graph

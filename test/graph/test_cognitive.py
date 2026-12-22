@@ -343,3 +343,41 @@ def test_nesting_depth_and_parameters(parse):
     f = parse(ts, "a.ts").functions[0]
     assert (f.nesting, f.params) == (2, 3)
     assert parse("const g = x => x;", "a.js").functions[0].params == 1
+
+
+_FIVE_IFS = "if (a) { if (b) { if (c) { if (d) { if (e) {} } } } }"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (f"function f(xs) {{ xs.forEach(x => {{ {_FIVE_IFS} }}); }}", {"f": 5}),
+        (f"function f(xs) {{ xs.map(function (x) {{ {_FIVE_IFS} }}); }}", {"f": 5}),
+        # An inline function continues the depth of the statements around it.
+        ("function f(xs) { if (a) { xs.forEach(x => { for (;;) {} }); } }", {"f": 2}),
+        ("function f(xs) { if (a) { run(() => run(() => { if (b) {} })); } if (c) {} }", {"f": 2}),
+        # Named nested functions are reported themselves and keep their own depth.
+        ("function f() { if (a) { const g = () => { if (b) {} }; } }", {"f": 1, "f.g": 1}),
+        ("function f() { if (a) { o.on = function () { if (b) {} }; } }", {"f": 1, "f.o.on": 1}),
+        (f"app.get('/', () => {{ xs.forEach(x => {{ {_FIVE_IFS} }}); }});", {"app.get.<callback>": 5}),
+        (f"if (z) {{ it('t', () => {{ {_FIVE_IFS} }}); }}", {"it.<callback>": 5}),
+    ],
+)  # fmt: skip
+def test_nesting_includes_inline_callbacks(parse, source, expected):
+    assert {f.qualname: f.nesting for f in parse(source, "a.ts").functions} == expected
+
+
+def test_python_lambdas_do_not_reset_the_nesting_depth(parse):
+    source = """
+    def f(xs):
+        if xs:
+            for x in xs:
+                sorted(x, key=lambda v: v if v else 0)
+                if x:
+                    pass
+
+        def g():
+            if xs:
+                pass
+    """
+    assert {f.qualname: f.nesting for f in parse(source).functions} == {"f": 3, "f.g": 1}

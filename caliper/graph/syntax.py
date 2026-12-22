@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from functools import cache
 
@@ -73,6 +74,15 @@ def end_line(node: Node) -> int:
     row, column = node.end_point
     # A node that ends with a newline stops at column 0 of the following row.
     return row if column == 0 and row > node.start_point[0] else row + 1
+
+
+def body_sloc(node: Node, ordered_code_lines: list[int]) -> int:
+    """Code lines within the ``body`` of a definition."""
+    body = node.child_by_field_name("body")
+    if body is None:
+        return 0
+    first = bisect_left(ordered_code_lines, start_line(body))
+    return bisect_right(ordered_code_lines, end_line(body)) - first
 
 
 def span(node: Node) -> tuple[int, int]:

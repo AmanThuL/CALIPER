@@ -2,53 +2,70 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 Edges = Mapping[str, Iterable[str]]
 Cycle = tuple[str, ...]
 
 
+class _Tarjan:
+    """Tarjan's algorithm with an explicit work stack instead of recursion."""
+
+    def __init__(self, edges: Edges) -> None:
+        self.graph = {node: sorted(set(targets)) for node, targets in edges.items()}
+        self.index: dict[str, int] = {}
+        self.low: dict[str, int] = {}
+        self.stack: list[str] = []
+        self.on_stack: set[str] = set()
+        self.found: list[Cycle] = []
+
+    def discover(self, node: str) -> tuple[str, Iterator[str]]:
+        self.index[node] = self.low[node] = len(self.index)
+        self.stack.append(node)
+        self.on_stack.add(node)
+        return node, iter(self.graph.get(node, ()))
+
+    def next_unvisited(self, node: str, targets: Iterator[str]) -> str | None:
+        for target in targets:
+            if target not in self.index:
+                return target
+            if target in self.on_stack:
+                self.low[node] = min(self.low[node], self.index[target])
+        return None
+
+    def close(self, node: str) -> None:
+        """Pop the component rooted at ``node``."""
+        component: list[str] = []
+        while not component or component[-1] != node:
+            component.append(self.stack.pop())
+            self.on_stack.discard(component[-1])
+        if len(component) > 1:
+            self.found.append(tuple(sorted(component)))
+
+    def search(self, root: str) -> None:
+        work = [self.discover(root)]
+        while work:
+            node, targets = work[-1]
+            child = self.next_unvisited(node, targets)
+            if child is not None:
+                work.append(self.discover(child))
+                continue
+            work.pop()
+            if self.low[node] == self.index[node]:
+                self.close(node)
+            if work:
+                parent = work[-1][0]
+                self.low[parent] = min(self.low[parent], self.low[node])
+
+
 def strongly_connected(edges: Edges) -> list[Cycle]:
     """Components of two or more nodes (iterative Tarjan); members and list are sorted."""
-    graph = {node: sorted(set(targets)) for node, targets in edges.items()}
-    index: dict[str, int] = {}
-    low: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    found: list[Cycle] = []
-    for root in sorted(graph):
-        if root in index:
-            continue
-        work = [(root, 0)]
-        while work:
-            node, position = work.pop()
-            if position == 0:
-                index[node] = low[node] = len(index)
-                stack.append(node)
-                on_stack.add(node)
-            targets = graph.get(node, [])
-            while position < len(targets):
-                target = targets[position]
-                position += 1
-                if target not in index:
-                    work.append((node, position))
-                    work.append((target, 0))
-                    break
-                if target in on_stack:
-                    low[node] = min(low[node], index[target])
-            else:
-                if low[node] == index[node]:
-                    component: list[str] = []
-                    while not component or component[-1] != node:
-                        component.append(stack.pop())
-                        on_stack.discard(component[-1])
-                    if len(component) > 1:
-                        found.append(tuple(sorted(component)))
-                if work:
-                    parent = work[-1][0]
-                    low[parent] = min(low[parent], low[node])
-    return sorted(found)
+    tarjan = _Tarjan(edges)
+    for root in sorted(tarjan.graph):
+        if root not in tarjan.index:
+            tarjan.search(root)
+    return sorted(tarjan.found)
 
 
 @dataclass(frozen=True)

@@ -8,8 +8,7 @@ its first decorator; its ``sloc`` counts code lines of the body only.
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from tree_sitter import Node, Tree
 
@@ -178,67 +177,90 @@ def _string_values(node: Node) -> tuple[list[str], bool]:
     return values, dynamic
 
 
-def module_symbols(root: Node) -> tuple[list[str], list[str] | None, bool]:
-    """Module-level names, the ``__all__`` entries if declared, and whether it is dynamic."""
-    names: set[str] = set()
-    exported: set[str] | None = None
-    dynamic = False
-    pending = list(root.named_children)
-    pending.reverse()
-    while pending:
-        node = pending.pop()
+# Statements that hold further module-level statements.
+_BLOCKS = frozenset(
+    {
+        "block",
+        "else_clause",
+        "elif_clause",
+        "except_clause",
+        "finally_clause",
+        "try_statement",
+        "with_statement",
+    }
+)
+
+
+@dataclass
+class _Symbols:
+    names: set[str] = field(default_factory=set)
+    exported: set[str] | None = None  # the ``__all__`` entries, once one is seen
+    dynamic: bool = False  # ``__all__`` has parts that are not literals
+
+    def export(self, value: Node | None) -> None:
+        values, unknown = _string_values(value) if value else ([], False)
+        self.exported = (self.exported or set()) | set(values)
+        self.dynamic = self.dynamic or unknown
+
+    def statement(self, node: Node) -> list[Node]:
+        """Record what ``node`` binds and return the statements nested in it."""
         kind = node.type
-        if kind == "decorated_definition":
-            node = node.child_by_field_name("definition") or node
-            kind = node.type
         if kind in ("function_definition", "class_definition"):
-            names.add(syntax.text(node.child_by_field_name("name")))
+            self.names.add(syntax.text(node.child_by_field_name("name")))
         elif kind == "type_alias_statement":
-            names.add(syntax.text(node.child_by_field_name("left")).split("[")[0])
-        elif kind == "if_statement":
-            if "__name__" not in syntax.text(node.child_by_field_name("condition")):
-                pending.extend(reversed(node.named_children))
-        elif kind in (
-            "block",
-            "else_clause",
-            "elif_clause",
-            "except_clause",
-            "finally_clause",
-            "try_statement",
-            "with_statement",
-        ):
-            pending.extend(reversed(node.named_children))
+            self.names.add(syntax.text(node.child_by_field_name("left")).split("[")[0])
         elif kind == "expression_statement":
             for expression in node.named_children:
-                current: Node | None = expression
-                while current is not None and current.type in (
-                    "assignment",
-                    "augmented_assignment",
-                ):
-                    left = current.child_by_field_name("left")
-                    right = current.child_by_field_name("right")
-                    if left is None:
-                        break
-                    if syntax.text(left) == "__all__":
-                        values, unknown = _string_values(right) if right else ([], False)
-                        exported = (exported or set()) | set(values)
-                        dynamic = dynamic or unknown
-                    elif left.type == "identifier":
-                        names.add(syntax.text(left))
-                    elif left.type in ("pattern_list", "tuple_pattern"):
-                        names.update(
-                            syntax.text(c) for c in left.named_children if c.type == "identifier"
-                        )
-                    current = right
-                if expression.type == "call":
-                    callee = syntax.text(expression.child_by_field_name("function"))
-                    arguments = expression.child_by_field_name("arguments")
-                    if callee in ("__all__.append", "__all__.extend") and arguments:
-                        for argument in syntax.named(arguments):
-                            values, unknown = _string_values(argument)
-                            exported = (exported or set()) | set(values)
-                            dynamic = dynamic or unknown
-    return sorted(names), None if exported is None else sorted(exported), dynamic
+                self.assignments(expression)
+                self.all_call(expression)
+        elif kind == "if_statement":
+            if "__name__" not in syntax.text(node.child_by_field_name("condition")):
+                return node.named_children
+        elif kind in _BLOCKS:
+            return node.named_children
+        return []
+
+    def assignments(self, expression: Node) -> None:
+        """Follow a chain such as ``a = b = value``."""
+        current: Node | None = expression
+        while current is not None and current.type in ("assignment", "augmented_assignment"):
+            left = current.child_by_field_name("left")
+            if left is None:
+                return
+            current = current.child_by_field_name("right")
+            self.target(left, current)
+
+    def target(self, left: Node, value: Node | None) -> None:
+        if syntax.text(left) == "__all__":
+            self.export(value)
+        elif left.type == "identifier":
+            self.names.add(syntax.text(left))
+        elif left.type in ("pattern_list", "tuple_pattern"):
+            found = (c for c in left.named_children if c.type == "identifier")
+            self.names.update(syntax.text(c) for c in found)
+
+    def all_call(self, expression: Node) -> None:
+        """``__all__.append(...)`` and ``__all__.extend(...)``."""
+        if expression.type != "call":
+            return
+        callee = syntax.text(expression.child_by_field_name("function"))
+        arguments = expression.child_by_field_name("arguments")
+        if callee in ("__all__.append", "__all__.extend") and arguments:
+            for argument in syntax.named(arguments):
+                self.export(argument)
+
+
+def module_symbols(root: Node) -> tuple[list[str], list[str] | None, bool]:
+    """Module-level names, the ``__all__`` entries if declared, and whether it is dynamic."""
+    symbols = _Symbols()
+    pending = list(reversed(root.named_children))
+    while pending:
+        node = pending.pop()
+        if node.type == "decorated_definition":
+            node = node.child_by_field_name("definition") or node
+        pending.extend(reversed(symbols.statement(node)))
+    exported = None if symbols.exported is None else sorted(symbols.exported)
+    return sorted(symbols.names), exported, symbols.dynamic
 
 
 def _is_public(definition: _Definition, exported: list[str] | None) -> bool:
@@ -253,6 +275,138 @@ def _is_public(definition: _Definition, exported: list[str] | None) -> bool:
     return all(not m.startswith("_") or (m.startswith("__") and m.endswith("__")) for m in members)
 
 
+class _Extractor:
+    """Walks the captured statements in pre-order, tracking the enclosing scopes."""
+
+    def __init__(self, source: bytes, noncode: list[tuple[int, int]]) -> None:
+        self.noncode = noncode  # comment and docstring spans
+        self.definitions: list[_Definition] = []
+        self.imports: list[ImportIR] = []
+        self.decorated: dict[int, tuple[int, tuple[str, ...]]] = {}
+        self.stack = [_Scope(end=len(source) + 1)]
+
+    def visit(self, node: Node) -> None:
+        while len(self.stack) > 1 and node.start_byte >= self.stack[-1].end:
+            self.stack.pop()
+        outer = self.stack[-1]
+        kind = node.type
+        if kind.endswith("import_statement") or kind == "import_from_statement":
+            self.imports.extend(_imports(node, outer))
+        elif kind == "decorated_definition":
+            self.decorators(node)
+        elif kind in ("function_definition", "class_definition"):
+            self.stack.append(self.definition(node, outer))
+        else:
+            self.stack.append(_block_scope(node, outer))
+
+    def decorators(self, node: Node) -> None:
+        inner = node.child_by_field_name("definition")
+        if inner is None:
+            return
+        marks = tuple(
+            syntax.text(c)[1:].strip() for c in node.named_children if c.type == "decorator"
+        )
+        self.decorated[inner.start_byte] = (syntax.start_line(node), marks)
+
+    def definition(self, node: Node, outer: _Scope) -> _Scope:
+        name = syntax.text(node.child_by_field_name("name"))
+        body = node.child_by_field_name("body")
+        doc = docstring_of(body) if body is not None else None
+        if doc is not None:
+            self.noncode.append(syntax.span(doc))
+        is_function = node.type == "function_definition"
+        first_line, marks = self.decorated.get(node.start_byte, (syntax.start_line(node), ()))
+        scope = _block_scope(node, outer)
+        scope.qualname = f"{outer.qualname}.{name}" if outer.qualname else name
+        scope.names = (*outer.names, name)
+        scope.kind = "function" if is_function else "class"
+        scope.in_function = outer.in_function or is_function
+        self.definitions.append(
+            _Definition(
+                node,
+                scope.kind,
+                scope.qualname,
+                scope.names,
+                first_line,
+                marks,
+                local=outer.in_function,
+                is_method=is_function and outer.kind == "class",
+            )
+        )
+        return scope
+
+
+def _block_scope(node: Node, outer: _Scope) -> _Scope:
+    """The scope inside ``node``: flags are inherited, and some statements add ranges."""
+    scope = _Scope(
+        end=node.end_byte,
+        qualname=outer.qualname,
+        kind=outer.kind,
+        in_function=outer.in_function,
+        type_only=outer.type_only or _inside(node.start_byte, outer.type_ranges),
+        optional=outer.optional or _inside(node.start_byte, outer.optional_ranges),
+        names=outer.names,
+        type_ranges=outer.type_ranges,
+        optional_ranges=outer.optional_ranges,
+    )
+    if node.type == "if_statement":
+        scope.type_ranges = _type_ranges(node) or scope.type_ranges
+    elif node.type == "try_statement":
+        scope.optional_ranges = _optional_ranges(node) or scope.optional_ranges
+    elif node.type == "with_statement":
+        scope.optional_ranges = _suppressed_ranges(node) or scope.optional_ranges
+    return scope
+
+
+def _public_symbols(root: Node) -> tuple[list[str], list[str] | None]:
+    """The module's public names, and the ``__all__`` that decides visibility if static."""
+    names, exported, dynamic = module_symbols(root)
+    underscored_out = [n for n in names if not n.startswith("_")]
+    if exported is None:
+        return underscored_out, None
+    if dynamic:
+        return sorted(set(exported) | set(underscored_out)), None
+    return exported, exported
+
+
+def _class_ir(definition: _Definition, exported: list[str] | None) -> ClassIR:
+    superclasses = definition.node.child_by_field_name("superclasses")
+    bases = tuple(
+        syntax.text(b)
+        for b in (syntax.named(superclasses) if superclasses else [])
+        if b.type != "keyword_argument"
+    )
+    return ClassIR(
+        definition.qualname,
+        definition.names[-1],
+        definition.first_line,
+        syntax.end_line(definition.node),
+        _is_public(definition, exported),
+        bases,
+    )
+
+
+def _function_ir(
+    definition: _Definition,
+    exported: list[str] | None,
+    sloc: int,
+    score: cognitive.Complexity,
+) -> FunctionIR:
+    return FunctionIR(
+        definition.qualname,
+        definition.names[-1],
+        definition.first_line,
+        syntax.end_line(definition.node),
+        sloc,
+        score.cognitive,
+        score.nesting,
+        _parameter_count(definition.node, definition.is_method),
+        _is_public(definition, exported),
+        definition.is_method,
+        definition.decorators,
+    )
+
+
 def analyze(tree: Tree, source: bytes) -> Parts:
     root = tree.root_node
     found = syntax.captures("python", _QUERY, root)
@@ -260,126 +414,23 @@ def analyze(tree: Tree, source: bytes) -> Parts:
     module_doc = docstring_of(root)
     if module_doc is not None:
         noncode.append(syntax.span(module_doc))
-
-    definitions: list[_Definition] = []
-    imports: list[ImportIR] = []
-    decorated: dict[int, tuple[int, tuple[str, ...]]] = {}
-    stack = [_Scope(end=len(source) + 1)]
+    extractor = _Extractor(source, noncode)
     for node, _ in syntax.ordered(found, "node"):
-        while len(stack) > 1 and node.start_byte >= stack[-1].end:
-            stack.pop()
-        outer = stack[-1]
-        kind = node.type
-        if kind.endswith("import_statement") or kind == "import_from_statement":
-            imports.extend(_imports(node, outer))
-            continue
-        if kind == "decorated_definition":
-            inner = node.child_by_field_name("definition")
-            if inner is not None:
-                marks = tuple(
-                    syntax.text(c)[1:].strip() for c in node.named_children if c.type == "decorator"
-                )
-                decorated[inner.start_byte] = (syntax.start_line(node), marks)
-            continue
-        scope = _Scope(
-            end=node.end_byte,
-            qualname=outer.qualname,
-            kind=outer.kind,
-            in_function=outer.in_function,
-            type_only=outer.type_only or _inside(node.start_byte, outer.type_ranges),
-            optional=outer.optional or _inside(node.start_byte, outer.optional_ranges),
-            names=outer.names,
-            type_ranges=outer.type_ranges,
-            optional_ranges=outer.optional_ranges,
-        )
-        if kind == "if_statement":
-            scope.type_ranges = _type_ranges(node) or scope.type_ranges
-        elif kind == "try_statement":
-            scope.optional_ranges = _optional_ranges(node) or scope.optional_ranges
-        elif kind == "with_statement":
-            scope.optional_ranges = _suppressed_ranges(node) or scope.optional_ranges
-        else:
-            name = syntax.text(node.child_by_field_name("name"))
-            body = node.child_by_field_name("body")
-            doc = docstring_of(body) if body is not None else None
-            if doc is not None:
-                noncode.append(syntax.span(doc))
-            is_function = kind == "function_definition"
-            first_line, marks = decorated.get(node.start_byte, (syntax.start_line(node), ()))
-            scope.qualname = f"{outer.qualname}.{name}" if outer.qualname else name
-            scope.names = (*outer.names, name)
-            scope.kind = "function" if is_function else "class"
-            scope.in_function = outer.in_function or is_function
-            definitions.append(
-                _Definition(
-                    node,
-                    scope.kind,
-                    scope.qualname,
-                    scope.names,
-                    first_line,
-                    marks,
-                    local=outer.in_function,
-                    is_method=is_function and outer.kind == "class",
-                )
-            )
-        stack.append(scope)
+        extractor.visit(node)
 
     lines = syntax.code_lines(source, noncode)
     ordered_lines = sorted(lines)
-    names, exported, dynamic = module_symbols(root)
-    if exported is None:
-        public = [n for n in names if not n.startswith("_")]
-    elif dynamic:
-        public = sorted(set(exported) | {n for n in names if not n.startswith("_")})
-    else:
-        public = exported
-    visibility = None if dynamic else exported
+    public, visibility = _public_symbols(root)
     scores = cognitive.measure(root, "python")
 
     functions: list[FunctionIR] = []
     classes: list[ClassIR] = []
-    for definition in definitions:
-        node = definition.node
-        name = definition.names[-1]
-        is_public = _is_public(definition, visibility)
+    for definition in extractor.definitions:
         if definition.kind == "class":
-            superclasses = node.child_by_field_name("superclasses")
-            bases = tuple(
-                syntax.text(b)
-                for b in (syntax.named(superclasses) if superclasses else [])
-                if b.type != "keyword_argument"
-            )
-            classes.append(
-                ClassIR(
-                    definition.qualname,
-                    name,
-                    definition.first_line,
-                    syntax.end_line(node),
-                    is_public,
-                    bases,
-                )
-            )
+            classes.append(_class_ir(definition, visibility))
             continue
-        body = node.child_by_field_name("body")
-        sloc = 0
-        if body is not None:
-            sloc = bisect_right(ordered_lines, syntax.end_line(body)) - bisect_left(
-                ordered_lines, syntax.start_line(body)
-            )
+        node = definition.node
         score = scores.get(syntax.span(node), cognitive.Complexity(0, 0))
-        functions.append(
-            FunctionIR(
-                definition.qualname,
-                name,
-                definition.first_line,
-                syntax.end_line(node),
-                sloc,
-                score.cognitive,
-                score.nesting,
-                _parameter_count(node, definition.is_method),
-                is_public,
-                definition.is_method,
-                definition.decorators,
-            )
-        )
-    return Parts(functions, classes, imports, public, lines)
+        sloc = syntax.body_sloc(node, ordered_lines)
+        functions.append(_function_ir(definition, visibility, sloc, score))
+    return Parts(functions, classes, extractor.imports, public, lines)

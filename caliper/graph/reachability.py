@@ -590,6 +590,103 @@ def _inert(decorators: tuple[str, ...]) -> bool:
     )
 
 
+_DYNAMIC_NAMESPACE = frozenset({"eval", "exec", "globals", "locals", "vars"})
+
+
+@dataclass
+class _PythonModule:
+    """What judging the definitions of one module needs to know about it."""
+
+    module: ModuleIR
+    refs: _Refs
+    project: _Project
+    exported: set[str]
+    test: bool
+    whole_project: bool
+
+    def __post_init__(self) -> None:
+        self.functions = {f.qualname for f in self.module.functions}
+        self.classes: dict[str, ClassIR] = {c.qualname: c for c in self.module.classes}
+        self.lines = self.module.source.split(b"\n")
+        tree: Tree = self.module.tree  # type: ignore[assignment]
+        query = "[(function_definition) (class_definition)] @def"
+        nodes = syntax.captures("python", query, tree.root_node).get("def", [])
+        self.spans = {
+            (syntax.text(n.child_by_field_name("name")), syntax.end_line(n)): syntax.span(n)
+            for n in nodes
+        }
+
+    def is_used(self, item: FunctionIR | ClassIR, parent: str) -> bool:
+        name = item.name
+        if name in self.exported and not parent:
+            return True
+        if self.refs.used_outside(name, *self.spans.get((name, item.end_line), (0, 0))):
+            return True
+        return parent not in self.functions and self.project.mentions(name, self.module.path)
+
+    def decorators(self, item: FunctionIR | ClassIR) -> tuple[str, ...]:
+        if isinstance(item, FunctionIR):
+            return item.decorators
+        # ClassIR carries no decorators; a decorated class starts on its decorator line.
+        decorated = self.lines[item.start_line - 1].lstrip().startswith(b"@")
+        return ("registered",) if decorated else ()
+
+    def judge_private(self, item: FunctionIR | ClassIR, parent: str) -> tuple[bool, str]:
+        """Verdict for an unused private or nested definition."""
+        local = parent in self.functions
+        owner = self.classes.get(parent)
+        private = item.name.startswith("_")
+        reflection = "getattr" in self.refs.calls or "import_module" in self.refs.calls
+        hooks = owner is not None and bool(set(owner.bases) - {"object"})
+        public_method = owner is not None and owner.is_public and not private
+        return _verdict(
+            [
+                (self.test, "test module: may be collected or injected by the test runner"),
+                (not _inert(self.decorators(item)), "decorator may register it"),
+                (bool(self.refs.calls & _DYNAMIC_NAMESPACE), "module looks names up dynamically"),
+                (reflection and not local, "module uses getattr or dynamic imports"),
+                (hooks, "may override or implement a hook of a base class"),
+                (public_method, "public method"),
+            ],
+            "nested function is never used by its enclosing function"
+            if local
+            else "private name is referenced nowhere",
+        )
+
+    def may_be_unreferenced(self, item: FunctionIR | ClassIR, parent: str) -> bool:
+        """Whether an unused public definition is worth reporting at all."""
+        package_init = posixpath.basename(self.module.path).startswith("__init__.")
+        if not self.whole_project or parent or package_init or self.test:
+            return False
+        return not self.decorators(item) and not _ENTRY_POINTS.search(item.name)
+
+    def judge(self, item: FunctionIR | ClassIR) -> DeadSpan | None:
+        name = item.name
+        parent = item.qualname.rpartition(".")[0]
+        if (name.startswith("__") and name.endswith("__")) or self.is_used(item, parent):
+            return None
+        if name.startswith("_") or parent in self.functions:
+            kind = "unused_function" if isinstance(item, FunctionIR) else "unused_class"
+            provable, reason = self.judge_private(item, parent)
+        elif self.may_be_unreferenced(item, parent):
+            kind, provable = "unreferenced_symbol", False
+            reason = (
+                "public name referenced nowhere in the project; "
+                "it may be external API or an entry point"
+            )
+        else:
+            return None
+        return DeadSpan(
+            self.module.path,
+            item.start_line,
+            item.end_line,
+            kind,
+            item.qualname,
+            provable and not self.module.has_syntax_error,
+            reason,
+        )
+
+
 def _python_definitions(
     module: ModuleIR,
     refs: _Refs,
@@ -598,76 +695,11 @@ def _python_definitions(
     test: bool,
     whole_project: bool,
 ) -> Iterator[DeadSpan]:
-    functions = {f.qualname for f in module.functions}
-    classes: dict[str, ClassIR] = {c.qualname: c for c in module.classes}
-    namespace = refs.calls & {"eval", "exec", "globals", "locals", "vars"}
-    reflection = "getattr" in refs.calls or "import_module" in refs.calls
-    package_init = posixpath.basename(module.path).startswith("__init__.")
-    definitions: list[FunctionIR | ClassIR] = [*module.functions, *module.classes]
-    lines = module.source.split(b"\n")
-    tree: Tree = module.tree  # type: ignore[assignment]
-    nodes = syntax.captures(
-        "python", "[(function_definition) (class_definition)] @def", tree.root_node
-    ).get("def", [])
-    spans = {
-        (syntax.text(n.child_by_field_name("name")), syntax.end_line(n)): syntax.span(n)
-        for n in nodes
-    }
-    for item in definitions:
-        name = item.name
-        if name.startswith("__") and name.endswith("__"):
-            continue
-        parent = item.qualname.rpartition(".")[0]
-        local = parent in functions
-        owner = classes.get(parent)
-        private = name.startswith("_")
-        kind = "unused_function" if isinstance(item, FunctionIR) else "unused_class"
-        if name in exported and not parent:
-            continue
-        if refs.used_outside(name, *spans.get((name, item.end_line), (0, 0))):
-            continue
-        if not local and project.mentions(name, module.path):
-            continue
-        decorators = item.decorators if isinstance(item, FunctionIR) else ()
-        # ClassIR carries no decorators; a decorated class starts on its decorator line.
-        if isinstance(item, ClassIR) and lines[item.start_line - 1].lstrip().startswith(b"@"):
-            decorators = ("registered",)
-        if private or local:
-            hooks = owner is not None and bool(set(owner.bases) - {"object"})
-            provable, reason = _verdict(
-                [
-                    (test, "test module: may be collected or injected by the test runner"),
-                    (not _inert(decorators), "decorator may register it"),
-                    (bool(namespace), "module looks names up dynamically"),
-                    (reflection and not local, "module uses getattr or dynamic imports"),
-                    (hooks, "may override or implement a hook of a base class"),
-                    (owner is not None and owner.is_public and not private, "public method"),
-                ],
-                "nested function is never used by its enclosing function"
-                if local
-                else "private name is referenced nowhere",
-            )
-        else:
-            if (
-                not whole_project
-                or parent
-                or package_init
-                or test
-                or decorators
-                or _ENTRY_POINTS.search(name)
-            ):
-                continue
-            kind, provable = "unreferenced_symbol", False
-            reason = "public name referenced nowhere in the project; it may be external API or an entry point"
-        yield DeadSpan(
-            module.path,
-            item.start_line,
-            item.end_line,
-            kind,
-            item.qualname,
-            provable and not module.has_syntax_error,
-            reason,
-        )
+    judge = _PythonModule(module, refs, project, exported, test, whole_project).judge
+    for item in (*module.functions, *module.classes):
+        span = judge(item)
+        if span is not None:
+            yield span
 
 
 def _python_constants(
@@ -732,30 +764,34 @@ _ECMA_SYMBOLS = """
 """
 
 
+def _clause_bindings(clause: Node) -> Iterator[tuple[Node, str]]:
+    """(node, bound name) for everything one ``import`` clause binds."""
+    for child in syntax.named(clause):
+        if child.type == "identifier":
+            yield child, syntax.text(child)
+        elif child.type == "namespace_import":
+            for name in syntax.named(child):
+                yield name, syntax.text(name)
+        elif child.type == "named_imports":
+            for specifier in syntax.named(child):
+                bound = specifier.child_by_field_name("alias") or specifier.child_by_field_name(
+                    "name"
+                )
+                if bound is not None:
+                    yield specifier, syntax.text(bound)
+
+
 def _ecma_bindings(statement: Node) -> Iterator[tuple[Node, str]]:
     for clause in statement.named_children:
-        if clause.type == "import_require_clause":
+        if clause.type == "import_clause":
+            yield from _clause_bindings(clause)
+        elif clause.type == "import_require_clause":
             name = next((c for c in clause.named_children if c.type == "identifier"), None)
             if name is not None:
                 yield name, syntax.text(name)
-        if clause.type != "import_clause":
-            continue
-        for child in syntax.named(clause):
-            if child.type == "identifier":
-                yield child, syntax.text(child)
-            elif child.type == "namespace_import":
-                for name in syntax.named(child):
-                    yield name, syntax.text(name)
-            elif child.type == "named_imports":
-                for specifier in syntax.named(child):
-                    bound = specifier.child_by_field_name("alias") or specifier.child_by_field_name(
-                        "name"
-                    )
-                    if bound is not None:
-                        yield specifier, syntax.text(bound)
 
 
-def _ecma_symbols(module: ModuleIR, refs: _Refs, test: bool) -> Iterator[DeadSpan]:
+def _ecma_captures(module: ModuleIR) -> dict[str, list[Node]]:
     grammar = grammar_for(module.path, module.lang)
     tree: Tree = module.tree  # type: ignore[assignment]
     pattern = _ECMA_SYMBOLS
@@ -764,66 +800,76 @@ def _ecma_symbols(module: ModuleIR, refs: _Refs, test: bool) -> Iterator[DeadSpa
         pattern += "(method_definition (accessibility_modifier) @access) @method\n"
         pattern += "[(ambient_declaration) (module)] @ambient\n"
     pattern += "(method_definition name: (private_property_identifier)) @method\n"
-    found = syntax.captures(grammar, pattern, tree.root_node)
-    dynamic = bool(refs.calls & {"eval", "Function"})
-    jsx = module.path.endswith(("x", ".js"))
+    return syntax.captures(grammar, pattern, tree.root_node)
 
-    for statement in found.get("import", ()):
+
+def _ecma_imports(
+    module: ModuleIR, refs: _Refs, statements: list[Node], test: bool
+) -> Iterator[DeadSpan]:
+    jsx = module.path.endswith(("x", ".js"))
+    dynamic = bool(refs.calls & {"eval", "Function"})
+    for statement in statements:
         bindings = list(_ecma_bindings(statement))
         unused = [
             (node, name)
             for node, name in bindings
             if not refs.uses(name) and not (jsx and name in ("React", "h", "Fragment"))
         ]
+        everything = len(unused) == len(bindings)
         for node, name in unused:
             provable, reason = _verdict(
                 [(test, "test module"), (dynamic, "module evaluates code dynamically")],
                 "imported binding is never used",
             )
-            everything = len(unused) == len(bindings)
             target = statement if everything else node
             shares = not everything and any(
                 other.start_point[0] == node.start_point[0] for other, n in bindings if refs.uses(n)
             )
             yield _span(module, target, target, "unused_import", name, provable, reason, not shares)
 
+
+def _declaration_kind(node: Node) -> str:
+    if node.type in ("interface_declaration", "type_alias_declaration"):
+        return "unused_type"
+    return "unused_class" if "class" in node.type else "unused_function"
+
+
+def _module_locals(found: dict[str, list[Node]]) -> Iterator[tuple[Node, Node, str]]:
+    """(statement, name node, kind) for definitions that are not exported where written."""
     exports = found.get("export", ())
-    script = not (
-        exports
-        or found.get("import")
-        or refs.calls & {"require"}
-        or "module" in refs.names
-        or "exports" in refs.names
-    )
-    exported = {
-        syntax.span(d) for e in exports if (d := e.child_by_field_name("declaration")) is not None
-    }
-    declarations: list[tuple[Node, Node, str]] = []  # (statement, name, kind)
+    declarations = [(e, e.child_by_field_name("declaration")) for e in exports]
+    exported = {syntax.span(d) for _, d in declarations if d is not None}
+    exported_lines = [
+        (syntax.start_line(e), syntax.end_line(e)) for e, d in declarations if d is not None
+    ]
     # `declare global` and `declare module` augment names that other files use.
     augmented = [syntax.span(a) for a in found.get("ambient", ())]
     for node in found.get("declaration", ()):
         name = node.child_by_field_name("name")
         if name is None or syntax.span(node) in exported:
             continue
-        if any(low <= node.start_byte < high for low, high in augmented):
-            continue
-        if node.type in ("interface_declaration", "type_alias_declaration"):
-            kind = "unused_type"
-        else:
-            kind = "unused_class" if "class" in node.type else "unused_function"
-        declarations.append((node, name, kind))
-    exported_lines = [
-        (syntax.start_line(e), syntax.end_line(e))
-        for e in exports
-        if e.child_by_field_name("declaration")
-    ]
+        if not any(low <= node.start_byte < high for low, high in augmented):
+            yield node, name, _declaration_kind(node)
     for node in found.get("declarator", ()):
         name = node.child_by_field_name("name")
         line = syntax.start_line(node)
-        if name is None or any(low <= line <= high for low, high in exported_lines):
-            continue
-        declarations.append((node, name, "unused_function"))
-    for node, name_node, kind in declarations:
+        if name is not None and not any(low <= line <= high for low, high in exported_lines):
+            yield node, name, "unused_function"
+
+
+def _is_script(refs: _Refs, found: dict[str, list[Node]]) -> bool:
+    """Neither an ES nor a CommonJS module, so its names are global."""
+    if found.get("export") or found.get("import"):
+        return False
+    return not (refs.calls & {"require"} or "module" in refs.names or "exports" in refs.names)
+
+
+def _ecma_declarations(
+    module: ModuleIR, refs: _Refs, found: dict[str, list[Node]], test: bool
+) -> Iterator[DeadSpan]:
+    script = _is_script(refs, found)
+    dynamic = bool(refs.calls & {"eval", "Function"})
+    for node, name_node, kind in _module_locals(found):
         name = syntax.text(name_node)
         if refs.used_outside(name, *syntax.span(node)):
             continue
@@ -841,23 +887,38 @@ def _ecma_symbols(module: ModuleIR, refs: _Refs, test: bool) -> Iterator[DeadSpa
         )
         yield _span(module, node, node, kind, name, provable, reason)
 
-    for node in found.get("method", ()):
+
+def _is_private_method(node: Node, name: str) -> bool:
+    if name == "constructor":
+        return False
+    if name.startswith("#"):
+        return True
+    return any(
+        c.type == "accessibility_modifier" and syntax.text(c) == "private"
+        for c in node.named_children
+    )
+
+
+def _ecma_methods(module: ModuleIR, refs: _Refs, methods: list[Node]) -> Iterator[DeadSpan]:
+    dynamic = bool(refs.calls & {"eval", "Function"}) or "this[]" in refs.calls
+    for node in methods:
         name_node = node.child_by_field_name("name")
         if name_node is None:
             continue
         name = syntax.text(name_node)
-        access = next(
-            (syntax.text(c) for c in node.named_children if c.type == "accessibility_modifier"), ""
-        )
-        if name == "constructor" or not (access == "private" or name.startswith("#")):
-            continue
-        if refs.used_outside(name, *syntax.span(node)):
+        if not _is_private_method(node, name) or refs.used_outside(name, *syntax.span(node)):
             continue
         provable, reason = _verdict(
-            [(dynamic or "this[]" in refs.calls, "members are accessed dynamically")],
-            "private method is never called",
+            [(dynamic, "members are accessed dynamically")], "private method is never called"
         )
         yield _span(module, node, node, "unused_function", name, provable, reason)
+
+
+def _ecma_symbols(module: ModuleIR, refs: _Refs, test: bool) -> Iterator[DeadSpan]:
+    found = _ecma_captures(module)
+    yield from _ecma_imports(module, refs, found.get("import", []), test)
+    yield from _ecma_declarations(module, refs, found, test)
+    yield from _ecma_methods(module, refs, found.get("method", []))
 
 
 # -- entry point -------------------------------------------------------------

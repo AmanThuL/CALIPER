@@ -16,8 +16,10 @@ Rules as implemented:
   neither does a purely declarative outermost JavaScript function.
 
 Every function's score includes its nested functions. ``nesting`` is the deepest
-stack of ``if``/loop/``switch``/``try`` statements inside one function, not
-counting statements that belong to nested functions.
+stack of ``if``/loop/``switch``/``try`` statements inside one function. A nested
+function that is reported on its own keeps its statements to itself; an inline
+one (an anonymous callback or a lambda) is part of the enclosing function, so its
+statements stack on top of the ones around it.
 
 The computation visits only structural nodes, in pre-order, and keeps running
 totals, so it is linear in module size and never recurses.
@@ -25,6 +27,7 @@ totals, so it is linear in module size and never recurses.
 
 from __future__ import annotations
 
+from collections.abc import Container
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -101,6 +104,7 @@ class _Function:
     bonused: int
     levels: int
     transparent: bool
+    inline: bool  # its nesting belongs to the enclosing function
     deepest: int = 0
     recursive: bool = False
 
@@ -116,8 +120,9 @@ class _Frame:
 
 
 class _Meter:
-    def __init__(self, python: bool) -> None:
+    def __init__(self, python: bool, separate: Container[tuple[int, int]] | None) -> None:
         self.python = python
+        self.separate = separate
         self.flat = 0  # every +1
         self.bonused = 0  # increments that also pay their nesting level
         self.levels = 0  # sum of the absolute nesting levels of those
@@ -139,6 +144,9 @@ class _Meter:
             score = self.flat - done.flat + self.levels - done.levels - done.base * bonused
             self.results[done.key] = Complexity(score, done.deepest)
             self.functions.pop()
+            if done.inline and self.functions:
+                outer = self.functions[-1]
+                outer.deepest = max(outer.deepest, done.deepest)
             if done.name:
                 self.by_name[done.name].pop()
 
@@ -228,7 +236,9 @@ class _Meter:
         else:
             is_method = node.type == "method_definition"
             transparent = body is not None and enclosing is None and is_declarative(body)
-        frame.depth = 0
+        separate = bool(name) if self.separate is None else key in self.separate
+        inline = not separate and enclosing is not None
+        frame.depth = parent.depth if inline and parent is not None else 0
         frame.function = _Function(
             key,
             name,
@@ -238,6 +248,7 @@ class _Meter:
             self.bonused,
             self.levels,
             transparent,
+            inline,
         )
         self.functions.append(frame.function)
         if name:
@@ -341,11 +352,17 @@ def is_declarative(body: Node) -> bool:
     return True
 
 
-def measure(root: Node, grammar: str) -> dict[tuple[int, int], Complexity]:
-    """Score every function and lambda under ``root``, keyed by (start_byte, end_byte)."""
+def measure(
+    root: Node, grammar: str, separate: Container[tuple[int, int]] | None = None
+) -> dict[tuple[int, int], Complexity]:
+    """Score every function and lambda under ``root``, keyed by (start_byte, end_byte).
+
+    ``separate`` holds the spans of the functions that are reported on their own;
+    every other one is inline. By default those are the functions that have a name.
+    """
     python = grammar == "python"
     found = syntax.captures(grammar, _PYTHON_QUERY if python else _ECMA_QUERY, root)
-    meter = _Meter(python)
+    meter = _Meter(python, separate)
     if grammar in ("javascript", "tsx"):
         jsx = syntax.captures(grammar, _JSX_QUERY, root).get("jsx", [])
         meter.jsx = {syntax.span(node) for node in jsx}
