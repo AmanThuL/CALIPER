@@ -3,9 +3,17 @@
 Every window of ``min_tokens`` tokens that occurs twice without overlapping itself is
 duplicated; the union of those windows is the union of all clones, so no line can be
 counted twice. Two streams are compared per file: the tokens as written (Type 1) and
-with identifiers and literals normalised (Type 2). Import statements are left out, and
-runs that repeat a short unit (data tables, field assignments, argument lists) are
-collapsed first, so boilerplate is not long enough to match.
+with identifiers and literals normalised (Type 2).
+
+Three rules keep boilerplate from matching:
+
+* Import statements are left out.
+* Runs that repeat a short unit (data tables, field assignments, argument lists) are
+  collapsed, so they are not long enough to match.
+* A normalised (Type 2) window only counts if at least a quarter of its tokens are on
+  lines that do something (:mod:`caliper.engines.logic`). A window of declarations or
+  data therefore has to match as written: tables with different content are not clones,
+  a copied table is.
 
 The report also holds the optional Type 3 stage: functions whose normalised syntax
 trees are nearly identical. It only feeds the score.
@@ -13,16 +21,19 @@ trees are nearly identical. It only feeds the score.
 
 from __future__ import annotations
 
+import math
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
 from caliper._version import __version__
 from caliper.engines.base import EngineResult, EngineStatus
+from caliper.engines.logic import logic_lines
 from caliper.engines.staging import ECMA, source_files
 from caliper.graph import syntax
 from caliper.graph.frontend import grammar_for
@@ -40,6 +51,9 @@ _LANGUAGES = ("python", *ECMA)
 _GRAM = 8
 _MAX_PERIOD = 32
 _POSITION = (1 << 32) - 1
+
+# Share of a Type 2 window that has to be on logic lines.
+_LOGIC_SHARE = 0.25
 
 _STRINGS = frozenset(
     {
@@ -282,9 +296,11 @@ class _Corpus:
             stream, text = streams[f], texts[f]
             at = stream.renamed_at if renamed else stream.exact_at
             added = self.ctx.changed_lines(stream.path)
-            marks = [0] * (len(at) + 1)
-            for i, token in enumerate(at):
-                marks[i + 1] = marks[i] + (stream.lines[token] in added)
+            marks = _prefix(stream.lines[token] in added for token in at)
+            busy, needed = set(), 0
+            if renamed and f in repeated and (module := self.ctx.head_module(stream.path)):
+                busy, needed = logic_lines(module), math.ceil(k * _LOGIC_SHARE)
+            logic = _prefix(stream.lines[token] in busy for token in at)
             covered = found.covered.setdefault(stream.path, set())
             run: tuple[int, int, int] | None = None  # (start, partner start, windows)
             done = 0  # positions before this one are already covered
@@ -311,6 +327,8 @@ class _Corpus:
                 found.pairs.append(ClonePair(first, second, length))
 
             for i, occurrences in repeated.get(f, ()):
+                if logic[i + k] - logic[i] < needed:
+                    continue
                 partner = _partner(occurrences, f, i, k, run)
                 if run is not None and (i != run[0] + run[2] or partner != run[1] + run[2]):
                     close(run)
@@ -425,6 +443,11 @@ def _repeated_windows(
     return repeated
 
 
+def _prefix(flags: Iterable[bool]) -> list[int]:
+    """Running count, so that any window is counted by one subtraction."""
+    return list(accumulate(flags, initial=0))
+
+
 def _partner(
     occurrences: list[int], f: int, i: int, k: int, run: tuple[int, int, int] | None
 ) -> int | None:
@@ -480,6 +503,8 @@ class _Unit:
 
 
 def _units(module: ModuleIR, table: dict[tuple[Any, ...], int], min_tokens: int) -> list[_Unit]:
+    logic = logic_lines(module)
+    needed = math.ceil(min_tokens * _LOGIC_SHARE)
     grammar = grammar_for(module.path, module.lang)
     tree: Any = module.tree
     pattern = _PY_FUNCTION if module.lang == "python" else _ECMA_FUNCTION
@@ -487,7 +512,7 @@ def _units(module: ModuleIR, table: dict[tuple[Any, ...], int], min_tokens: int)
     for function in syntax.captures(grammar, pattern, tree.root_node).get("function", ()):
         subtrees: Counter[int] = Counter()
         anchors: set[int] = set()
-        leaves = 0
+        leaves = busy = 0
         # Post-order: a subtree's identity is its node type and its children's identities.
         stack: list[tuple[Any, bool]] = [(function, False)]
         results: list[tuple[int, int]] = []  # (identity, named nodes)
@@ -500,6 +525,7 @@ def _units(module: ModuleIR, table: dict[tuple[Any, ...], int], min_tokens: int)
                 stack.extend((child, False) for child in reversed(node.children))
                 if not node.child_count:
                     leaves += 1
+                    busy += syntax.start_line(node) in logic
                 continue
             count = sum(1 for c in node.children if c.type != "comment")
             children = results[len(results) - count :] if count else []
@@ -512,7 +538,7 @@ def _units(module: ModuleIR, table: dict[tuple[Any, ...], int], min_tokens: int)
                 subtrees[identity] += 1
             if size >= _ANCHOR_NODES:
                 anchors.add(identity)
-        if leaves >= min_tokens:
+        if leaves >= min_tokens and busy >= needed:
             region = Region(module.path, syntax.start_line(function), syntax.end_line(function))
             units.append(_Unit(region, subtrees, anchors))
     return units
