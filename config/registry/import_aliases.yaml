@@ -1,0 +1,402 @@
+# Import names that do not equal their distribution name, and module names that are
+# not installed from a package index at all. Curated; keep the lists sorted.
+
+# module (or dotted prefix for namespace packages): distributions that provide it
+modules:
+  AppKit: [pyobjc-framework-cocoa]
+  Cocoa: [pyobjc-framework-cocoa]
+  CoreFoundation: [pyobjc-framework-cocoa]
+  Crypto: [pycryptodome, pycrypto]
+  Cryptodome: [pycryptodomex]
+  Cython: [cython]
+  Foundation: [pyobjc-framework-cocoa]
+  IPython: [ipython]
+  Levenshtein: [levenshtein, python-levenshtein]
+  MySQLdb: [mysqlclient]
+  OpenGL: [pyopengl]
+  OpenSSL: [pyopenssl]
+  PIL: [pillow]
+  Quartz: [pyobjc-framework-quartz]
+  Xlib: [python-xlib]
+  _cffi_backend: [cffi]
+  _distutils_hack: [setuptools]
+  _pytest: [pytest]
+  absl: [absl-py]
+  adodbapi: [pywin32]
+  airflow: [apache-airflow, apache-airflow-core, apache-airflow-task-sdk]
+  antlr4: [antlr4-python3-runtime]
+  apiclient: [google-api-python-client]
+  apt_pkg: [python-apt]
+  attr: [attrs]
+  authlib: [authlib]
+  azure.cosmos: [azure-cosmos]
+  azure.identity: [azure-identity]
+  azure.keyvault.secrets: [azure-keyvault-secrets]
+  azure.servicebus: [azure-servicebus]
+  azure.storage.blob: [azure-storage-blob]
+  bson: [pymongo, bson]
+  bs4: [beautifulsoup4]
+  cairo: [pycairo]
+  charset_normalizer: [charset-normalizer]
+  chromadb: [chromadb, chromadb-client]
+  community: [python-louvain]
+  concurrent_log_handler: [concurrent-log-handler]
+  corsheaders: [django-cors-headers]
+  crispy_forms: [django-crispy-forms]
+  cv2: [opencv-python, opencv-python-headless, opencv-contrib-python, opencv-contrib-python-headless]
+  cython: [cython]
+  dateutil: [python-dateutil]
+  dbus: [dbus-python]
+  debug_toolbar: [django-debug-toolbar]
+  decouple: [python-decouple]
+  dingtalk: [dingtalk-sdk]
+  discord: [discord-py, py-cord]
+  dns: [dnspython]
+  docx: [python-docx]
+  dotenv: [python-dotenv]
+  elftools: [pyelftools]
+  environ: [django-environ]
+  fitz: [pymupdf]
+  faiss: [faiss-cpu, faiss-gpu]
+  fontTools: [fonttools]
+  future: [future]
+  gi: [pygobject]
+  git: [gitpython]
+  github: [pygithub]
+  gitlab: [python-gitlab]
+  google.api: [googleapis-common-protos]
+  google.api_core: [google-api-core]
+  google.auth: [google-auth]
+  google.cloud.aiplatform: [google-cloud-aiplatform]
+  google.cloud.bigquery: [google-cloud-bigquery]
+  google.cloud.firestore: [google-cloud-firestore]
+  google.cloud.logging: [google-cloud-logging]
+  google.cloud.pubsub_v1: [google-cloud-pubsub]
+  google.cloud.secretmanager: [google-cloud-secret-manager]
+  google.cloud.storage: [google-cloud-storage]
+  google.genai: [google-genai]
+  google.generativeai: [google-generativeai]
+  google.oauth2: [google-auth]
+  google.protobuf: [protobuf]
+  google.rpc: [googleapis-common-protos]
+  google_auth_oauthlib: [google-auth-oauthlib]
+  googleapiclient: [google-api-python-client]
+  gridfs: [pymongo]
+  grpc: [grpcio]
+  grpc_tools: [grpcio-tools]
+  igraph: [igraph, python-igraph]
+  isapi: [pywin32]
+  jinja2: [jinja2]
+  jose: [python-jose]
+  jwt: [pyjwt]
+  kafka: [kafka-python, kafka-python-ng]
+  ldap: [python-ldap]
+  libsbml: [python-libsbml]
+  llama_cpp: [llama-cpp-python]
+  lxml: [lxml]
+  magic: [python-magic, python-magic-bin]
+  markdown_it: [markdown-it-py]
+  mpl_toolkits: [matplotlib]
+  msgpack: [msgpack, msgpack-python]
+  multipart: [python-multipart]
+  mx: [egenix-mx-base]
+  mypy_extensions: [mypy-extensions]
+  nacl: [pynacl]
+  objc: [pyobjc-core]
+  odf: [odfpy]
+  opensearchpy: [opensearch-py]
+  opentelemetry: [opentelemetry-api, opentelemetry-sdk]
+  osgeo: [gdal]
+  paho: [paho-mqtt]
+  pgpy: [pgpy]
+  pkg_resources: [setuptools]
+  pptx: [python-pptx]
+  psycopg2: [psycopg2, psycopg2-binary]
+  pvectorc: [pyrsistent]
+  py: [py, pytest]
+  pydantic_core: [pydantic-core]
+  pylab: [matplotlib]
+  pyximport: [cython]
+  pythoncom: [pywin32]
+  pywintypes: [pywin32]
+  redis: [redis]
+  rest_framework: [djangorestframework]
+  rest_framework_simplejwt: [djangorestframework-simplejwt]
+  ruamel.yaml: [ruamel-yaml]
+  saml2: [pysaml2]
+  scipy: [scipy]
+  sentence_transformers: [sentence-transformers]
+  serial: [pyserial]
+  shapefile: [pyshp]
+  skimage: [scikit-image]
+  sklearn: [scikit-learn]
+  slack: [slackclient]
+  slack_bolt: [slack-bolt]
+  slack_sdk: [slack-sdk]
+  slugify: [python-slugify, awesome-slugify]
+  smbus: [smbus, smbus2]
+  snowflake.connector: [snowflake-connector-python]
+  socks: [pysocks]
+  speech_recognition: [speechrecognition]
+  sqlalchemy: [sqlalchemy]
+  telegram: [python-telegram-bot]
+  tlz: [toolz, cytoolz]
+  usb: [pyusb]
+  websocket: [websocket-client]
+  win32api: [pywin32]
+  win32clipboard: [pywin32]
+  win32com: [pywin32]
+  win32con: [pywin32]
+  win32event: [pywin32]
+  win32file: [pywin32]
+  win32gui: [pywin32]
+  win32pipe: [pywin32]
+  win32process: [pywin32]
+  win32security: [pywin32]
+  win32service: [pywin32]
+  win32serviceutil: [pywin32]
+  wx: [wxpython]
+  xdg: [pyxdg, xdg]
+  yaml: [pyyaml]
+  zmq: [pyzmq]
+  zope.interface: [zope-interface]
+
+# Top-level names shared by many distributions: a submodule cannot be attributed.
+namespaces:
+  - azure
+  - backports
+  - google
+  - jaraco
+  - ruamel
+  - snowflake
+  - sphinxcontrib
+  - zope
+
+# Modules supplied by an application, firmware or operating system, not by a package.
+host_modules:
+  - FreeCAD
+  - FreeCADGui
+  - Part
+  - _typeshed
+  - android
+  - apt
+  - apt_pkg
+  - bmesh
+  - board
+  - bpy
+  - clr
+  - com
+  - digitalio
+  - gdb
+  - gi
+  - hou
+  - ida_bytes
+  - idaapi
+  - idautils
+  - idc
+  - java
+  - javax
+  - js
+  - lldb
+  - machine
+  - mathutils
+  - maya
+  - micropython
+  - nuke
+  - org
+  - pyodide
+  - pyodide_js
+  - rclpy
+  - rospy
+  - sitecustomize
+  - sublime
+  - sublime_plugin
+  - uasyncio
+  - ujson
+  - uno
+  - unohelper
+  - unreal
+  - uos
+  - usercustomize
+  - utime
+  - vim
+  - xbmc
+  - xbmcaddon
+  - xbmcgui
+  - xbmcplugin
+  - xbmcvfs
+
+# Standard library modules that the running interpreter does not list: Python 2,
+# removed from 3.x, or added after 3.12.
+other_stdlib:
+  - __builtin__
+  - __main__
+  - aifc
+  - annotationlib
+  - asynchat
+  - asyncore
+  - audioop
+  - BaseHTTPServer
+  - cgi
+  - cgitb
+  - chunk
+  - compression
+  - ConfigParser
+  - Cookie
+  - cookielib
+  - copy_reg
+  - cPickle
+  - crypt
+  - cStringIO
+  - distutils
+  - htmlentitydefs
+  - HTMLParser
+  - httplib
+  - imghdr
+  - imp
+  - lib2to3
+  - mailcap
+  - msilib
+  - nis
+  - nntplib
+  - ossaudiodev
+  - pipes
+  - profiling
+  - Queue
+  - repr
+  - SimpleHTTPServer
+  - smtpd
+  - sndhdr
+  - SocketServer
+  - spwd
+  - StringIO
+  - sunau
+  - telnetlib
+  - thread
+  - tkFileDialog
+  - tkMessageBox
+  - urllib2
+  - urlparse
+  - UserDict
+  - UserList
+  - uu
+  - xdrlib
+  - xmlrpclib
+
+node:
+  builtins:
+    - assert
+    - async_hooks
+    - buffer
+    - child_process
+    - cluster
+    - console
+    - constants
+    - crypto
+    - dgram
+    - diagnostics_channel
+    - dns
+    - domain
+    - events
+    - fs
+    - http
+    - http2
+    - https
+    - inspector
+    - module
+    - net
+    - os
+    - path
+    - perf_hooks
+    - process
+    - punycode
+    - querystring
+    - readline
+    - repl
+    - stream
+    - string_decoder
+    - sys
+    - test
+    - timers
+    - tls
+    - trace_events
+    - tty
+    - url
+    - util
+    - v8
+    - vm
+    - wasi
+    - worker_threads
+    - zlib
+  # Supplied by a host application or runtime.
+  host_modules:
+    - bun
+    - electron
+    - react-native
+    - vscode
+  # Specifiers a bundler or framework invents.
+  virtual_prefixes:
+    - "@@"
+    - "@generated/"
+    - "@site/"
+    - "@theme-init/"
+    - "@theme-original/"
+    - "@theme/"
+    - "$"
+    - "astro:"
+    - "virtual:"
+    - "~"
+  # Files whose alias settings can make any bare specifier local.
+  alias_config_files:
+    - .babelrc
+    - .babelrc.js
+    - .babelrc.json
+    - babel.config.cjs
+    - babel.config.js
+    - babel.config.json
+    - babel.config.mjs
+    - craco.config.js
+    - deno.json
+    - deno.jsonc
+    - esbuild.config.js
+    - esbuild.config.mjs
+    - import_map.json
+    - importmap.json
+    - jest.config.js
+    - jest.config.json
+    - jest.config.mjs
+    - jest.config.ts
+    - metro.config.js
+    - next.config.js
+    - next.config.mjs
+    - next.config.ts
+    - nuxt.config.js
+    - nuxt.config.ts
+    - rollup.config.js
+    - rollup.config.mjs
+    - rollup.config.ts
+    - rspack.config.js
+    - rspack.config.ts
+    - svelte.config.js
+    - tsup.config.ts
+    - vite.config.js
+    - vite.config.mjs
+    - vite.config.mts
+    - vite.config.ts
+    - vitest.config.js
+    - vitest.config.mts
+    - vitest.config.ts
+    - webpack.common.js
+    - webpack.config.cjs
+    - webpack.config.js
+    - webpack.config.ts
+  alias_markers:
+    - alias
+    - moduleDirectories
+    - moduleNameMapper
+    - module-resolver
+    - modulePaths
+    - resolve.modules
+    - _moduleAliases
+    - tsconfigPaths
+    - vite-tsconfig-paths
