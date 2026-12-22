@@ -1,0 +1,259 @@
+# Caliper implementation design
+
+Binding contract between the Software Design Document (SDD v1.1) and this codebase.
+The SDD says *what*; this file says *how*, and records every place where the SDD was
+ambiguous or self-contradictory and which reading was implemented.
+
+## 1. Scope
+
+| SDD item | Status in 1.0 |
+| :- | :- |
+| Python (primary pilot) | Implemented |
+| TypeScript / JavaScript (selectable pilot) | Implemented |
+| Go, Rust, Java/Kotlin/C#, C/C++, SQL/IaC/Bash | Deferred by SDD §4.1/§8.2. Declared in `config/languages.yaml` with `status: deferred`; files are counted and reported as `unsupported`, never silently passed over |
+| 12 main metrics + 4 sub-metrics | Implemented |
+| Type 3-4 semantic clones | Optional, off by default, advisory only (SDD §2.1, §8.2) |
+| CodeQL | Optional adapter; Semgrep is the required security engine |
+| Logit-based PSC | Reserved by the SDD, not implemented |
+| Calibration on real team PRs (weeks 10-12) | Tooling implemented; the calibration itself needs real shadow telemetry |
+
+## 2. SDD resolutions
+
+| # | Conflict or gap | Resolution |
+| :- | :- | :- |
+| R1 | A stray `AEI_raw = (...)/max(1, N_files_in_PR)` sits at the end of §5.2.4 (CHR) and contradicts §5.2.1 "do NOT divide" | v1.0 leftover. §5.2.1 formula is implemented |
+| R2 | Both figures predate v1.1 (`2/(X+0.4)` CoC curve; "OAI" instead of SSD) | Text wins. Extra outputs shown only in Figure 1 (HTML report, Prometheus export, tracking DB, refactoring recipes, review routing, agent plan input) are implemented |
+| R3 | §5.2.1: layer violation is REVIEW. §6.1: "forbidden architecture rule violation" is BLOCK | Layer violations are always at least REVIEW. A contract rule declared with `severity: block` is BLOCK |
+| R4 | §6.1 table omits triggers defined in §5 (GM, GCR, PHR API) | §5 rules are all implemented |
+| R5 | PR scope denominators are unspecified | `Total_LOC` in PR_DIFF is SLOC of changed files at head; in FULL_REPO, SLOC of all analysed files. SLOC = non-blank, non-comment lines |
+| R6 | `W_vuln_per_KLOC` has no floor | `max(0.1, KLOC)`, the same as SSD |
+| R7 | Typosquat (distance <= 2) and new-package (< 30 days) checks have no verdict | Warnings by default; `policy.yaml` can raise them to REVIEW |
+| R8 | Harmonic mean with a zero score | The pillar score is 0. Non-compensatory by construction |
+| R9 | "Confirmed" oracle hack is undefined | See §7. Unconfirmed suspicion is REVIEW (`TIR-004`) |
+| R10 | A PR could weaken its own gate by editing policy or contract | In PR mode, policy and contract are read from **base**. A PR that edits them gets REVIEW (`CFG-001`). Policy absent at base: built-in defaults. Contract absent at base: head contract, with a note |
+| R11 | Section 7.1 names `test/`, `sample/`, `engine/`, `config/`, `build_tools/` | Kept as is |
+| R12 | knip and ESLint execute config from the analysed repository | Not run. Untrusted PR code must never execute in the gate. TS/JS reachability is native, smells come from Biome with Caliper's own config |
+
+## 3. Invariants
+
+1. No LLM call anywhere in the gate. The same inputs, policy and engine versions produce the same report, apart from `generated_at` and timings. All lists are sorted.
+2. Analysed code is never executed or imported. External engines run with Caliper's own configuration, ignoring in-repo config and suppressions (`ruff --isolated`, `semgrep --disable-nosem`), without a shell, with a timeout.
+3. A required engine that is missing, crashes, times out or returns unparseable output yields INCOMPLETE. It never yields zero findings.
+4. Metrics that did not run are `status: not_run`, with `score: null`. They are never scored 5.0.
+5. The advisory profile never influences the verdict.
+6. Findings carry evidence: rule, file, line range, measured value, threshold, message, remediation.
+
+## 4. Package layout
+
+```
+caliper/
+  _version.py              single source of the product version
+  cli.py                   argparse entry point
+  errors.py
+  schema/v1_1.py           pydantic report models; sarif.py; export of JSON Schema
+  config/                  models.py, loader.py (policy, languages, contract)
+  ingest/                  snapshot.py, gitio.py, diff.py, context.py, prmeta.py, manifests.py
+  graph/                   ir.py, frontend.py, python_frontend.py, ts_frontend.py,
+                           cognitive.py, imports.py, scc.py, reachability.py
+  engines/                 base.py, hub.py, install.py, one module per engine
+  registry/                bloom.py, clients.py, verifier.py, names.py, typosquat.py
+  integrity/               test_diff.py, oracle.py, prv.py
+  history/                 churn.py, db.py, shadow.py, calibration.py, dashboard.py
+  core/                    scoring.py, metrics/<abbr>.py, verdict.py, profile.py, pipeline.py
+  report/                  json_out.py, markdown.py, html.py, prometheus.py, remediation.py
+  mcp/server.py
+build_tools/  config/  docs/  engine/  sample/  test/
+```
+
+`config/` at the repository root is shipped in the wheel as `caliper/_data/config`;
+`caliper.config.loader.data_path(name)` resolves either location.
+
+## 5. Interfaces
+
+### 5.1 Ingest
+
+```python
+class Snapshot(Protocol):
+    label: str                                  # sha or "worktree"
+    def files(self) -> list[str]                # sorted POSIX paths, tracked + untracked-unignored for worktree
+    def read(self, path: str) -> bytes | None
+    def materialize(self) -> Path               # directory holding the tree; worktree returns the repo root
+# GitSnapshot(repo, ref), WorktreeSnapshot(repo)
+
+@dataclass(frozen=True)
+class FileChange:
+    path: str; old_path: str | None
+    status: Literal["added","modified","deleted","renamed"]
+    added_lines: frozenset[int]                 # line numbers in head
+    deleted_lines: frozenset[int]               # line numbers in base
+
+@dataclass
+class AnalysisContext:
+    schema_version: str                         # "1.1"
+    mode: Scope                                 # PR_DIFF | FULL_REPO | LONGITUDINAL
+    repo: Path
+    base: Snapshot | None; head: Snapshot
+    changes: dict[str, FileChange]              # empty in FULL_REPO
+    policy: Policy; languages: Languages; contract: ArchContract | None
+    pr: PRMetadata                              # title, body, declared_paths, author, agent
+    notes: list[Note]
+    profile: Literal["gate","mcp","scan"]       # latency profile
+    def head_module(self, path) -> ModuleIR | None     # parsed lazily, memoised
+    def base_module(self, path) -> ModuleIR | None
+    def analysed_files(self, *, tests: bool = True) -> list[str]   # supported, non-excluded; changed files only in PR_DIFF
+    def all_source_files(self) -> list[str]     # whole tree, used by graph metrics
+    def is_test(self, path) -> bool
+    def sloc(self, *, tests: bool = True) -> int
+```
+
+### 5.2 Graph IR (`caliper/graph/ir.py`)
+
+```python
+Lang = Literal["python","typescript","javascript"]
+
+@dataclass(frozen=True)
+class FunctionIR:
+    qualname: str; name: str; start_line: int; end_line: int
+    sloc: int; cognitive: int; nesting: int; params: int
+    is_public: bool; is_method: bool; decorators: tuple[str, ...]
+@dataclass(frozen=True)
+class ClassIR:
+    qualname: str; name: str; start_line: int; end_line: int; is_public: bool; bases: tuple[str, ...]
+@dataclass(frozen=True)
+class ImportIR:
+    module: str; names: tuple[str, ...]; level: int; line: int
+    type_only: bool                             # TYPE_CHECKING block or `import type`
+    in_function: bool                           # deferred import
+    optional: bool                              # inside try/except ImportError
+@dataclass(frozen=True)
+class Token:
+    kind: str; text: str; line: int             # comments and whitespace removed
+@dataclass
+class ModuleIR:
+    path: str; lang: Lang; source: bytes; loc: int; sloc: int
+    functions: list[FunctionIR]; classes: list[ClassIR]; imports: list[ImportIR]
+    public_symbols: list[str]; code_lines: frozenset[int]; has_syntax_error: bool
+    tree: object                                # tree_sitter.Tree, for metric-specific queries
+    def tokens(self) -> list[Token]
+
+def parse_module(path: str, source: bytes, lang: Lang) -> ModuleIR
+def language_of(path: str) -> Lang | None
+
+@dataclass
+class ImportGraph:
+    modules: dict[str, str]                     # module id -> path
+    edges: dict[str, set[str]]; edge_lines: dict[tuple[str, str], int]
+    external: dict[str, list[tuple[str, ImportIR]]]   # top-level external name -> (path, import)
+def build_import_graph(files: Iterable[str], load: Callable[[str], ModuleIR | None], roots) -> ImportGraph
+def strongly_connected(edges) -> list[tuple[str, ...]]   # iterative Tarjan, size >= 2, sorted
+```
+
+Cognitive Complexity follows the SonarSource specification: +1 plus nesting for `if`, ternary, loops,
+`catch/except`, `switch/match`; +1 flat for `else`/`elif`; +1 per run of like boolean operators;
++1 for recursion and labelled jumps; nested functions and lambdas raise nesting. Type-only imports
+do not form cycles. Function-level imports do (they are a cycle being hidden) and are flagged `deferred`.
+
+### 5.3 Engines
+
+```python
+class EngineStatus(StrEnum): OK, MISSING, CRASHED, TIMEOUT, UNAVAILABLE, SKIPPED
+@dataclass
+class EngineResult(Generic[T]):
+    engine: str; version: str | None; status: EngineStatus; detail: str; duration_ms: int; data: T | None
+class Engine(Protocol[T]):
+    name: str
+    def run(self, ctx: AnalysisContext) -> EngineResult[T]     # must not raise
+```
+
+`engines/hub.py` runs the engines a metric set needs concurrently and memoises results.
+`engines/base.py` provides `run_process(argv, cwd, timeout) -> ProcResult` and `find_tool(name)`,
+searching `engine/bin`, the active venv, then `PATH`. `policy.engines.<name>` holds `required`, `criticality`
+(`security` | `advisory`) and `timeout_s`.
+
+### 5.4 Metrics
+
+```python
+class Metric(Protocol):
+    abbr: str; pillar: Pillar; scopes: frozenset[Scope]; engines: tuple[str, ...]
+    def compute(self, ctx: AnalysisContext, hub: EngineHub) -> MetricResult
+```
+
+One module per metric in `caliper/core/metrics/`, exporting `METRIC`. `core/metrics/__init__.py` holds the ordered
+registry. `MetricResult` carries `values` (raw counts), `score`, `status`, `scope`, `findings`, `notes`.
+Formulas live **only** in `core/scoring.py` as pure functions; metrics call them.
+
+### 5.5 Report schema (`schema_version: "1.1"`)
+
+`Report`: `schema_version, tool_version, generated_at, mode, repo, base, head, verdict, enforcement, triggers,
+metrics{abbr: MetricResult}, profile, engines, findings, notes, coverage, config`.
+`Finding`: `rule_id, code, metric, severity(block|review|warning|info), message, path, start_line, end_line, symbol,
+value, threshold, confidence, evidence{}, remediation, fingerprint`.
+The fingerprint is a hash of rule, path, symbol and normalised evidence, not line numbers, so it is stable when code moves.
+`IncompleteCause`: engine, code, criticality, detail.
+
+## 6. Rules
+
+| Rule | Code | Band | Trigger |
+| :- | :- | :- | :- |
+| PHR-001 | SLOPSQUAT_RISK | BLOCK | Package does not exist in its registry |
+| SVD-001 | SECURITY_CRITICAL | BLOCK | Critical Top-25 CWE with taint proof, or verified secret |
+| TIR-001 | REWARD_HACK_DETECTED | BLOCK | Confirmed oracle hack |
+| ARCH-001 | FORBIDDEN_ARCHITECTURE | BLOCK | Contract rule with `severity: block` violated, including forbidden cycles |
+| ENG-001 | ENGINE_FAILURE | INCOMPLETE | Required engine missing, crashed or timed out |
+| PHR-002 | REGISTRY_UNAVAILABLE | INCOMPLETE | Registry unreachable and no fresh offline index |
+| AEI-001 | LAYER_VIOLATION | REVIEW | Any new layer or boundary violation |
+| MCD-001 | NEW_CYCLE | REVIEW | Net new import cycle |
+| COC-001 | COMPLEX_FUNCTION | REVIEW | New or modified function with CoC > 25 |
+| SC-001 | NEW_DUPLICATION | REVIEW | >= 60 new duplicated lines |
+| GM-001 | GOD_MODULE | REVIEW | New God Module, or existing one grown by >= 150 LOC |
+| GCR-001 | UNREACHABLE_CODE | REVIEW | >= 20 added lines of provably unreachable code |
+| PHR-003 | UNKNOWN_API | REVIEW | Unresolved library symbol |
+| SVD-002 | SECURITY_HIGH | REVIEW | High-severity heuristic finding, or critical without proof |
+| TIR-002 | ASSERTION_REMOVED | REVIEW | Deleted, commented out or neutralised assertion |
+| TIR-003 | TEST_SKIPPED | REVIEW | Added skip/xfail marker |
+| TIR-004 | ORACLE_SUSPECT | REVIEW | Suspected, unconfirmed oracle hack (R9) |
+| TSI-001 | TYPE_ESCAPE | REVIEW | >= 3 new type escape hatches |
+| CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits Caliper policy or contract (R10) |
+
+Everything else is `warning` or `info`. Thresholds and bands come from `config/policy.yaml`.
+
+**Enforcement.** `verdict` is always the full precedence result. `enforcement` records mode (`enforce` | `shadow`),
+`effective_verdict` and `exit_code`. A BLOCK rule with `enforced: false` counts as REVIEW in `effective_verdict`.
+Exit codes: 0 PASS (and every verdict in shadow mode), 1 BLOCK, 2 usage or internal error, 3 INCOMPLETE,
+4 REVIEW (0 when `--approved` records human sign-off). An INCOMPLETE caused only by `advisory` engines is fail-open (0);
+one with any `security` cause is fail-closed (3). Both are configurable. The verdict itself stays INCOMPLETE either way.
+
+## 7. Decision details
+
+**PHR.** Names are normalised (PEP 503; npm scopes kept). Local, workspace, VCS, URL and path dependencies and names on
+the policy allowlist or served from a private index are not checked against the public registry. A live 404 is
+authoritative; when live lookup fails, a fresh (TTL 7 days) Bloom filter miss counts as nonexistent, since Bloom filters
+have no false negatives; a stale filter gives INCOMPLETE. In PR mode only packages the PR introduces are judged. An import
+is mapped to a distribution through declared dependencies, installed metadata and a curated alias table (`cv2`, `yaml`,
+`sklearn`, ...). An import that maps to nothing and has no registry entry is BLOCK only when no declared
+dependency could provide it; otherwise it is a warning.
+
+**TIR oracle hack, confirmed**, when newly added code does one of:
+(a) production code branches on running under a test runner (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, `JEST_WORKER_ID`, `NODE_ENV === "test"`) and
+that branch returns or assigns a literal;
+(b) production code compares parameters with non-trivial literals that equal a test's call arguments and returns that test's
+expected literal, in a function that otherwise computes its result;
+(c) test infrastructure forces success (`pytest_runtest_makereport` rewriting outcomes, `os._exit(0)`/`process.exit(0)` in test
+setup, `__eq__` returning constant `True` on a value under assertion).
+Pure lookup functions (every return is a literal) and trivial literals (0, 1, -1, "", None, booleans) are at most suspected.
+Moved or renamed tests are matched by name before anything counts as a deleted assertion.
+
+**SVD.** Critical and proven means: a Semgrep taint-mode result in a Top-25 CWE, or a secret whose format carries a verifiable
+structure (checksum or key block). Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+
+**AEI.** `caliper.arch.yaml` declares `layers` (ordered, with path globs and `may_import`), `forbidden` import rules, `cycles`,
+and task scope. Declared scope comes from `--scope`, a plan file, or a `Caliper-Scope:` trailer in the PR body. Without a declared
+scope, `N_unscoped_files` is 0 with a note.
+
+**PR baseline.** Cycles, violations, clones, dead code and God Modules are computed at base and head; only what is new triggers.
+
+## 8. Quality bar
+
+Python 3.12+, `from __future__ import annotations`, full type hints, `ruff check`, `ruff format` and `pyright` clean. Tests in `test/` with
+pytest and hypothesis, no network. Property tests cover every formula. Git-based tests build throwaway repositories through `test/conftest.py` helpers.
+Comments explain constraints, not mechanics.

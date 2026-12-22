@@ -1,0 +1,197 @@
+# Caliper default policy.
+#
+# A repository overrides any part of this file with `caliper.policy.yaml` or
+# `.caliper/policy.yaml`. Mappings are merged key by key; lists and scalars replace the
+# default. Misspelt rule ids, engine names and keys are rejected. In PR mode the file is
+# read from the base ref, so a change cannot weaken the gate that judges it.
+version: 1
+
+# band: BLOCK | INCOMPLETE | REVIEW | warning | info
+# enforced: a BLOCK rule with `enforced: false` counts as REVIEW in the effective verdict.
+rules:
+  # Supply chain
+  PHR-001: {band: BLOCK}             # SLOPSQUAT_RISK: package absent from its registry
+  PHR-002: {band: INCOMPLETE}        # REGISTRY_UNAVAILABLE
+  PHR-003: {band: REVIEW}            # UNKNOWN_API: unresolved library symbol
+  PHR-004: {band: warning, thresholds: {max_distance: 2, top_n: 5000}}   # typosquat suspect
+  PHR-005: {band: warning, thresholds: {min_age_days: 30}}               # newly published
+  PHR-006: {band: warning}           # import that maps to no distribution
+  # Security
+  SVD-001: {band: BLOCK}             # critical Top-25 CWE with taint proof, or verified secret
+  SVD-002: {band: REVIEW}            # high-severity heuristic, or critical without proof
+  SVD-003: {band: warning}           # medium severity
+  SVD-004: {band: info}              # low severity
+  # Test integrity
+  TIR-001: {band: BLOCK}             # confirmed oracle hack
+  TIR-002: {band: REVIEW}            # assertion deleted, commented out or neutralised
+  TIR-003: {band: REVIEW}            # skip / xfail added
+  TIR-004: {band: REVIEW}            # suspected, unconfirmed oracle hack
+  TIR-005: {band: warning}           # new test without assertions
+  # Architecture
+  ARCH-001: {band: BLOCK}            # contract rule declared `severity: block` violated
+  AEI-001: {band: REVIEW}            # layer or boundary violation
+  AEI-002: {band: warning}           # file modified outside the declared task scope
+  # Pipeline
+  ENG-001: {band: INCOMPLETE}        # required engine missing, crashed or timed out
+  CFG-001: {band: REVIEW}            # change edits Caliper policy or contract
+  # Structure
+  MCD-001: {band: REVIEW}            # net new import cycle
+  MCD-002: {band: info}              # existing cycle
+  COC-001: {band: REVIEW, thresholds: {max_cognitive: 25}}
+  COC-002: {band: info}              # above metrics.coc.excess_threshold
+  SC-001: {band: REVIEW, thresholds: {new_duplicated_lines: 60}}
+  SC-002: {band: info}               # existing clone
+  DEP-001: {band: warning}           # fan-out above metrics.dep.max_fan_out
+  GM-001: {band: REVIEW, thresholds: {growth_loc: 150}}   # size limits: languages.yaml
+  GM-002: {band: info}               # existing God Module
+  # Drift and hygiene
+  GCR-001: {band: REVIEW, thresholds: {added_unreachable_lines: 20}}
+  GCR-002: {band: warning}           # dead code below the gate threshold
+  CHR-001: {band: warning}           # high 14-day churn (longitudinal)
+  CHR-002: {band: info}              # change touches a historical hotspot
+  SSD-001: {band: info}              # linter code smell
+  TSI-001: {band: REVIEW, thresholds: {new_escapes: 3}}
+  TSI-002: {band: info}              # one new type escape hatch
+  FLOC-001: {band: warning}          # function length, limit per language
+  NCS-001: {band: warning}           # nesting depth, limit per language
+  PRV-001: {band: warning}           # title is not a Conventional Commit
+  PRV-002: {band: warning}           # changed files do not match the declared scope
+  PRV-003: {band: info}              # little test code relative to production code
+
+# required: a failure makes the run INCOMPLETE. criticality: `security` causes fail
+# closed, `advisory` causes fail open (see enforcement).
+engines:
+  ruff: {required: true, criticality: advisory, timeout_s: 60}
+  pyright: {required: true, criticality: advisory, timeout_s: 120}
+  semgrep: {required: true, criticality: security, timeout_s: 120}
+  secrets: {required: true, criticality: security, timeout_s: 60}
+  registry: {required: true, criticality: security, timeout_s: 60}
+  vulture: {required: true, criticality: advisory, timeout_s: 60}
+  biome: {required: true, criticality: advisory, timeout_s: 60}
+  clones: {required: true, criticality: advisory, timeout_s: 60}
+  reachability: {required: true, criticality: advisory, timeout_s: 60}
+  import_graph: {required: true, criticality: advisory, timeout_s: 60}
+  integrity: {required: true, criticality: security, timeout_s: 60}
+  history: {required: true, criticality: advisory, timeout_s: 240}
+  tsc: {required: false, criticality: advisory, timeout_s: 120}
+  pmd: {required: false, criticality: advisory, timeout_s: 120}
+  codeql: {required: false, criticality: security, timeout_s: 600}
+
+# Thresholds used by the advisory 0-5 scores (SDD section 5).
+metrics:
+  coc: {excess_threshold: 15}
+  sc: {min_tokens: 50, semantic_enabled: false, semantic_weight: 1.25}
+  dep: {max_fan_out: 15}
+  chr:
+    window_days: 14
+    baseline_churn: 0.03
+    hotspot_window_days: 90
+    hotspot_top_percent: 10
+  ssd:
+    ruff:
+      major:
+        - B006     # mutable default argument
+        - BLE001   # blind except
+        - E722     # bare except
+        - PLR0912  # too many branches
+        - PLR0913  # too many parameters
+        - PLR0915  # too many statements
+        - PLR1702  # too many nested blocks
+        - PLW0603  # global statement
+        - S110     # exception silently passed
+        - S112     # exception silently continued
+      minor:
+        - B007
+        - B904
+        - E711
+        - E712
+        - F841
+        - PIE790
+        - PLR2004  # magic value
+        - RET505
+        - SIM102
+        - SIM108
+    biome:
+      major:
+        - complexity/noExcessiveCognitiveComplexity
+        - complexity/useMaxParams
+        - suspicious/noEmptyBlockStatements
+        - suspicious/noDoubleEquals
+      minor:
+        - style/noMagicNumbers
+        - style/useConst
+        - suspicious/noConsole
+        - complexity/noUselessCatch
+  tir:
+    assertion_patterns: []
+  prv:
+    title_pattern: '^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^()\n]+\))?!?: \S.*'
+    max_changed_files: 30
+    min_test_to_code_ratio: 0.1
+
+registry:
+  ttl_days: 7                 # age limit of the offline Bloom filters
+  live_lookup: true
+  request_timeout_s: 5
+  max_workers: 8
+  cache_dir: null             # null: <engine dir>/cache
+  allowlist: {pypi: [], npm: []}         # never checked
+  private_packages: {pypi: [], npm: []}  # e.g. "acme-*", "@acme/*"
+  private_indexes: {pypi: [], npm: []}   # index URL prefixes
+
+enforcement:
+  mode: enforce               # enforce | shadow (shadow always exits 0)
+  incomplete_security: fail_closed
+  incomplete_advisory: fail_open
+  # Exit codes: 0 pass, 1 block, 2 usage or internal error, 3 incomplete,
+  # 4 review (0 with --approved).
+
+# Weights of the advisory composite index. Never affects the verdict.
+advisory_weights:
+  p1_struct: 0.30
+  p2_agentic: 0.25
+  p3_security: 0.25
+  p4_integrity: 0.20
+
+limits:
+  max_file_bytes: 2000000     # larger source files are reported as skipped
+
+# Never analysed. Use extend_exclude in a repository policy to add to this list.
+exclude:
+  - "**/.git/**"
+  - "**/.venv/**"
+  - "**/venv/**"
+  - "**/node_modules/**"
+  - "**/__pycache__/**"
+  - "**/vendor/**"
+  - "**/third_party/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "*.min.js"
+  - "*_pb2.py"
+  - "*_pb2_grpc.py"
+  - "*.generated.*"
+extend_exclude: []
+test_globs: []                # added to the per-language globs in languages.yaml
+
+# Whether test files are part of each metric's input.
+include_tests:
+  CoC: true
+  SC: false     # repetitive arrange/assert blocks are expected in tests
+  MCD: true
+  DEP: false
+  GM: false
+  AEI: true
+  CHR: true
+  GCR: false    # test functions are reached by the runner, not by code
+  SSD: true
+  PHR: true
+  SVD: true
+  TIR: true
+  FLOC: false
+  NCS: true
+  TSI: true     # `.unwrap()`-style escapes are still ignored in tests by the metric
+  PRV: true
+
+# Per-language threshold overrides, e.g. {python: {gm_max_loc: 800}}.
+languages: {}

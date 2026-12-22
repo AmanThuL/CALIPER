@@ -1,0 +1,53 @@
+# Example architecture contract for a layered service.
+#
+# Copy to the repository root as `caliper.arch.yaml` (or `.caliper/arch.yaml`) and adapt
+# the globs. Caliper reads it from the base ref of a pull request. This example file in
+# `config/` is documentation and is never applied automatically.
+version: 1
+
+# Ordered: a file belongs to the first layer whose `paths` match it. A layer may import
+# itself and the layers in `may_import`; anything else is a layer violation (REVIEW, or
+# BLOCK with `severity: block`). Files matching no layer are unconstrained.
+layers:
+  - name: interface
+    paths: ["src/app/api/**", "src/app/cli/**"]
+    may_import: [application, domain]
+  - name: application
+    paths: ["src/app/services/**"]
+    may_import: [domain, infrastructure]
+  - name: infrastructure
+    paths: ["src/app/db/**", "src/app/clients/**"]
+    may_import: [domain]
+  - name: domain
+    paths: ["src/app/domain/**"]
+    may_import: []
+    severity: block
+
+# Imports that must not exist, whatever the layers say. `from` and `to` are path globs of
+# repository files; `external` lists third-party or standard-library top-level names.
+forbidden:
+  - name: domain-stays-framework-free
+    from: ["src/app/domain/**"]
+    external: ["fastapi", "sqlalchemy", "requests"]
+    severity: block
+    message: "Domain code must not depend on frameworks or I/O libraries."
+  - name: no-test-code-in-production
+    from: ["src/**"]
+    to: ["test/**", "tests/**"]
+    severity: review
+
+# Every new import cycle is at least `severity`. A cycle with a member in a `forbidden`
+# scope takes that scope's severity.
+cycles:
+  severity: review
+  forbidden:
+    - name: acyclic-domain
+      paths: ["src/app/domain/**"]
+      severity: block
+
+# Task scope. The change's own declaration (`--scope`, a plan file or a `Caliper-Scope:`
+# trailer) takes precedence over `paths`. Files matching `always_allowed` are never
+# counted as unscoped.
+scope:
+  paths: []
+  always_allowed: ["test/**", "tests/**", "docs/**", "*.md", "*.lock"]

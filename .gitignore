@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Caliper runtime output and downloaded engine artefacts
+.caliper/cache/
+.caliper/reports/
+engine/bin/
+engine/cache/
+*.bloom

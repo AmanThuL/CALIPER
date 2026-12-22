@@ -1,0 +1,173 @@
+# Language profiles: the applicability matrix of SDD 4.2.
+#
+# matrix values: O = supported and mandatory, "Δ" = supported and optional,
+# "—" = not applicable. FLOC and NCS follow the CoC row and PRV is language independent;
+# the SDD table does not list these three.
+#
+# status: `active` languages are analysed. Files of `deferred` languages are counted and
+# reported as unsupported.
+#
+# Threshold limits are exclusive: a metric flags a value strictly greater than the limit.
+version: 1
+
+languages:
+  python:
+    display: "Python"
+    tier: 1
+    status: active
+    extensions: [".py", ".pyi"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "test_*.py", "*_test.py", "conftest.py"]
+  typescript:
+    display: "TypeScript"
+    tier: 1
+    status: active
+    extensions: [".ts", ".tsx", ".mts", ".cts"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*"]
+  javascript:
+    display: "JavaScript"
+    tier: 1
+    status: active
+    extensions: [".js", ".jsx", ".mjs", ".cjs"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*"]
+  go:
+    display: "Go"
+    tier: 1
+    status: deferred
+    extensions: [".go"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: "Δ", PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["*_test.go"]
+  rust:
+    display: "Rust"
+    tier: 1
+    status: deferred
+    extensions: [".rs"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["tests/**", "**/tests/**"]
+  java:
+    display: "Java"
+    tier: 2
+    status: deferred
+    extensions: [".java"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: "Δ", PRV: O}
+    thresholds: {floc_max: 80, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["**/src/test/**", "*Test.java", "*Tests.java", "*IT.java"]
+  kotlin:
+    display: "Kotlin"
+    tier: 2
+    status: deferred
+    extensions: [".kt", ".kts"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: "Δ", PRV: O}
+    thresholds: {floc_max: 80, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["**/src/test/**", "*Test.kt", "*Tests.kt"]
+  csharp:
+    display: "C#"
+    tier: 2
+    status: deferred
+    extensions: [".cs"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: "Δ", PRV: O}
+    thresholds: {floc_max: 80, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["**/*.Tests/**", "*Test.cs", "*Tests.cs"]
+  c:
+    display: "C"
+    tier: 2
+    status: deferred
+    extensions: [".c", ".h"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: "Δ", SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 80, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["test/**", "tests/**", "*_test.c", "test_*.c"]
+  cpp:
+    display: "C++"
+    tier: 2
+    status: deferred
+    extensions: [".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]
+    matrix:
+      {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
+       CHR: O, GCR: O, SSD: O, PHR: "Δ", SVD: O, TIR: O,
+       FLOC: O, NCS: O, TSI: O, PRV: O}
+    thresholds: {floc_max: 80, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["test/**", "tests/**", "*_test.cc", "*_test.cpp", "test_*.cpp"]
+  sql:
+    display: "SQL"
+    tier: 3
+    status: deferred
+    extensions: [".sql"]
+    matrix:
+      {CoC: "Δ", SC: O, MCD: "—", DEP: "—", GM: "—", AEI: "Δ",
+       CHR: O, GCR: "Δ", SSD: O, PHR: "—", SVD: O, TIR: "—",
+       FLOC: "Δ", NCS: "Δ", TSI: "—", PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: []
+  bash:
+    display: "Bash / Shell"
+    tier: 3
+    status: deferred
+    extensions: [".sh", ".bash", ".zsh"]
+    matrix:
+      {CoC: "Δ", SC: O, MCD: "—", DEP: "—", GM: "—", AEI: "Δ",
+       CHR: O, GCR: "Δ", SSD: O, PHR: "—", SVD: O, TIR: "—",
+       FLOC: "Δ", NCS: "Δ", TSI: "—", PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["*_test.sh", "*.bats"]
+  dockerfile:
+    display: "Dockerfile"
+    tier: 3
+    status: deferred
+    extensions: [".dockerfile"]
+    filenames: ["Dockerfile", "Dockerfile.*", "Containerfile"]
+    matrix:
+      {CoC: "—", SC: O, MCD: "—", DEP: "—", GM: "—", AEI: "Δ",
+       CHR: O, GCR: "Δ", SSD: O, PHR: O, SVD: O, TIR: "—",
+       FLOC: "—", NCS: "—", TSI: "—", PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: []
+  terraform:
+    display: "Terraform / HCL"
+    tier: 3
+    status: deferred
+    extensions: [".tf", ".tfvars", ".hcl"]
+    matrix:
+      {CoC: "—", SC: O, MCD: "—", DEP: "Δ", GM: "—", AEI: "Δ",
+       CHR: O, GCR: "Δ", SSD: O, PHR: O, SVD: O, TIR: "—",
+       FLOC: "—", NCS: "—", TSI: "—", PRV: O}
+    thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
+    test_globs: ["*.tftest.hcl"]
+
+# Source code outside the matrix, reported as unsupported language "other".
+other_extensions: [".clj", ".dart", ".erl", ".ex", ".exs", ".groovy", ".hs", ".jl", ".lua",
+                   ".m", ".ml", ".mm", ".nim", ".php", ".pl", ".ps1", ".r", ".rb", ".scala",
+                   ".sol", ".svelte", ".swift", ".vue", ".zig"]
