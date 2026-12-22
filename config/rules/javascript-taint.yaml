@@ -1,0 +1,527 @@
+# Caliper's own JavaScript and TypeScript taint rules (critical and high classes).
+#
+# Same contract as the Python file: flows stay inside one function, unknown calls do not
+# carry taint, and known value-preserving calls are propagators. The engine adapter rewrites
+# `node:x`, `fs/promises` and `fs-extra` module names to `x` / `fs` before analysis.
+rules:
+  - id: js.sql-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is concatenated into an SQL statement.
+    metadata:
+      cwe: CWE-89
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Use placeholders and a values array, e.g. db.query("... WHERE id = $1", [id]), or a
+        tagged template the driver escapes. Never pass user text to the *Unsafe raw APIs.
+    options: &options
+      taint_assume_safe_functions: true
+      taint_assume_safe_booleans: true
+      taint_assume_safe_numbers: true
+      taint_assume_safe_indexes: true
+    pattern-sources: &server
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.body
+              - pattern: $REQ.params
+              - pattern: $REQ.headers
+              - pattern: $REQ.cookies
+          - metavariable-regex: {metavariable: $REQ, regex: '^(req|request|ctx\.request|ctx\.req)$'}
+      - pattern: ctx.query
+      - pattern: ctx.params
+      # NestJS parameter decorators; numeric and boolean parameters are not sources.
+      - patterns:
+          - pattern-inside: |
+              $M(..., @$DEC(...) $X: $T, ...) { ... }
+          - metavariable-regex: {metavariable: $DEC, regex: '^(Query|Param|Body|Headers)$'}
+          - metavariable-regex: {metavariable: $T, regex: '^(?!(number|boolean)$)'}
+          - focus-metavariable: $X
+      # Next.js route handlers and server actions
+      - patterns:
+          - pattern-inside: |
+              export async function $VERB($REQ, ...) { ... }
+          - metavariable-regex: {metavariable: $VERB, regex: '^(GET|POST|PUT|PATCH|DELETE)$'}
+          - pattern-either:
+              - pattern: $REQ.nextUrl.searchParams.get(...)
+              - pattern: new URL($REQ.url).searchParams.get(...)
+              - pattern: $REQ.json()
+              - pattern: $REQ.formData()
+              - pattern: $REQ.text()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  export async function $VERB($REQ, {params}) { ... }
+              - pattern-inside: |
+                  export async function $VERB($REQ, {params}: $T) { ... }
+          - metavariable-regex: {metavariable: $VERB, regex: '^(GET|POST|PUT|PATCH|DELETE)$'}
+          - pattern: params.$NAME
+      - patterns:
+          - pattern-inside: |
+              function $F(..., $FORM: FormData, ...) { ... }
+          - pattern: $FORM.get(...)
+    pattern-sanitizers: &guards
+      # A value that was put to a membership, format or validator test counts as validated
+      # from there on. Presence tests (`if (!x)`) do not count.
+      - by-side-effect: true
+        patterns:
+          - pattern-either: &checks
+              - pattern: $A.includes($X)
+              - pattern: $A.has($X)
+              - pattern: $A.indexOf($X)
+              - pattern: $A.hasOwnProperty($X)
+              - pattern: $X.includes("...")
+              - pattern: $RE.test($X)
+              - pattern: $X.match($RE)
+              - pattern: $X.startsWith($PREFIX)
+              - pattern: $X in $A
+              - patterns:
+                  - pattern: $CHECK($X, ...)
+                  - metavariable-regex:
+                      metavariable: $CHECK
+                      regex: (?i)^([\w.$]*\.)?_{0,2}(is_?(valid|safe|allowed|permitted|trusted)\w*|validate\w*|verify\w*|check_?(?!_?output|_?call)\w*|(ensure|assert)_?(safe|valid|allowed)\w*|\w+_?is_?(valid|safe|allowed)|url_has_allowed_host_and_scheme)$
+          - focus-metavariable: $X
+    pattern-propagators: &flow
+      - patterns:
+          - pattern: $TO
+          - pattern-either:
+              - pattern: $X.$METHOD(...)
+              - pattern: String($X)
+              - pattern: decodeURIComponent($X)
+              - pattern: decodeURI($X)
+              - pattern: atob($X)
+              - pattern: Buffer.from($X, ...)
+              - pattern: JSON.parse($X, ...)
+              - pattern: JSON.stringify($X, ...)
+              - pattern: Object.values($X)
+              - pattern: Object.keys($X)
+              - pattern: Object.assign(..., $X, ...)
+              - pattern: path.join(..., $X, ...)
+              - pattern: path.resolve(..., $X, ...)
+              - pattern: path.normalize($X)
+              - pattern: util.format(..., $X, ...)
+              - pattern: new URL($X, ...)
+          # The captured expression must be the preserving call itself, not one that
+          # merely contains a method call.
+          - metavariable-regex:
+              metavariable: $TO
+              regex: '(?s)(?:^(?:String|decodeURIComponent|decodeURI|atob|unescape|Buffer\.from|JSON\.(?:parse|stringify)|Object\.(?:values|keys|entries|assign)|path\.(?:join|resolve|normalize)|(?:path\.)?(?:join|resolve|normalize)|util\.format|new\s+URL|Array\.from)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)$|^.*\.\s*(?:toString|trim|trimStart|trimEnd|toLowerCase|toUpperCase|toLocaleLowerCase|toLocaleUpperCase|replace|replaceAll|split|slice|substring|substr|concat|join|map|filter|reduce|find|at|pop|shift|get|getAll|padStart|padEnd|repeat|normalize|valueOf|entries|values|keys|flat|flatMap|reverse|sort)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)$)'
+        from: $X
+        to: $TO
+      - {pattern: $L.push($X), from: $X, to: $L, by-side-effect: true}
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($Q, ...)
+              - pattern: $DB.execute($Q, ...)
+              - pattern: $DB.raw($Q, ...)
+              - pattern: $DB.prepare($Q)
+              - pattern: $DB.$queryRawUnsafe($Q, ...)
+              - pattern: $DB.$executeRawUnsafe($Q, ...)
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?i)^.*(db|conn|connection|pool|client|sql|knex|sequelize|prisma|database|manager|datasource|queryrunner|mysql|pg)\w*(\(\))?$
+          - pattern-not: $DB.query({...}, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.all($Q, ...)
+              - pattern: $DB.each($Q, ...)
+              - pattern: $DB.run($Q, ...)
+              - pattern: $DB.exec($Q, ...)
+          - metavariable-regex: {metavariable: $DB, regex: '(?i)^(this\.)?(db|database|sqlite\w*)$'}
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: '$DB.query({..., text: $Q, ...}, ...)'
+          - focus-metavariable: $Q
+
+  - id: js.command-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data reaches a shell command.
+    metadata:
+      cwe: CWE-78
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Use execFile or spawn with an argument array and no shell, and check values against
+        an allowlist.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: child_process.exec($C, ...)
+              - pattern: child_process.execSync($C, ...)
+              - pattern: shelljs.exec($C, ...)
+              - pattern: execa.command($C, ...)
+              - pattern: execa.commandSync($C, ...)
+              - pattern: 'child_process.spawn($C, ..., {..., shell: true, ...})'
+              - pattern: 'child_process.spawnSync($C, ..., {..., shell: true, ...})'
+              - pattern: 'child_process.execFile($C, ..., {..., shell: true, ...}, ...)'
+              - pattern: 'child_process.$F($P, [..., $C, ...], {..., shell: true, ...})'
+              - pattern: >-
+                  child_process.$F("=~/^(.*\/)?(sh|bash|zsh|cmd|cmd\.exe|powershell|pwsh)$/",
+                  ["=~/^(-c|\/c|-Command)$/", $C, ...], ...)
+              - patterns:
+                  - pattern-inside: |
+                      $RUN = util.promisify(child_process.exec);
+                      ...
+                  - pattern: $RUN($C, ...)
+          - focus-metavariable: $C
+
+  - id: js.code-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is evaluated as code or as a server-side template.
+    metadata:
+      cwe: CWE-94
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Do not evaluate input. Parse data with JSON.parse or dispatch through a lookup
+        table, and pass values to templates as data.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: eval($X)
+              - pattern: new Function(..., $X)
+              - pattern: Function(..., $X)
+              - pattern: vm.runInNewContext($X, ...)
+              - pattern: vm.runInThisContext($X, ...)
+              - pattern: vm.runInContext($X, ...)
+              - pattern: new vm.Script($X, ...)
+              - pattern: require($X)
+              - pattern: ejs.render($X, ...)
+              - pattern: pug.render($X, ...)
+              - pattern: pug.compile($X, ...)
+              - pattern: nunjucks.renderString($X, ...)
+              - pattern: Handlebars.compile($X, ...)
+          - focus-metavariable: $X
+
+  - id: js.path-traversal
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is used in a filesystem path without confinement.
+    metadata:
+      cwe: CWE-22
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Reduce the value with path.basename, or path.resolve it and require the result to
+        start with the base directory plus path.sep.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fs.$F($P, ...)
+              - pattern: fs.promises.$F($P, ...)
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|readdir|readdirSync|open|openSync|copyFile|copyFileSync|rename|renameSync|remove|outputFile|readJson)$
+          - focus-metavariable: $P
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.sendFile($P, ...)
+              - pattern: $RES.download($P, ...)
+          - pattern-not: '$RES.sendFile($P, {..., root: $ROOT, ...}, ...)'
+          - pattern-not: '$RES.download($P, {..., root: $ROOT, ...}, ...)'
+          - pattern-not: '$RES.download($P, $NAME, {..., root: $ROOT, ...}, ...)'
+          - metavariable-regex: {metavariable: $RES, regex: '^(res|response|reply)\b'}
+          - focus-metavariable: $P
+
+  - id: js.ssrf
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data controls the destination of an outbound request.
+    metadata:
+      cwe: CWE-918
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Keep scheme and host constant, or parse with new URL() and compare hostname against
+        an allowlist before the request. Disable redirects when the host is checked.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers:
+      # Kept apart: in one list with `$X not in $A` the engine keeps only one of the
+      # two bindings of the same comparison.
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: $A.includes(new URL($X).$PART)
+              - pattern: $A.has(new URL($X).$PART)
+              - pattern: new URL($X).$PART !== $A
+              - pattern: new URL($X).$PART === $A
+              - pattern: new URL($X).$PART != $A
+              - pattern: |
+                  $P = new URL($X);
+                  ...
+                  if (<... $P.hostname ...>) { ... }
+              - pattern: |
+                  $P = new URL($X);
+                  ...
+                  if (<... $P.host ...>) { ... }
+              - pattern: |
+                  $P = new URL($X);
+                  ...
+                  if (<... $P.origin ...>) { ... }
+          - focus-metavariable: $X
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $A.includes($X)
+                  - metavariable-regex: {metavariable: $X, regex: '(?s)^(?!.*(urlparse|urlsplit|new URL)\b)'}
+              - patterns:
+                  - pattern: $A.has($X)
+                  - metavariable-regex: {metavariable: $X, regex: '(?s)^(?!.*(urlparse|urlsplit|new URL)\b)'}
+              - pattern: $RE.test($X)
+              - pattern: $X.startsWith($PREFIX)
+              - patterns:
+                  - pattern: $CHECK($X, ...)
+                  - metavariable-regex:
+                      metavariable: $CHECK
+                      regex: (?i)^([\w.$]*\.)?_{0,2}(is_?(valid|safe|allowed|permitted|trusted)\w*|validate\w*|verify\w*|check_?(?!_?output|_?call)\w*|(ensure|assert)_?(safe|valid|allowed)\w*|\w+_?is_?(valid|safe|allowed)|url_has_allowed_host_and_scheme)$
+          - focus-metavariable: $X
+      # A request's own Host header is how applications build links to themselves.
+      - pattern: $REQ.headers.host
+      # A literal or configured host followed by a separator leaves only path or query.
+      - pattern-regex: '`(?:https?:)?//[^/`$]+[/?][^`]*`'
+      - pattern-regex: '`/(?![/$\\])[^`]*`'
+      - pattern-regex: '`\$\{\s*(?:process\.env\.\w+|(?:this|config|env|settings)\.[\w.]+|[A-Z][A-Z0-9_]{2,}|\w*(?:BASE_URL|baseUrl|API_URL|apiUrl))\s*\}/[^`]*`'
+      - pattern: '"=~/^(https?:)?\/\/[^\/]+[\/?]/" + $X'
+      - pattern: '"=~/^\/[^\/]/" + $X'
+      - patterns:
+          - pattern: $BASE + $X
+          - metavariable-regex:
+              metavariable: $BASE
+              regex: ^((this|config|env|settings)\.[\w.]+|process\.env\.\w+|[A-Z][A-Z0-9_]{2,})$
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($U, ...)
+              - pattern: axios($U, ...)
+              - pattern: axios.get($U, ...)
+              - pattern: axios.post($U, ...)
+              - pattern: axios.put($U, ...)
+              - pattern: axios.patch($U, ...)
+              - pattern: axios.delete($U, ...)
+              - pattern: axios.head($U, ...)
+              - pattern: got($U, ...)
+              - pattern: got.get($U, ...)
+              - pattern: got.post($U, ...)
+              - pattern: needle.get($U, ...)
+              - pattern: superagent.get($U)
+              - pattern: undici.request($U, ...)
+              - pattern: undici.fetch($U, ...)
+              - pattern: http.get($U, ...)
+              - pattern: http.request($U, ...)
+              - pattern: https.get($U, ...)
+              - pattern: https.request($U, ...)
+          - pattern-not: axios({...}, ...)
+          - focus-metavariable: $U
+      - patterns:
+          - pattern-either:
+              - pattern: 'axios({..., url: $U, ...})'
+              - pattern: 'axios.request({..., url: $U, ...})'
+          - focus-metavariable: $U
+
+  - id: js.xss
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is written into an HTML response without escaping.
+    metadata:
+      cwe: CWE-79
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: >-
+        Render through an autoescaping template, escape before building markup, or send
+        JSON or text/plain instead.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      # Express sends strings as text/html.
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send(`...${$X}...`)
+              - pattern: $RES.send("..." + $X)
+              - pattern: $RES.send($X + "...")
+              - pattern: $RES.write(`...${$X}...`)
+              - pattern: $RES.write("..." + $X)
+              - pattern: $RES.end(`...${$X}...`)
+              - pattern: $RES.end("..." + $X)
+          - metavariable-regex: {metavariable: $RES, regex: '^(res|response|reply)\b'}
+          - focus-metavariable: $X
+      # A single request field sent back as the whole body.
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send($REQ.query.$NAME)
+              - pattern: $RES.send($REQ.params.$NAME)
+          - metavariable-regex: {metavariable: $RES, regex: '^(res|response|reply)\b'}
+      # Markup assembled from strings inside a request handler.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  function $F($REQ, $RES, ...) { ... }
+              - pattern-inside: |
+                  ($REQ, $RES, ...) => { ... }
+          - metavariable-regex: {metavariable: $REQ, regex: '^(req|request|_req)$'}
+          - pattern-either:
+              - patterns:
+                  - pattern: '`...${$X}...`'
+                  - pattern-regex: '(?i)`(?:[^`\\]|\\.)*?<[A-Za-z!/](?:[^`\\]|\\.)*`'
+              - pattern: '"=~/<[A-Za-z!\/]/" + $X'
+              - pattern: '$X + "=~/<[A-Za-z!\/]/"'
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: 'new Response($X, {..., headers: {..., $H: "=~/text\/html/", ...}, ...})'
+          - focus-metavariable: $X
+
+  - id: js.dom-xss
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: URL or request data is inserted into the document as markup.
+    metadata:
+      cwe: CWE-79
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: Assign textContent, or sanitise with DOMPurify before inserting markup.
+    options: *options
+    pattern-sources:
+      - pattern-either:
+          - pattern: location.hash
+          - pattern: location.search
+          - pattern: location.href
+          - pattern: location.pathname
+          - pattern: window.location.hash
+          - pattern: window.location.search
+          - pattern: window.location.href
+          - pattern: window.location.pathname
+          - pattern: document.location.hash
+          - pattern: document.location.search
+          - pattern: document.location.href
+          - pattern: document.URL
+          - pattern: document.documentURI
+          - pattern: document.referrer
+          - pattern: window.name
+          - pattern: new URLSearchParams(...).get(...)
+      - patterns:
+          - pattern-inside: |
+              $PARAMS = useSearchParams();
+              ...
+          - pattern: $PARAMS.get(...)
+      - patterns:
+          - pattern-either:
+              - pattern: req.query
+              - pattern: req.body
+              - pattern: req.params
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $EL.innerHTML = $X
+              - pattern: $EL.outerHTML = $X
+              - pattern: $EL.innerHTML += $X
+              - pattern: document.write($X)
+              - pattern: document.writeln($X)
+              - pattern: $EL.insertAdjacentHTML($POS, $X)
+              - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}} />'
+              - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}}>...</$TAG>'
+          - focus-metavariable: $X
+
+  - id: js.unsafe-deserialization
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is deserialised by a format that can run code.
+    metadata:
+      cwe: CWE-502
+      severity: critical
+      confidence: high
+      proof: taint
+      remediation: Parse untrusted input with JSON.parse and validate the result against a schema.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers: *guards
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-inside: |
+                      $LIB = require("node-serialize");
+                      ...
+                  - pattern: $LIB.unserialize($X)
+              - patterns:
+                  - pattern-inside: |
+                      import $LIB from "node-serialize";
+                      ...
+                  - pattern: $LIB.unserialize($X)
+              - patterns:
+                  - pattern-inside: |
+                      import * as $LIB from "node-serialize";
+                      ...
+                  - pattern: $LIB.unserialize($X)
+              - pattern: 'yaml.load($X, {..., schema: yaml.DEFAULT_FULL_SCHEMA, ...})'
+          - focus-metavariable: $X
+
+  - id: js.open-redirect
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Request data controls a redirect target.
+    metadata:
+      cwe: CWE-601
+      severity: high
+      confidence: medium
+      proof: taint
+      remediation: Redirect to fixed paths or compare the target host with an allowlist.
+    options: *options
+    pattern-sources: *server
+    pattern-sanitizers:
+      - by-side-effect: true
+        patterns:
+          - pattern-either: *checks
+          - focus-metavariable: $X
+      - pattern: $REQ.headers.host
+      - pattern-regex: '`(?:https?://[^/`$]+)?/(?![/$\\])[^`]*`'
+      - pattern: '"=~/^(https?:\/\/[^\/]+)?\/[^\/]/" + $X'
+    pattern-propagators: *flow
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: res.redirect($X)
+              - pattern: res.redirect($CODE, $X)
+              - pattern: response.redirect($X)
+              - pattern: NextResponse.redirect($X, ...)
+              - pattern: ctx.redirect($X)
+          - focus-metavariable: $X

@@ -1,0 +1,133 @@
+cwe: 502
+cases:
+  - name: py-pickle-cookie
+    ext: py
+    label: vuln
+    code: |
+      import base64
+      import pickle
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/prefs")
+      def prefs():
+          raw = base64.b64decode(request.cookies.get("prefs"))
+          return {"prefs": pickle.loads(raw)}
+  - name: py-yaml-load-body
+    ext: py
+    label: vuln
+    code: |
+      import yaml
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/import", methods=["POST"])
+      def load():
+          return {"doc": yaml.load(request.data, Loader=yaml.Loader)}
+  - name: py-pickle-upload
+    ext: py
+    label: vuln
+    code: |
+      import pickle
+      from flask import request
+
+      def restore():
+          upload = request.files["model"]
+          return pickle.load(upload.stream)
+  - name: py-torch-upload
+    ext: py
+    label: vuln
+    code: |
+      import io
+
+      import torch
+      from fastapi import FastAPI, Request
+
+      app = FastAPI()
+
+      @app.post("/weights")
+      async def weights(request: Request):
+          payload = await request.body()
+          return torch.load(io.BytesIO(payload)).keys()
+  - name: py-safe-load
+    ext: py
+    label: safe
+    code: |
+      import yaml
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/import", methods=["POST"])
+      def load():
+          return {"doc": yaml.safe_load(request.data)}
+  - name: py-json-loads
+    ext: py
+    label: safe
+    code: |
+      import base64
+      import json
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/prefs")
+      def prefs():
+          return json.loads(base64.b64decode(request.cookies.get("prefs")))
+  - name: py-pickle-local-cache
+    ext: py
+    label: safe
+    code: |
+      import pickle
+
+      def load_cache(path="cache/index.pkl"):
+          with open(path, "rb") as handle:
+              return pickle.load(handle)
+
+  - name: js-node-serialize
+    ext: js
+    label: vuln
+    code: |
+      const serialize = require("node-serialize");
+
+      app.get("/", (req, res) => {
+        const profile = Buffer.from(req.cookies.profile, "base64").toString();
+        res.json(serialize.unserialize(profile));
+      });
+  - name: ts-node-serialize-import
+    ext: ts
+    label: vuln
+    code: |
+      import serialize from "node-serialize";
+
+      app.post("/load", (req, res) => {
+        const state = serialize.unserialize(req.body.state);
+        res.json(state);
+      });
+  - name: js-yaml-full-schema
+    ext: js
+    label: vuln
+    code: |
+      const yaml = require("js-yaml");
+
+      app.post("/config", (req, res) => {
+        res.json(yaml.load(req.body.yaml, { schema: yaml.DEFAULT_FULL_SCHEMA }));
+      });
+  - name: ts-json-parse-cookie
+    ext: ts
+    label: safe
+    code: |
+      app.get("/", (req, res) => {
+        res.json(JSON.parse(Buffer.from(req.cookies.profile, "base64").toString()));
+      });
+  - name: js-yaml-default
+    ext: js
+    label: safe
+    code: |
+      const yaml = require("js-yaml");
+
+      app.post("/config", (req, res) => {
+        res.json(yaml.load(req.body.yaml));
+      });

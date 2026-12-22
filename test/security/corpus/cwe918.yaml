@@ -1,0 +1,186 @@
+cwe: 918
+cases:
+  - name: py-requests-get
+    ext: py
+    label: vuln
+    code: |
+      import requests
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/fetch")
+      def fetch():
+          return requests.get(request.args.get("url"), timeout=5).text
+  - name: py-urlopen-concat
+    ext: py
+    label: vuln
+    code: |
+      from urllib.request import urlopen
+      from django.http import HttpResponse
+
+      def proxy(request):
+          target = "http://" + request.GET["host"] + "/status"
+          return HttpResponse(urlopen(target).read(), content_type="text/plain")
+  - name: py-httpx-async-client
+    ext: py
+    label: vuln
+    code: |
+      import httpx
+      from fastapi import FastAPI
+
+      app = FastAPI()
+
+      @app.post("/hook")
+      async def hook(callback: str):
+          async with httpx.AsyncClient() as client:
+              await client.post(callback, json={"ok": True})
+  - name: py-session-object
+    ext: py
+    label: vuln
+    code: |
+      import requests
+      from flask import request
+
+      def preview():
+          session = requests.Session()
+          link = request.form["link"]
+          return session.get(link, timeout=3).content
+  - name: py-constant-host
+    ext: py
+    label: safe
+    code: |
+      import requests
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/weather")
+      def weather():
+          city = request.args.get("city")
+          return requests.get(f"https://api.weather.test/v1/{city}", timeout=5).json()
+  - name: py-query-params
+    ext: py
+    label: safe
+    code: |
+      import requests
+      from flask import Flask, request
+
+      app = Flask(__name__)
+      API_URL = "https://api.weather.test/search"
+
+      @app.route("/search")
+      def search():
+          return requests.get(API_URL, params={"q": request.args["q"]}, timeout=5).json()
+  - name: py-host-allowlist
+    ext: py
+    label: safe
+    code: |
+      from urllib.parse import urlparse
+
+      import requests
+      from flask import Flask, request, abort
+
+      app = Flask(__name__)
+      HOSTS = {"images.example.org"}
+
+      @app.route("/fetch")
+      def fetch():
+          url = request.args.get("url")
+          if urlparse(url).hostname not in HOSTS:
+              abort(400)
+          return requests.get(url, timeout=5, allow_redirects=False).content
+  - name: py-settings-base
+    ext: py
+    label: safe
+    code: |
+      import requests
+      from django.conf import settings
+
+      def profile(request):
+          user_id = request.GET["id"]
+          return requests.get(f"{settings.API_ROOT}/users/{user_id}", timeout=5)
+
+  - name: ts-fetch-param
+    ext: ts
+    label: vuln
+    code: |
+      export async function GET(request: Request) {
+        const target = new URL(request.url).searchParams.get("url")!;
+        const upstream = await fetch(target);
+        return new Response(upstream.body);
+      }
+  - name: js-axios-body
+    ext: js
+    label: vuln
+    code: |
+      const axios = require("axios");
+
+      app.post("/webhook/test", async (req, res) => {
+        const reply = await axios.post(req.body.url, { ping: true });
+        res.json({ status: reply.status });
+      });
+  - name: ts-fetch-host-template
+    ext: ts
+    label: vuln
+    code: |
+      app.get("/status", async (req, res) => {
+        const reply = await fetch(`http://${req.query.host}/health`);
+        res.json({ ok: reply.ok });
+      });
+  - name: js-http-get
+    ext: js
+    label: vuln
+    code: |
+      const http = require("http");
+
+      app.get("/avatar", (req, res) => {
+        http.get(req.query.src, (upstream) => upstream.pipe(res));
+      });
+  - name: ts-axios-config
+    ext: ts
+    label: vuln
+    code: |
+      import axios from "axios";
+
+      router.get("/proxy", async (req, res) => {
+        const { data } = await axios({ method: "get", url: req.query.u as string });
+        res.json(data);
+      });
+  - name: ts-constant-host
+    ext: ts
+    label: safe
+    code: |
+      app.get("/status", async (req, res) => {
+        const reply = await fetch(`https://api.internal.test/health/${req.query.id}`);
+        res.json({ ok: reply.ok });
+      });
+  - name: js-env-base
+    ext: js
+    label: safe
+    code: |
+      const axios = require("axios");
+
+      app.get("/orders/:id", async (req, res) => {
+        const reply = await axios.get(`${process.env.ORDERS_URL}/orders/${req.params.id}`);
+        res.json(reply.data);
+      });
+  - name: ts-hostname-allowlist
+    ext: ts
+    label: safe
+    code: |
+      const HOSTS = ["cdn.example.org"];
+
+      export async function GET(request: Request) {
+        const target = new URL(request.url).searchParams.get("url")!;
+        if (!HOSTS.includes(new URL(target).hostname)) {
+          return new Response("bad host", { status: 400 });
+        }
+        return fetch(target);
+      }
+  - name: js-browser-fetch
+    ext: js
+    label: safe
+    code: |
+      const id = new URLSearchParams(window.location.search).get("id");
+      fetch("/api/items/" + id).then((r) => r.json());

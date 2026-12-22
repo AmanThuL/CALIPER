@@ -1,0 +1,406 @@
+# Caliper's own Python syntactic rules. A match has no dataflow behind it, so none of these
+# can block: high severity asks for review, medium and low are warnings and notes.
+rules:
+  - id: py.sql-string-built
+    languages: [python]
+    severity: WARNING
+    message: SQL statement is assembled from strings instead of using bound parameters.
+    metadata:
+      cwe: CWE-89
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Pass values as bound parameters instead of formatting them into the statement.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: $CUR.execute($Q, ...)
+              - pattern: $CUR.executemany($Q, ...)
+              - pattern: sqlalchemy.text($Q)
+          - metavariable-pattern:
+              metavariable: $Q
+              pattern-either: &built
+                - patterns:
+                    - pattern: f"...{$V}..."
+                    # The regex sees only the text of the expression being examined.
+                    - pattern-regex: (?is).*\b(select\s.+\sfrom|insert\s+into|update\s.+\sset|delete\s+from)\b.*
+                    # `', '.join(COLUMNS)` and other constants are not input.
+                    - metavariable-regex:
+                        metavariable: $V
+                        regex: '^(?!(?:["'', ]*\.join\()?[A-Z_0-9]+\)?$)'
+                - patterns:
+                    - pattern-either:
+                        - pattern: '<... "=~/(?is).*(select .+ from|insert +into|update .+ set|delete +from)/" + $V ...>'
+                        - pattern: '"=~/(?is).*(select .+ from|insert +into|update .+ set|delete +from)/" % $V'
+                        - pattern: '"=~/(?is).*(select .+ from|insert +into|update .+ set|delete +from)/".format(..., $V, ...)'
+                    - metavariable-regex: {metavariable: $V, regex: '^(?![rRbBfF]?["''])'}
+      - patterns:
+          - pattern-inside: |
+              $Q = $BUILT
+              ...
+          - pattern: $CUR.execute($Q, ...)
+          - metavariable-pattern:
+              metavariable: $BUILT
+              pattern-either: *built
+
+  - id: py.shell-true-dynamic
+    languages: [python]
+    severity: WARNING
+    message: A shell runs a command line that is not a constant.
+    metadata:
+      cwe: CWE-78
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Pass an argument list and drop shell=True, or quote each value with shlex.quote.
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$F($C, ..., shell=True, ...)
+          - pattern: os.system($C)
+      - pattern-not: subprocess.$F("...", ..., shell=True, ...)
+      - pattern-not: os.system("...")
+
+  - id: py.tls-verification-disabled
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification is disabled.
+    metadata:
+      cwe: CWE-295
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Keep verification on; trust a private CA by pointing verify at its bundle.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.$F(..., verify=False, ...)
+              - pattern: httpx.$F(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: '$CTX.verify_mode = ssl.CERT_NONE'
+      - pattern: aiohttp.TCPConnector(..., ssl=False, ...)
+      - patterns:
+          - pattern: $SESSION.verify = False
+          - metavariable-regex: {metavariable: $SESSION, regex: '(?i).*(session|client|^s$)'}
+
+  - id: py.jwt-unverified
+    languages: [python]
+    severity: ERROR
+    message: A JSON Web Token is accepted without verifying its signature.
+    metadata:
+      cwe: CWE-347
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: >-
+        Verify the signature with a fixed algorithm list, e.g.
+        jwt.decode(token, key, algorithms=["HS256"]).
+    pattern-either:
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: jwt.decode(..., algorithms=[..., "none", ...], ...)
+      - pattern: jwt.encode(..., algorithm="none", ...)
+
+  - id: py.hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: A signing key or password is a literal in the source.
+    metadata:
+      cwe: CWE-798
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Load the value from the environment or a secret manager and rotate the exposed one.
+    patterns:
+      - pattern-either:
+          - pattern: $APP.secret_key = "$S"
+          - pattern: $APP.config["SECRET_KEY"] = "$S"
+          - pattern: $APP.config["JWT_SECRET_KEY"] = "$S"
+          - pattern: SECRET_KEY = "$S"
+          - pattern: JWT_SECRET = "$S"
+          - pattern: jwt.encode($P, "$S", ...)
+          - pattern: jwt.decode($T, "$S", ...)
+          - pattern: psycopg2.connect(..., password="$S", ...)
+          - pattern: pymysql.connect(..., password="$S", ...)
+          - pattern: mysql.connector.connect(..., password="$S", ...)
+          - pattern: redis.Redis(..., password="$S", ...)
+      - metavariable-regex:
+          metavariable: $S
+          regex: (?i)^(?!.*(change[-_ ]?me|example|placeholder|dummy|insecure|your[-_ ]|xxx|\$\{|<)).{3,}$
+
+  - id: py.weak-hash
+    languages: [python]
+    severity: WARNING
+    message: MD5 or SHA-1 is not collision resistant.
+    metadata:
+      cwe: CWE-327
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: >-
+        Use SHA-256, or a password hash (argon2, bcrypt, scrypt) for passwords. For a
+        non-security checksum pass usedforsecurity=False.
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5(...)
+          - pattern: hashlib.sha1(...)
+          - pattern: hashlib.new("=~/(?i)^(md5|sha1)$/", ...)
+      - pattern-not: hashlib.md5(..., usedforsecurity=False, ...)
+      - pattern-not: hashlib.sha1(..., usedforsecurity=False, ...)
+      - pattern-not: hashlib.new($N, ..., usedforsecurity=False, ...)
+
+  - id: py.weak-cipher
+    languages: [python]
+    severity: ERROR
+    message: Broken cipher or ECB mode.
+    metadata:
+      cwe: CWE-327
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Use authenticated encryption such as AES-GCM or ChaCha20-Poly1305.
+    pattern-either:
+      - pattern: Crypto.Cipher.DES.new(...)
+      - pattern: Crypto.Cipher.DES3.new(...)
+      - pattern: Crypto.Cipher.ARC4.new(...)
+      - pattern: Crypto.Cipher.Blowfish.new(...)
+      - pattern: Crypto.Cipher.AES.new($K, Crypto.Cipher.AES.MODE_ECB, ...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.ARC4(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.TripleDES(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.modes.ECB()
+
+  - id: py.insecure-random-secret
+    languages: [python]
+    severity: WARNING
+    message: A security token is generated with a predictable random number generator.
+    metadata:
+      cwe: CWE-338
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Use the secrets module (secrets.token_urlsafe, secrets.choice).
+    patterns:
+      - pattern-either:
+          - pattern: $NAME = <... random.$F(...) ...>
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*(token|secret|password|passwd|otp|nonce|api_?key|session_?id|csrf)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(random|randint|randrange|choice|choices|getrandbits|sample|uniform)$
+
+  - id: py.insecure-temp-file
+    languages: [python]
+    severity: WARNING
+    message: tempfile.mktemp returns a name another process can claim first.
+    metadata:
+      cwe: CWE-377
+      severity: medium
+      confidence: high
+      proof: pattern
+      remediation: Use tempfile.NamedTemporaryFile, mkstemp or TemporaryDirectory.
+    pattern-either:
+      - pattern: tempfile.mktemp(...)
+      - pattern: os.tempnam(...)
+      - pattern: os.tmpnam()
+
+  - id: py.permissive-cors-credentials
+    languages: [python]
+    severity: ERROR
+    message: Any origin may send credentialed cross-origin requests.
+    metadata:
+      cwe: CWE-942
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: List the allowed origins explicitly when credentials are enabled.
+    pattern-either:
+      - pattern: '$APP.add_middleware($M, ..., allow_origins=["*"], ..., allow_credentials=True, ...)'
+      - pattern: '$APP.add_middleware($M, ..., allow_credentials=True, ..., allow_origins=["*"], ...)'
+      - pattern: 'flask_cors.CORS($APP, ..., supports_credentials=True, ..., origins="*", ...)'
+      - pattern: 'flask_cors.CORS($APP, ..., origins="*", ..., supports_credentials=True, ...)'
+      - pattern: |
+          CORS_ALLOW_ALL_ORIGINS = True
+          ...
+          CORS_ALLOW_CREDENTIALS = True
+
+  - id: py.permissive-cors
+    languages: [python]
+    severity: INFO
+    message: Cross-origin requests are allowed from any origin.
+    metadata:
+      cwe: CWE-942
+      severity: low
+      confidence: medium
+      proof: pattern
+      remediation: Restrict origins to the applications that need access.
+    patterns:
+      - pattern: '$APP.add_middleware($M, ..., allow_origins=["*"], ...)'
+      - pattern-not: '$APP.add_middleware($M, ..., allow_credentials=True, ...)'
+
+  - id: py.xxe
+    languages: [python]
+    severity: ERROR
+    message: The XML parser resolves external entities.
+    metadata:
+      cwe: CWE-611
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Disable entity resolution and network access, or parse with defusedxml.
+    pattern-either:
+      - pattern: lxml.etree.XMLParser(..., resolve_entities=True, ...)
+      - pattern: lxml.etree.XMLParser(..., no_network=False, ...)
+      - pattern: $PARSER.setFeature(xml.sax.handler.feature_external_ges, True)
+
+  - id: py.unsafe-yaml-load
+    languages: [python]
+    severity: ERROR
+    message: yaml.load without a safe loader can construct arbitrary objects.
+    metadata:
+      cwe: CWE-502
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Use yaml.safe_load, or pass Loader=yaml.SafeLoader.
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load($X)
+      - pattern: yaml.load($X, Loader=yaml.Loader)
+      - pattern: yaml.load($X, Loader=yaml.UnsafeLoader)
+      - pattern: yaml.load($X, yaml.Loader)
+
+  - id: py.pickle-load
+    languages: [python]
+    severity: WARNING
+    message: Unpickling runs code chosen by whoever wrote the data.
+    metadata:
+      cwe: CWE-502
+      severity: medium
+      confidence: low
+      proof: pattern
+      remediation: Use a data-only format unless the source of the bytes is fully trusted.
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+
+  - id: py.unrestricted-upload
+    languages: [python]
+    severity: WARNING
+    message: An uploaded file is stored without checking its type.
+    metadata:
+      cwe: CWE-434
+      severity: medium
+      confidence: low
+      proof: pattern
+      remediation: >-
+        Check the extension (and content type) against an allowlist, sanitise the name with
+        secure_filename and store outside any served or executable directory.
+    patterns:
+      - pattern-inside: |
+          $F = flask.request.files[$K]
+          ...
+      - pattern: $F.save(...)
+      - pattern-not-inside: |
+          def $H(...):
+              ...
+              if <... $CHECK(...) ...>:
+                  ...
+              ...
+
+  - id: py.debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: Debug mode exposes internals and, for Werkzeug, a code console.
+    metadata:
+      cwe: CWE-489
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Read the debug flag from the environment and keep it off by default.
+    pattern-either:
+      - pattern: $APP.run(..., debug=True, ...)
+      - patterns:
+          - pattern: DEBUG = True
+          - pattern-inside: |
+              ...
+              ALLOWED_HOSTS = $H
+              ...
+
+  - id: py.csrf-disabled
+    languages: [python]
+    severity: WARNING
+    message: CSRF protection is switched off.
+    metadata:
+      cwe: CWE-352
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: >-
+        Keep CSRF protection for cookie-authenticated endpoints; exempt only routes that
+        authenticate every request another way.
+    pattern-either:
+      - pattern: |
+          @django.views.decorators.csrf.csrf_exempt
+          def $F(...):
+              ...
+      - pattern: $APP.config["WTF_CSRF_ENABLED"] = False
+      - pattern: WTF_CSRF_ENABLED = False
+
+  - id: py.exception-to-client
+    languages: [python]
+    severity: WARNING
+    message: A stack trace or exception text is returned to the client.
+    metadata:
+      cwe: CWE-209
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Log the exception and return a generic error message.
+    patterns:
+      - pattern-inside: |
+          @$APP.$ROUTE(...)
+          def $F(...):
+              ...
+      - pattern-either:
+          - pattern: return traceback.format_exc()
+          - pattern: return traceback.format_exc(), $CODE
+          - pattern: 'return {..., $K: traceback.format_exc(), ...}'
+
+  - id: py.world-writable
+    languages: [python]
+    severity: WARNING
+    message: File permissions let any local user write.
+    metadata:
+      cwe: CWE-732
+      severity: medium
+      confidence: high
+      proof: pattern
+      remediation: Grant the narrowest mode needed, e.g. 0o600 or 0o640.
+    pattern-either:
+      - pattern: os.chmod($P, 0o777)
+      - pattern: os.chmod($P, 0o666)
+
+  - id: py.request-without-timeout
+    languages: [python]
+    severity: INFO
+    message: Outbound request without a timeout can hang the caller indefinitely.
+    metadata:
+      cwe: CWE-400
+      severity: low
+      confidence: high
+      proof: pattern
+      remediation: Pass timeout= on every call.
+    patterns:
+      - pattern-either:
+          - pattern: requests.get(...)
+          - pattern: requests.post(...)
+          - pattern: requests.put(...)
+          - pattern: requests.patch(...)
+          - pattern: requests.delete(...)
+          - pattern: requests.head(...)
+          - pattern: requests.request(...)
+          - pattern: urllib.request.urlopen(...)
+      - pattern-not: requests.$F(..., timeout=$T, ...)
+      - pattern-not: requests.$F(..., **$KW)
+      - pattern-not: urllib.request.urlopen(..., timeout=$T, ...)
+      - pattern-not: urllib.request.urlopen($U, $D, $T)

@@ -1,0 +1,310 @@
+# Caliper's own JavaScript and TypeScript syntactic rules. None of these can block: high
+# severity asks for review, medium and low are warnings and notes.
+rules:
+  - id: js.sql-string-built
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: SQL statement is assembled from strings instead of using placeholders.
+    metadata:
+      cwe: CWE-89
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Use placeholders and a values array instead of building the statement.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($Q, ...)
+              - pattern: $DB.execute($Q, ...)
+              - pattern: $DB.raw($Q, ...)
+              - pattern: $DB.$queryRawUnsafe($Q, ...)
+              - pattern: $DB.$executeRawUnsafe($Q, ...)
+          - metavariable-pattern:
+              metavariable: $Q
+              pattern-either: &built
+                - patterns:
+                    - pattern: '`...${$V}...`'
+                    # The regex sees only the text of the expression being examined.
+                    - pattern-regex: (?is).*(select .+ from|insert +into|update .+ set|delete +from).*
+                    - metavariable-regex:
+                        metavariable: $V
+                        regex: '^(?!(?:[A-Z_0-9]+\.join\([^)]*\)|[A-Z_0-9]+)$)'
+                - patterns:
+                    - pattern: '<... "=~/(?is).*(select .+ from|insert +into|update .+ set|delete +from)/" + $V ...>'
+                    - metavariable-regex: {metavariable: $V, regex: '^(?![`"''])'}
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  const $Q = $BUILT;
+                  ...
+              - pattern-inside: |
+                  let $Q = $BUILT;
+                  ...
+          - pattern-either:
+              - pattern: $DB.query($Q, ...)
+              - pattern: $DB.execute($Q, ...)
+          - metavariable-pattern:
+              metavariable: $BUILT
+              pattern-either: *built
+
+  - id: js.shell-command-built
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A shell runs a command line that is not a constant.
+    metadata:
+      cwe: CWE-78
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Use execFile or spawn with an argument array and no shell.
+    patterns:
+      - pattern-either:
+          - pattern: child_process.exec($C, ...)
+          - pattern: child_process.execSync($C, ...)
+      - pattern-not: child_process.exec("...", ...)
+      - pattern-not: child_process.execSync("...", ...)
+
+  - id: js.dynamic-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A non-constant string is evaluated as code.
+    metadata:
+      cwe: CWE-94
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Replace eval and the Function constructor with JSON.parse or a lookup table.
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: new Function(..., $X)
+      - pattern-not: eval("...")
+      - pattern-not: new Function(..., "...")
+
+  - id: js.tls-verification-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification is disabled.
+    metadata:
+      cwe: CWE-295
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Keep verification on and add the private CA to the `ca` option.
+    pattern-either:
+      - pattern: '{..., rejectUnauthorized: false, ...}'
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+      - pattern: process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
+
+  - id: js.jwt-unverified
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A JSON Web Token is accepted without a signature check.
+    metadata:
+      cwe: CWE-347
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Call jwt.verify with the key and a fixed algorithms list without "none".
+    pattern-either:
+      - pattern: 'jsonwebtoken.verify($T, $K, {..., algorithms: [..., "none", ...], ...}, ...)'
+      - pattern: 'jsonwebtoken.sign($P, $K, {..., algorithm: "none", ...}, ...)'
+
+  - id: js.jwt-decode-only
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: jwt.decode does not verify the signature.
+    metadata:
+      cwe: CWE-347
+      severity: medium
+      confidence: low
+      proof: pattern
+      remediation: Use jwt.verify before trusting any claim.
+    pattern: jsonwebtoken.decode(...)
+
+  - id: js.hardcoded-secret
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A signing key or password is a literal in the source.
+    metadata:
+      cwe: CWE-798
+      severity: high
+      confidence: medium
+      proof: pattern
+      remediation: Load the value from the environment or a secret manager and rotate the exposed one.
+    patterns:
+      - pattern-either:
+          - pattern: jsonwebtoken.sign($P, "$S", ...)
+          - pattern: jsonwebtoken.verify($T, "$S", ...)
+          - pattern: 'express-session({..., secret: "$S", ...})'
+          - pattern: 'session({..., secret: "$S", ...})'
+          - pattern: cookieParser("$S", ...)
+          - pattern: 'mysql.createConnection({..., password: "$S", ...})'
+          - pattern: 'mysql.createPool({..., password: "$S", ...})'
+          - pattern: 'new Pool({..., password: "$S", ...})'
+      - metavariable-regex:
+          metavariable: $S
+          regex: (?i)^(?!.*(change[-_ ]?me|example|placeholder|dummy|insecure|your[-_ ]|xxx|\$\{|<)).{3,}$
+
+  - id: js.weak-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: MD5 or SHA-1 is not collision resistant.
+    metadata:
+      cwe: CWE-327
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Use SHA-256, or scrypt, bcrypt or argon2 for passwords.
+    pattern: crypto.createHash("=~/(?i)^(md5|sha1)$/")
+
+  - id: js.weak-cipher
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Broken cipher or ECB mode.
+    metadata:
+      cwe: CWE-327
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Use an authenticated cipher such as aes-256-gcm with a fresh IV.
+    pattern-either:
+      - pattern: crypto.createCipheriv("=~/(?i)^(des|des-ede|des-ede3|rc4|bf|rc2)\b|-ecb$/", ...)
+      - pattern: crypto.createCipher(...)
+
+  - id: js.insecure-random-secret
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A security token is generated with Math.random.
+    metadata:
+      cwe: CWE-338
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Use crypto.randomBytes, crypto.randomUUID or crypto.getRandomValues.
+    patterns:
+      - pattern-either:
+          - pattern: const $NAME = <... Math.random() ...>;
+          - pattern: let $NAME = <... Math.random() ...>;
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i).*(token|secret|password|passwd|otp|nonce|api_?key|session_?id|csrf)
+
+  - id: js.permissive-cors-credentials
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Any origin may send credentialed cross-origin requests.
+    metadata:
+      cwe: CWE-942
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: List the allowed origins explicitly when credentials are enabled.
+    pattern-either:
+      - pattern: 'cors({..., origin: true, ..., credentials: true, ...})'
+      - pattern: 'cors({..., credentials: true, ..., origin: true, ...})'
+      - pattern: 'cors({..., origin: "*", ..., credentials: true, ...})'
+      - pattern: 'cors({..., credentials: true, ..., origin: "*", ...})'
+
+  - id: js.permissive-cors
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Cross-origin requests are allowed from any origin.
+    metadata:
+      cwe: CWE-942
+      severity: low
+      confidence: medium
+      proof: pattern
+      remediation: Restrict origins to the applications that need access.
+    patterns:
+      - pattern-either:
+          - pattern: cors()
+          - pattern: 'cors({..., origin: "*", ...})'
+      - pattern-inside: $APP.use(...)
+      - pattern-not: 'cors({..., credentials: true, ...})'
+
+  - id: js.insecure-cookie
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A cookie is readable by scripts or sent without TLS.
+    metadata:
+      cwe: CWE-1004
+      severity: medium
+      confidence: medium
+      proof: pattern
+      remediation: Set httpOnly, secure and sameSite on session cookies.
+    patterns:
+      - pattern-either:
+          - pattern: '$RES.cookie($N, $V, {..., httpOnly: false, ...})'
+          - pattern: '$RES.cookie($N, $V, {..., secure: false, ...})'
+
+  - id: js.html-injection-sink
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Markup that is not a constant is inserted without sanitising.
+    metadata:
+      cwe: CWE-79
+      severity: medium
+      confidence: low
+      proof: pattern
+      remediation: Assign textContent, or sanitise with DOMPurify first.
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $X
+          - pattern: $EL.outerHTML = $X
+          - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}} />'
+          - pattern: '<$TAG dangerouslySetInnerHTML={{__html: $X}}>...</$TAG>'
+      - metavariable-pattern:
+          metavariable: $X
+          patterns:
+            - pattern-not: '"..."'
+            - pattern-not: DOMPurify.sanitize(...)
+            - pattern-not: sanitizeHtml(...)
+            - pattern-not: sanitize(...)
+            - pattern-not: JSON.stringify(...)
+
+  - id: js.xxe
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: The XML parser substitutes external entities.
+    metadata:
+      cwe: CWE-611
+      severity: high
+      confidence: high
+      proof: pattern
+      remediation: Leave entity substitution (noent) off.
+    pattern: '$LIB.parseXml($X, {..., noent: true, ...})'
+
+  - id: js.unrestricted-upload
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Uploads are accepted without a file type filter.
+    metadata:
+      cwe: CWE-434
+      severity: medium
+      confidence: low
+      proof: pattern
+      remediation: Give multer a fileFilter and size limits, and store outside the served tree.
+    pattern-either:
+      - patterns:
+          - pattern: 'multer({...})'
+          - pattern-not: 'multer({..., fileFilter: $F, ...})'
+      - pattern: multer()
+
+  - id: js.stack-trace-to-client
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A stack trace is returned to the client.
+    metadata:
+      cwe: CWE-209
+      severity: medium
+      confidence: high
+      proof: pattern
+      remediation: Log the error and send a generic message.
+    patterns:
+      - pattern-either:
+          - pattern: $RES.send($ERR.stack)
+          - pattern: $RES.json($ERR.stack)
+          - pattern: $RES.status($C).send($ERR.stack)
+          - pattern: '$RES.status($C).json({..., $K: $ERR.stack, ...})'
+          - pattern: '$RES.json({..., $K: $ERR.stack, ...})'

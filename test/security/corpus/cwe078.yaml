@@ -1,0 +1,235 @@
+cwe: 78
+cases:
+  - name: py-os-system
+    ext: py
+    label: vuln
+    code: |
+      import os
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/ping")
+      def ping():
+          host = request.args.get("host")
+          os.system("ping -c 1 " + host)
+          return "ok"
+  - name: py-check-output-shell
+    ext: py
+    label: vuln
+    code: |
+      import subprocess
+      from fastapi import FastAPI
+
+      app = FastAPI()
+
+      @app.get("/lookup")
+      def lookup(domain: str):
+          return subprocess.check_output(f"nslookup {domain}", shell=True)
+  - name: py-route-path-param-popen
+    ext: py
+    label: vuln
+    code: |
+      import os
+      from flask import Flask
+
+      app = Flask(__name__)
+
+      @app.route("/logs/<service>")
+      def logs(service):
+          return os.popen("journalctl -u %s" % service).read()
+  - name: py-sh-dash-c
+    ext: py
+    label: vuln
+    code: |
+      import subprocess
+
+      def handler(event, context):
+          archive = event["queryStringParameters"]["file"]
+          subprocess.run(["sh", "-c", "tar -tf " + archive], check=True)
+  - name: py-class-attribute-flow
+    ext: py
+    label: vuln
+    code: |
+      import os
+      from flask import request
+
+      class Job:
+          def load(self):
+              self.name = request.args.get("name")
+
+          def run(self):
+              os.system("run-job " + self.name)
+  - name: py-argument-list
+    ext: py
+    label: safe
+    code: |
+      import subprocess
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/ping")
+      def ping():
+          host = request.args.get("host")
+          return subprocess.check_output(["ping", "-c", "1", "--", host])
+  - name: py-shlex-quote
+    ext: py
+    label: safe
+    code: |
+      import os
+      import shlex
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/ping")
+      def ping():
+          host = request.args.get("host")
+          os.system("ping -c 1 " + shlex.quote(host))
+          return "ok"
+  - name: py-allowlist-lookup
+    ext: py
+    label: safe
+    code: |
+      import os
+      from flask import Flask, request
+
+      app = Flask(__name__)
+      COMMANDS = {"disk": "df -h", "mem": "free -m"}
+
+      @app.route("/status")
+      def status():
+          what = request.args.get("what", "disk")
+          os.system(COMMANDS[what])
+          os.system(COMMANDS.get(what, "true"))
+          return "ok"
+  - name: py-validated-regex
+    ext: py
+    label: safe
+    code: |
+      import os
+      import re
+      from flask import Flask, request, abort
+
+      app = Flask(__name__)
+
+      @app.route("/ping")
+      def ping():
+          host = request.args.get("host", "")
+          if not re.fullmatch(r"[a-z0-9.-]+", host):
+              abort(400)
+          os.system(f"ping -c 1 {host}")
+          return "ok"
+  - name: py-cli-tool
+    ext: py
+    label: safe
+    code: |
+      import argparse
+      import subprocess
+
+      def main():
+          parser = argparse.ArgumentParser()
+          parser.add_argument("command")
+          args = parser.parse_args()
+          subprocess.run(args.command, shell=True)
+
+  - name: ts-exec-template
+    ext: ts
+    label: vuln
+    code: |
+      import { exec } from "child_process";
+      import express from "express";
+
+      const app = express();
+
+      app.get("/convert", (req, res) => {
+        exec(`convert ${req.query.file} out.png`, (err) => res.send("done"));
+      });
+  - name: js-execsync-require
+    ext: js
+    label: vuln
+    code: |
+      const cp = require("node:child_process");
+
+      module.exports = (req, res) => {
+        const branch = req.body.branch;
+        const out = cp.execSync("git log " + branch);
+        res.end(out);
+      };
+  - name: ts-promisified
+    ext: ts
+    label: vuln
+    code: |
+      import { exec } from "child_process";
+      import { promisify } from "util";
+
+      const run = promisify(exec);
+
+      export async function POST(request: Request) {
+        const { url } = await request.json();
+        await run("yt-dlp " + url);
+        return new Response("ok");
+      }
+  - name: js-spawn-shell
+    ext: js
+    label: vuln
+    code: |
+      const { spawn } = require("child_process");
+
+      app.post("/backup", (req, res) => {
+        spawn("tar", ["-czf", "b.tgz", req.body.dir], { shell: true });
+        res.sendStatus(202);
+      });
+  - name: ts-default-import
+    ext: ts
+    label: vuln
+    code: |
+      import cp from "child_process";
+
+      router.get("/whois/:domain", (req, res) => {
+        cp.exec("whois " + req.params.domain, (e, out) => res.send(out));
+      });
+  - name: ts-execfile-array
+    ext: ts
+    label: safe
+    code: |
+      import { execFile } from "child_process";
+
+      app.get("/convert", (req, res) => {
+        execFile("convert", [String(req.query.file), "out.png"], () => res.send("done"));
+      });
+  - name: js-regexp-exec
+    ext: js
+    label: safe
+    code: |
+      const VERSION = /^v(\d+)/;
+
+      app.get("/v", (req, res) => {
+        const match = VERSION.exec(req.query.tag);
+        res.json({ major: match ? match[1] : null });
+      });
+  - name: ts-allowlist
+    ext: ts
+    label: safe
+    code: |
+      import { exec } from "child_process";
+
+      const SERVICES = new Set(["nginx", "redis"]);
+
+      app.get("/restart", (req, res) => {
+        const name = req.query.name as string;
+        if (!SERVICES.has(name)) return res.status(400).end();
+        exec(`systemctl restart ${name}`);
+        res.end();
+      });
+  - name: js-spawn-no-shell
+    ext: js
+    label: safe
+    code: |
+      const { spawn } = require("child_process");
+
+      app.post("/backup", (req, res) => {
+        spawn("tar", ["-czf", "b.tgz", "--", req.body.dir]);
+        res.sendStatus(202);
+      });

@@ -1,0 +1,151 @@
+cwe: 94
+cases:
+  - name: py-eval-calculator
+    ext: py
+    label: vuln
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/calc")
+      def calc():
+          return str(eval(request.args.get("expr")))
+  - name: py-ssti-render-string
+    ext: py
+    label: vuln
+    also: [79]  # the same string is also reflected unescaped
+    code: |
+      from flask import Flask, request, render_template_string
+
+      app = Flask(__name__)
+
+      @app.route("/hello")
+      def hello():
+          name = request.args.get("name", "world")
+          return render_template_string("<h1>Hello %s</h1>" % name)
+  - name: py-exec-body
+    ext: py
+    label: vuln
+    code: |
+      from fastapi import FastAPI
+      from pydantic import BaseModel
+
+      app = FastAPI()
+
+      class Script(BaseModel):
+          source: str
+
+      @app.post("/run")
+      def run(script: Script):
+          scope = {}
+          exec(script.source, scope)
+          return {"ok": True}
+  - name: py-jinja-template
+    ext: py
+    label: vuln
+    code: |
+      import jinja2
+      from django.http import HttpResponse
+
+      def preview(request):
+          template = jinja2.Template(request.POST["body"])
+          return HttpResponse(template.render(), content_type="text/plain")
+  - name: py-literal-eval
+    ext: py
+    label: safe
+    code: |
+      import ast
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/parse")
+      def parse():
+          return {"value": ast.literal_eval(request.args.get("v"))}
+  - name: py-template-variables
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request, render_template_string
+
+      app = Flask(__name__)
+
+      @app.route("/hello")
+      def hello():
+          name = request.args.get("name", "world")
+          return render_template_string("<h1>Hello {{ name }}</h1>", name=name)
+  - name: py-model-eval-mode
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/predict", methods=["POST"])
+      def predict():
+          model.eval()
+          return {"y": model(request.get_json()["x"])}
+
+  - name: ts-eval
+    ext: ts
+    label: vuln
+    code: |
+      app.get("/calc", (req, res) => {
+        res.json({ result: eval(req.query.expr as string) });
+      });
+  - name: js-new-function
+    ext: js
+    label: vuln
+    code: |
+      app.post("/filter", (req, res) => {
+        const predicate = new Function("row", "return " + req.body.where);
+        res.json(rows.filter(predicate));
+      });
+  - name: ts-vm-run
+    ext: ts
+    label: vuln
+    code: |
+      import vm from "vm";
+
+      export async function POST(request: Request) {
+        const { code } = await request.json();
+        return Response.json({ out: vm.runInNewContext(code, {}) });
+      }
+  - name: js-ejs-template
+    ext: js
+    label: vuln
+    code: |
+      const ejs = require("ejs");
+
+      app.get("/page", (req, res) => {
+        res.send(ejs.render(req.query.template, { user: "a" }));
+      });
+  - name: ts-json-parse
+    ext: ts
+    label: safe
+    code: |
+      app.get("/calc", (req, res) => {
+        res.json({ result: JSON.parse(req.query.value as string) });
+      });
+  - name: js-dispatch-table
+    ext: js
+    label: safe
+    code: |
+      const OPS = { sum: (a) => a.reduce((x, y) => x + y, 0) };
+
+      app.post("/op", (req, res) => {
+        const op = OPS[req.body.name];
+        if (!op) return res.status(400).end();
+        res.json({ value: op(req.body.values) });
+      });
+  - name: js-ejs-data
+    ext: js
+    label: safe
+    code: |
+      const ejs = require("ejs");
+
+      app.get("/page", (req, res) => {
+        res.send(ejs.render("<p><%= name %></p>", { name: req.query.name }));
+      });

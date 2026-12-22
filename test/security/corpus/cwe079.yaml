@@ -1,0 +1,159 @@
+cwe: 79
+cases:
+  - name: py-fstring-response
+    ext: py
+    label: vuln
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/hello")
+      def hello():
+          name = request.args.get("name")
+          return f"<h1>Hello {name}</h1>"
+  - name: py-make-response-concat
+    ext: py
+    label: vuln
+    code: |
+      from flask import Flask, request, make_response
+
+      app = Flask(__name__)
+
+      @app.route("/search")
+      def search():
+          page = "<p>No results for " + request.args["q"] + "</p>"
+          return make_response(page)
+  - name: py-django-httpresponse
+    ext: py
+    label: vuln
+    code: |
+      from django.http import HttpResponse
+
+      def greet(request):
+          return HttpResponse("<b>%s</b>" % request.GET.get("who", ""))
+  - name: py-fastapi-htmlresponse
+    ext: py
+    label: vuln
+    code: |
+      from fastapi import FastAPI
+      from fastapi.responses import HTMLResponse
+
+      app = FastAPI()
+
+      @app.get("/profile", response_class=HTMLResponse)
+      def profile(bio: str):
+          return HTMLResponse("<div>{}</div>".format(bio))
+  - name: py-escaped
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      from markupsafe import escape
+
+      app = Flask(__name__)
+
+      @app.route("/hello")
+      def hello():
+          return f"<h1>Hello {escape(request.args.get('name'))}</h1>"
+  - name: py-autoescaped-template
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request, render_template
+
+      app = Flask(__name__)
+
+      @app.route("/hello")
+      def hello():
+          return render_template("hello.html", name=request.args.get("name"))
+  - name: py-json-response
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request, jsonify
+
+      app = Flask(__name__)
+
+      @app.route("/echo", methods=["POST"])
+      def echo():
+          body = request.get_json()
+          if request.args.get("raw"):
+              return {"message": f"<{body['m']}>"}
+          return jsonify(message=body["m"])
+
+  - name: ts-res-send-template
+    ext: ts
+    label: vuln
+    code: |
+      app.get("/hello", (req, res) => {
+        res.send(`<h1>Hello ${req.query.name}</h1>`);
+      });
+  - name: js-res-send-direct
+    ext: js
+    label: vuln
+    code: |
+      app.get("/echo", (req, res) => {
+        res.status(200).send(req.query.message);
+      });
+  - name: js-html-variable
+    ext: js
+    label: vuln
+    code: |
+      function results(req, res) {
+        const term = req.query.q;
+        const html = "<ul><li>" + term + "</li></ul>";
+        res.setHeader("Content-Type", "text/html");
+        res.end(html);
+      }
+  - name: js-dom-innerhtml
+    ext: js
+    label: vuln
+    code: |
+      const q = new URLSearchParams(window.location.search).get("q");
+      document.getElementById("out").innerHTML = "Results for " + q;
+  - name: tsx-dangerous-html
+    ext: tsx
+    label: vuln
+    code: |
+      import { useSearchParams } from "next/navigation";
+
+      export default function Page() {
+        const searchParams = useSearchParams();
+        const banner = searchParams.get("banner") ?? "";
+        return <div dangerouslySetInnerHTML={{ __html: banner }} />;
+      }
+  - name: ts-res-json
+    ext: ts
+    label: safe
+    code: |
+      app.get("/hello", (req, res) => {
+        res.json({ greeting: `Hello ${req.query.name}` });
+      });
+  - name: js-escaped-send
+    ext: js
+    label: safe
+    code: |
+      const escapeHtml = require("escape-html");
+
+      app.get("/hello", (req, res) => {
+        res.send(`<h1>Hello ${escapeHtml(req.query.name)}</h1>`);
+      });
+  - name: js-text-content
+    ext: js
+    label: safe
+    code: |
+      const q = new URLSearchParams(window.location.search).get("q");
+      document.getElementById("out").textContent = "Results for " + q;
+  - name: tsx-sanitized
+    ext: tsx
+    label: safe
+    code: |
+      import DOMPurify from "dompurify";
+      import { useSearchParams } from "next/navigation";
+
+      export default function Page() {
+        const searchParams = useSearchParams();
+        const banner = DOMPurify.sanitize(searchParams.get("banner") ?? "");
+        return <div dangerouslySetInnerHTML={{ __html: banner }} />;
+      }

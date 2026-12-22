@@ -1,0 +1,240 @@
+cwe: 89
+cases:
+  - name: py-flask-fstring
+    ext: py
+    label: vuln
+    code: |
+      from flask import Flask, request
+      import sqlite3
+
+      app = Flask(__name__)
+
+      @app.route("/users")
+      def users():
+          name = request.args.get("name")
+          cursor = sqlite3.connect("app.db").cursor()
+          cursor.execute(f"SELECT * FROM users WHERE name = '{name}'")
+          return {"rows": cursor.fetchall()}
+  - name: py-fastapi-param-concat
+    ext: py
+    label: vuln
+    code: |
+      from fastapi import APIRouter
+
+      router = APIRouter()
+
+      @router.get("/orders")
+      async def orders(status: str, db=None):
+          query = "SELECT id FROM orders WHERE status = '" + status + "'"
+          return await db.execute(query)
+  - name: py-django-raw-percent
+    ext: py
+    label: vuln
+    code: |
+      from django.http import JsonResponse
+      from shop.models import Product
+
+      def search(request):
+          term = request.GET["q"]
+          rows = Product.objects.raw("SELECT * FROM shop_product WHERE title LIKE '%%%s%%'" % term)
+          return JsonResponse({"n": len(list(rows))})
+  - name: py-sqlalchemy-text-format
+    ext: py
+    label: vuln
+    code: |
+      from flask import request, Blueprint
+      from sqlalchemy import text
+
+      bp = Blueprint("r", __name__)
+
+      @bp.post("/report")
+      def report():
+          payload = request.get_json()
+          sql = "SELECT * FROM audit ORDER BY {}".format(payload["order"])
+          return {"rows": list(session.execute(text(sql)))}
+  - name: py-helper-function
+    ext: py
+    label: vuln
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      def find(cursor, user_id):
+          cursor.execute("SELECT * FROM users WHERE id = " + user_id)
+          return cursor.fetchone()
+
+      @app.route("/user")
+      def user():
+          return find(get_cursor(), request.args["id"])
+  - name: py-bound-parameters
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/users")
+      def users():
+          name = request.args.get("name")
+          cursor.execute("SELECT * FROM users WHERE name = %s", (name,))
+          return {"rows": cursor.fetchall()}
+  - name: py-orm-and-bound-text
+    ext: py
+    label: safe
+    code: |
+      from fastapi import APIRouter
+      from sqlalchemy import select, text
+
+      router = APIRouter()
+
+      @router.get("/orders")
+      def orders(status: str, session=None):
+          rows = session.execute(select(Order).where(Order.status == status))
+          count = session.execute(text("SELECT count(*) FROM o WHERE s = :s"), {"s": status})
+          return {"rows": list(rows), "count": list(count)}
+  - name: py-allowlisted-column
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request, abort
+
+      app = Flask(__name__)
+      COLUMNS = ("name", "created")
+
+      @app.route("/list")
+      def listing():
+          order = request.args.get("order", "name")
+          if order not in COLUMNS:
+              abort(400)
+          cursor.execute(f"SELECT * FROM t ORDER BY {order}")
+          return {"rows": cursor.fetchall()}
+  - name: py-int-cast
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+      @app.route("/item")
+      def item():
+          item_id = int(request.args["id"])
+          cursor.execute("SELECT * FROM items WHERE id = %d" % item_id)
+          return {"row": cursor.fetchone()}
+  - name: py-library-parameter
+    ext: py
+    label: safe
+    code: |
+      def count_rows(cursor, table_name):
+          # Internal helper, called with constants only.
+          cursor.execute(f"SELECT count(*) FROM {table_name}")
+          return cursor.fetchone()[0]
+
+  - name: ts-express-template
+    ext: ts
+    label: vuln
+    code: |
+      import express from "express";
+      import { pool } from "./db";
+
+      const app = express();
+
+      app.get("/users", async (req, res) => {
+        const result = await pool.query(`SELECT * FROM users WHERE name = '${req.query.name}'`);
+        res.json(result.rows);
+      });
+  - name: js-mysql-concat
+    ext: js
+    label: vuln
+    code: |
+      const mysql = require("mysql");
+      const connection = mysql.createConnection({ host: "db" });
+
+      exports.login = function (req, res) {
+        const user = req.body.user;
+        const sql = "SELECT * FROM accounts WHERE user = '" + user + "'";
+        connection.query(sql, (err, rows) => res.json(rows));
+      };
+  - name: ts-prisma-unsafe
+    ext: ts
+    label: vuln
+    code: |
+      import { PrismaClient } from "@prisma/client";
+      const prisma = new PrismaClient();
+
+      export async function GET(request: Request) {
+        const id = new URL(request.url).searchParams.get("id");
+        const rows = await prisma.$queryRawUnsafe(`SELECT * FROM "Post" WHERE id = ${id}`);
+        return Response.json(rows);
+      }
+  - name: ts-nest-query
+    ext: ts
+    label: vuln
+    code: |
+      import { Controller, Get, Query } from "@nestjs/common";
+
+      @Controller("items")
+      export class ItemsController {
+        constructor(private readonly dataSource: DataSource) {}
+
+        @Get()
+        async find(@Query("sort") sort: string) {
+          return this.dataSource.query("SELECT * FROM items ORDER BY " + sort);
+        }
+      }
+  - name: js-knex-raw-destructure
+    ext: js
+    label: vuln
+    code: |
+      router.post("/search", async (req, res) => {
+        const { term } = req.body;
+        const rows = await knex.raw(`select * from docs where body like '%${term}%'`);
+        res.json(rows);
+      });
+  - name: ts-placeholders
+    ext: ts
+    label: safe
+    code: |
+      app.get("/users", async (req, res) => {
+        const result = await pool.query("SELECT * FROM users WHERE name = $1", [req.query.name]);
+        res.json(result.rows);
+      });
+  - name: ts-tagged-template
+    ext: ts
+    label: safe
+    code: |
+      export async function GET(request: Request) {
+        const id = new URL(request.url).searchParams.get("id");
+        const rows = await prisma.$queryRaw`SELECT * FROM "Post" WHERE id = ${id}`;
+        return Response.json(rows);
+      }
+  - name: js-allowlisted-sort
+    ext: js
+    label: safe
+    code: |
+      const SORTS = ["name", "date"];
+      app.get("/items", async (req, res) => {
+        const sort = req.query.sort;
+        if (!SORTS.includes(sort)) {
+          return res.status(400).end();
+        }
+        res.json(await db.query(`SELECT * FROM items ORDER BY ${sort}`));
+      });
+  - name: ts-number-cast
+    ext: ts
+    label: safe
+    code: |
+      app.get("/item", async (req, res) => {
+        const id = parseInt(req.query.id as string, 10);
+        res.json(await db.query(`SELECT * FROM items WHERE id = ${id}`));
+      });
+  - name: js-graphql-client
+    ext: js
+    label: safe
+    code: |
+      export async function handler(req, res) {
+        const result = await client.query({ query: SEARCH, variables: { q: req.query.q } });
+        res.json(result.data);
+      }

@@ -1,0 +1,243 @@
+"""SVD: rule mapping, pull request attribution, merging and status."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from caliper.core import scoring
+from caliper.core.metrics.svd import METRIC, TOP25
+from caliper.engines.base import EngineResult, EngineStatus
+from caliper.engines.codeql import CodeqlEngine
+from caliper.engines.secrets import SecretsEngine
+from caliper.engines.semgrep import SemgrepEngine
+from caliper.schema.v1_1 import MetricStatus
+
+HEADER = """\
+import os
+from flask import Flask, request
+
+app = Flask(__name__)
+ALLOWED = {"a", "b"}
+"""
+OLD = """
+
+@app.route("/old")
+def old():
+    os.system("x " + request.args.get("q"))
+"""
+GUARDED = """
+
+@app.route("/guarded")
+def guarded():
+    value = request.args.get("v")
+    if value not in ALLOWED:
+        return "no", 400
+    os.system(value)
+    return "ok"
+"""
+UNGUARDED = GUARDED.replace('    if value not in ALLOWED:\n        return "no", 400\n', "")
+NEW = """
+
+@app.route("/new")
+def new():
+    os.system("y " + request.args.get("n"))
+"""
+
+
+def found(result):
+    return [(f.rule_id, f.path, f.symbol) for f in result.findings]
+
+
+def test_full_repository_counts_and_score(tree, svd, fake):
+    ctx = tree(
+        {
+            "web.py": HEADER + OLD,
+            "weak.py": "import hashlib\nhashlib.md5(password)\n",
+            "settings.py": f'API_PASSWORD = "{fake.random(20, seed=3)}"\n',
+        }
+    )
+    result = svd(ctx)
+    assert result.status is MetricStatus.OK
+    assert sorted((f.rule_id, f.path, f.symbol) for f in result.findings) == [
+        ("SVD-001", "web.py", "old"),
+        ("SVD-002", "settings.py", None),
+        ("SVD-003", "weak.py", None),
+    ]
+    values = result.values
+    assert (values["critical"], values["high"], values["medium"]) == (1, 1, 1)
+    assert values["w_vuln"] == pytest.approx(3.0 + 1.5 + 0.4)
+    assert result.score == scoring.score_svd(1, 1, 1, values["kloc"])
+
+
+def test_finding_evidence_names_source_and_sink(tree, svd):
+    (finding,) = svd(tree({"web.py": HEADER + OLD})).findings
+    assert finding.evidence["cwe"] == "CWE-78" and 78 in TOP25
+    assert finding.evidence["source"]["line"] == finding.evidence["sink"]["line"] == 10
+    assert finding.evidence["proof"] == "taint"
+
+
+def test_clean_code_scores_five(tree, svd):
+    result = svd(tree({"a.py": "def add(a, b):\n    return a + b\n"}))
+    assert (result.status, result.findings, result.score) == (MetricStatus.OK, [], 5.0)
+
+
+def test_no_analysable_source_is_not_applicable(tree, svd):
+    result = svd(tree({"main.go": "package main\n"}))
+    assert (result.status, result.score) == (MetricStatus.NOT_APPLICABLE, None)
+
+
+# -- pull requests -----------------------------------------------------------
+
+
+def test_only_the_introduced_flow_is_reported(pull_request, svd):
+    ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": HEADER + OLD + NEW})
+    result = svd(ctx)
+    assert found(result) == [("SVD-001", "web.py", "new")]
+    assert result.values["preexisting"] == 1
+
+
+def test_an_unrelated_edit_reports_nothing(pull_request, svd):
+    ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": HEADER + OLD + "\nX = 1\n"})
+    assert svd(ctx).findings == []
+
+
+def test_editing_a_line_of_an_old_flow_does_not_make_it_new(pull_request, svd):
+    edited = OLD.replace(
+        'os.system("x " + request.args.get("q"))', 'os.system("x "  +  request.args.get("q"))'
+    )
+    assert svd(pull_request({"web.py": HEADER + OLD}, {"web.py": HEADER + edited})).findings == []
+
+
+def test_removing_a_guard_is_introducing_the_flow(pull_request, svd):
+    ctx = pull_request({"web.py": HEADER + GUARDED}, {"web.py": HEADER + UNGUARDED})
+    assert found(svd(ctx)) == [("SVD-001", "web.py", "guarded")]
+
+
+def test_moved_code_is_not_new(pull_request, svd):
+    ctx = pull_request(
+        {"web.py": HEADER + OLD},
+        {"web.py": HEADER, "routes/admin.py": HEADER + OLD},
+    )
+    assert svd(ctx).findings == []
+
+
+def test_renamed_file_is_not_new(pull_request, svd):
+    ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": None, "server.py": HEADER + OLD})
+    assert svd(ctx).findings == []
+
+
+def test_a_second_copy_of_an_old_flaw_is_new(pull_request, svd):
+    copy = OLD.replace('"/old"', '"/copy"').replace("def old", "def copy")
+    ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": HEADER + OLD + copy})
+    assert found(svd(ctx)) == [("SVD-001", "web.py", "copy")]
+
+
+def test_an_old_secret_is_not_reported_again(pull_request, svd, fake):
+    old = fake.checksummed("ghp", 1)
+    ctx = pull_request({"deploy.sh": f"TOKEN={old}\n"}, {"deploy.sh": f"TOKEN={old}\nset -e\n"})
+    assert svd(ctx).findings == []
+
+
+def test_a_changed_secret_value_is_new(pull_request, svd, fake):
+    old, new = fake.checksummed("ghp", 1), fake.checksummed("ghp", 2)
+    ctx = pull_request({"deploy.sh": f"TOKEN={old}\n"}, {"deploy.sh": f"TOKEN={new}\n"})
+    result = svd(ctx)
+    assert [(f.rule_id, f.path) for f in result.findings] == [("SVD-001", "deploy.sh")]
+
+
+def test_secret_values_never_reach_the_output(pull_request, svd, fake):
+    token = fake.checksummed("ghp", 5)
+    password = fake.random(28, seed=9)
+    source = f'TOKEN = "{token}"\nDB_PASSWORD = "{password}"\n'
+    result = svd(pull_request({}, {"settings.py": source}))
+    assert sorted(f.rule_id for f in result.findings) == ["SVD-001", "SVD-002"]
+    dumped = json.dumps(result.model_dump(mode="json"))
+    assert token not in dumped and password not in dumped
+
+
+# -- test code, merging, stability -------------------------------------------
+
+
+def test_test_code_is_capped_below_block(tree, svd, fake):
+    ctx = tree(
+        {
+            "tests/test_web.py": HEADER + OLD,
+            "tests/fixtures/key.pem": fake.pem(),
+            "tests/test_db.py": f'DB_PASSWORD = "{fake.random(20, seed=4)}"\n',
+        }
+    )
+    result = svd(ctx)
+    assert sorted((f.path, f.rule_id) for f in result.findings) == [
+        ("tests/fixtures/key.pem", "SVD-002"),
+        ("tests/test_db.py", "SVD-003"),
+        ("tests/test_web.py", "SVD-002"),
+    ]
+
+
+def test_a_live_token_in_test_code_still_blocks(tree, svd, fake):
+    ctx = tree({"tests/test_api.py": f'TOKEN = "{fake.checksummed("ghp")}"\n'})
+    assert [f.rule_id for f in svd(ctx).findings] == ["SVD-001"]
+
+
+def test_two_engines_on_one_line_give_one_finding(tree, svd, fake):
+    ctx = tree({"a.py": f'JWT_SECRET = "{fake.checksummed("ghp")}"\n'})
+    (finding,) = svd(ctx).findings
+    assert finding.rule_id == "SVD-001"
+    assert finding.evidence["engines"] == ["secrets", "semgrep"]
+
+
+def test_fingerprint_survives_line_shifts_and_engine_sets(tree, svd):
+    first = svd(tree({"web.py": HEADER + OLD})).findings
+    second = svd(
+        tree({"web.py": "# moved\n\n" + HEADER + OLD}),
+        SemgrepEngine(),
+        SecretsEngine(),
+        CodeqlEngine(),
+    )
+    assert [f.fingerprint for f in first] == [f.fingerprint for f in second.findings]
+
+
+def test_repeated_runs_are_identical(tree, svd, fake):
+    files = {"web.py": HEADER + OLD + NEW, "k.pem": fake.pem()}
+    first, second = (svd(tree(files)).model_dump_json() for _ in range(2))
+    assert first == second
+
+
+# -- engine status -----------------------------------------------------------
+
+
+class _Failing:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def run(self, ctx):
+        return EngineResult(self.name, status=EngineStatus.MISSING, detail="gone")
+
+
+@pytest.mark.parametrize("broken", ["semgrep", "secrets"])
+def test_a_failed_required_engine_is_incomplete_and_keeps_other_findings(tree, svd, fake, broken):
+    engines = {
+        "semgrep": SemgrepEngine(),
+        "secrets": SecretsEngine(),
+        "codeql": CodeqlEngine(),
+        broken: _Failing(broken),
+    }
+    ctx = tree({"web.py": HEADER + OLD, "k.pem": fake.pem()})
+    result = svd(ctx, *engines.values())
+    assert (result.status, result.score) == (MetricStatus.INCOMPLETE, None)
+    assert result.findings
+    assert [n.code for n in result.notes] == ["ENGINE_FAILED"]
+
+
+def test_a_failed_optional_engine_is_only_noted(tree, svd):
+    ctx = tree({"a.py": "x = 1\n"})
+    result = svd(ctx, SemgrepEngine(), SecretsEngine(), _Failing("codeql"))
+    assert (result.status, result.score) == (MetricStatus.OK, 5.0)
+    assert [n.code for n in result.notes] == ["ENGINE_FAILED"]
+
+
+def test_metric_declares_its_engines():
+    assert METRIC.abbr == "SVD"
+    assert set(METRIC.engines) == {"semgrep", "secrets", "codeql"}
