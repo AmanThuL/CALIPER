@@ -1,0 +1,317 @@
+from __future__ import annotations
+
+from caliper.graph import dead_lines, find_dead_code
+
+
+def dead(repo, files: dict[str, str], *, project: bool = True):
+    modules = repo(files)
+    return find_dead_code(modules.values(), project=modules.values() if project else None)
+
+
+def summary(spans, kind: str | None = None) -> set[tuple[str, bool]]:
+    return {(s.symbol or s.kind, s.provable) for s in spans if kind is None or s.kind == kind}
+
+
+def test_unused_python_imports(repo):
+    spans = dead(
+        repo,
+        {
+            "app.py": """
+            import os
+            import json
+            import requests
+            import signals_pkg.receivers
+            from x import used, unused, also_unused as alias
+            from y import same as same
+            from z import kept  # noqa: F401
+            from typing import List
+            from . import handlers
+            try:
+                from fast import speedup
+            except ImportError:
+                speedup = None
+
+            def f(a: "List[int]"):
+                return used(json.dumps(a))
+            """,
+            "handlers.py": "",
+        },
+    )
+    assert summary(spans, "unused_import") == {
+        ("os", True),
+        ("requests", False),
+        ("signals_pkg", False),
+        ("unused", True),
+        ("alias", True),
+        ("kept", False),
+        ("handlers", False),
+        ("speedup", False),
+    }
+    partial = [s for s in spans if s.symbol in ("unused", "alias")]
+    assert not any(s.whole_lines for s in partial)
+
+
+def test_reexports_are_not_unused(repo):
+    files = {
+        "pkg/__init__.py": "from .impl import thing\n",
+        "pkg/compat.py": "from .impl import thing\n\ndef f(): pass\nf()\n",
+        "pkg/user.py": "from .compat import thing\nthing()\n",
+        "pkg/facade.py": "from .impl import thing, other\n",
+        "pkg/impl.py": "def thing(): pass\nother = 1\n",
+    }
+    assert [s for s in dead(repo, files) if s.kind == "unused_import" and s.provable] == []
+
+
+def test_unused_python_definitions(repo):
+    spans = dead(
+        repo,
+        {
+            "m.py": """
+            import functools
+
+            _USED = 1
+            _UNUSED = 2
+            _COMPUTED = build()
+
+            def _dead():
+                return _dead()
+
+            def _live():
+                return _USED
+
+            @registry.register
+            def _registered():
+                pass
+
+            @functools.lru_cache
+            def _cached():
+                pass
+
+            def _patched():
+                pass
+
+            class Plain:
+                def _unused_method(self):
+                    pass
+                def __repr__(self):
+                    return ""
+
+            class Child(Base):
+                def _hook(self):
+                    pass
+
+            def public():
+                def nested():
+                    pass
+                return _live(), Plain, Child, "m._patched"
+            """,
+            "other.py": "def orphan():\n    pass\n\ndef main():\n    pass\n",
+        },
+    )
+    assert summary(spans) == {
+        ("_UNUSED", True),
+        ("_COMPUTED", False),
+        ("_dead", True),
+        ("_registered", False),
+        ("_cached", True),
+        ("Plain._unused_method", True),
+        ("Child._hook", False),
+        ("public.nested", True),
+        ("public", False),
+        ("orphan", False),
+    }
+    assert {s.kind for s in spans if s.symbol in ("public", "orphan")} == {"unreferenced_symbol"}
+
+
+def test_dynamic_lookup_and_tests_remove_certainty(repo):
+    spans = dead(
+        repo,
+        {
+            "dyn.py": "def _a():\n    pass\n\nx = globals()[name]\n",
+            "ref.py": "def _b():\n    pass\n\ny = getattr(obj, name)\n",
+            "tests/test_x.py": "import os\n\ndef _c():\n    pass\n",
+            "star.py": "__all__ = ['_d']\n\ndef _d():\n    pass\n",
+        },
+    )
+    assert summary(spans) == {("_a", False), ("_b", False), ("os", False), ("_c", False)}
+
+
+def test_public_symbols_need_the_whole_project(repo):
+    assert dead(repo, {"lib.py": "def orphan():\n    pass\n"}, project=False) == []
+
+
+def test_unreachable_statements(repo):
+    spans = dead(
+        repo,
+        {
+            "m.py": """
+            def f(x):
+                for i in x:
+                    continue
+                    print(i)
+                return 1
+                # a comment is not code
+                y = 2
+                print(y)
+
+            def gen():
+                return
+                yield
+
+            def g():
+                raise E(); h()
+
+            if False:
+                never()
+            elif 0:
+                never()
+            if True:
+                pass
+            else:
+                never()
+            if False:
+                import typing_only
+            class A:
+                def m(self):
+                    while False:
+                        yield None
+            """
+        },
+    )
+    unreachable = [
+        (s.start_line, s.end_line, s.whole_lines) for s in spans if s.kind == "unreachable_code"
+    ]
+    assert unreachable == [(5, 5, True), (8, 9, True), (16, 16, False)]
+    assert [s.start_line for s in spans if s.kind == "constant_condition"] == [19, 21, 24]
+    assert all(s.provable for s in spans if s.kind in ("unreachable_code", "constant_condition"))
+    module = repo({"m.py": "def f():\n    return 1\n\n    # c\n    x = 1\n    return x\n"})["m.py"]
+    assert dead_lines(module, find_dead_code([module])) == {5, 6}
+
+
+def test_python_noop_statements(repo):
+    spans = dead(
+        repo,
+        {
+            "m.py": """
+            \"\"\"Doc.\"\"\"
+            CONSTANT = 1
+            \"\"\"Attribute doc.\"\"\"
+
+            def f(a, b):
+                a == b
+                a
+                "stray"
+                ...
+                a.prop
+                a >> b
+                a + g()
+                await_ = 1
+                try:
+                    unicode
+                except NameError:
+                    pass
+            """
+        },
+    )
+    noops = [(s.start_line, s.provable) for s in spans if s.kind == "noop_statement"]
+    assert noops == [(7, True), (8, True), (9, True), (11, False), (16, False)]
+
+
+def test_script_dead_code(repo):
+    spans = dead(
+        repo,
+        {
+            "m.ts": """
+            import React from "react";
+            import { used, unused } from "./a";
+            import type { Unused } from "./types";
+            import "./side-effect";
+
+            const helper = () => 1;
+            function dead() { return dead(); }
+            function live() {
+              return used;
+              function hoisted() {}
+              live();
+            }
+            interface Lonely {}
+            export class K {
+              private never() {}
+              private called() {}
+              run() { this.called(); if (false) { live(); } }
+            }
+            export function api() { "use strict"; value === 1; obj.prop; throw new Error(); }
+            """,
+        },
+    )
+    assert summary(spans) == {
+        ("React", True),
+        ("unused", True),
+        ("Unused", True),
+        ("helper", True),
+        ("dead", True),
+        ("unreachable_code", True),
+        ("Lonely", True),
+        ("hoisted", True),
+        ("never", True),
+        ("constant_condition", True),
+        ("value === 1", True),
+        ("obj.prop", False),
+    }
+
+
+def test_script_exports_jsx_and_globals(repo):
+    spans = dead(
+        repo,
+        {
+            "view.tsx": """
+            import React from "react";
+            import { Button } from "./button";
+            const Row = () => <Button />;
+            export default function View() { return <Row />; }
+            """,
+            "global.js": "function onClick() {}\n",
+            "cjs.js": "function a() {}\nfunction b() {}\nmodule.exports = { a };\n",
+            "lists.ts": "export const run = () => 1;\nconst x = 1;\nexport { x };\nfunction y() {}\nexport default y;\n",
+        },
+    )
+    assert summary(spans) == {("onClick", False), ("b", True)}
+
+
+def test_syntax_errors_remove_certainty(repo):
+    spans = dead(repo, {"m.py": "import os\n\ndef broken(:\n    pass\n"})
+    assert spans and not any(s.provable for s in spans)
+
+
+def test_uses_on_the_definition_line_still_count(repo):
+    spans = dead(
+        repo,
+        {
+            "min.js": "function a(){return 1}function b(){return a()}function c(){c()}module.exports=b;",
+            "one.py": "def _a(): pass\ndef _b(): _a()\n_b()\n",
+        },
+    )
+    assert summary(spans) == {("c", True)}
+
+
+def test_bare_expressions_in_tests_are_not_provable(repo):
+    spans = dead(repo, {"a.test.ts": "import { z } from './z';\nz;\n"})
+    assert summary(spans) == {("z", False)}
+
+
+def test_augmentations_shebangs_and_generator_idioms_are_left_alone(repo):
+    spans = dead(
+        repo,
+        {
+            "types.ts": """
+            import { User } from "./user";
+            declare global { interface Window { user: User } }
+            declare module "express" { interface Request { user?: User } }
+            export {};
+            """,
+            "bin.js": "#!/usr/bin/env node\n'use strict';\nrequire('x');\n",
+            "gen.py": "def f():\n    raise NotImplementedError\n    yield from ()\n",
+        },
+        project=False,
+    )
+    assert spans == []

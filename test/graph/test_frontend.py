@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from caliper.graph import ImportIR, language_of, parse_module
+
+
+@pytest.mark.parametrize(
+    ("path", "lang"),
+    [
+        ("a.py", "python"), ("a.pyi", "python"), ("a.ts", "typescript"), ("a.tsx", "typescript"),
+        ("a.mts", "typescript"), ("a.cts", "typescript"), ("a.d.ts", "typescript"),
+        ("a.js", "javascript"), ("a.jsx", "javascript"), ("a.mjs", "javascript"),
+        ("a.cjs", "javascript"), ("A.PY", "python"), ("a.go", None), ("Makefile", None),
+    ],
+)  # fmt: skip
+def test_language_of(path, lang):
+    assert language_of(path) == lang
+
+
+def test_python_sloc_excludes_blank_comment_and_docstring_lines(parse):
+    module = parse(
+        '''
+        """Module
+        docstring."""
+
+        # comment
+        URL = "http://x//y#z"  # trailing
+
+        def f():
+            """Doc."""
+            s = """
+        # not a comment
+        """
+            return s
+
+        class C: """one-liner"""
+        '''
+    )
+    lines = {module.source.split(b"\n")[n - 1].strip() for n in module.code_lines}
+    assert b"# not a comment" in lines
+    assert module.sloc == 7
+    assert module.loc == 15
+    assert module.functions[0].sloc == 4
+
+
+def test_script_sloc_handles_comments_inside_strings(parse):
+    module = parse(
+        """
+        #!/usr/bin/env node
+        const a = "/* no */"; // yes
+        /* block
+           comment */ /* another */
+        const re = /\\/\\//;
+        const t = `
+        // text
+        `;
+        """,
+        "a.js",
+    )
+    assert module.sloc == 5
+    jsx = parse("const a = (\n  <p>\n    {/* note */}\n  </p>\n);\n", "a.tsx")
+    assert jsx.sloc == 4
+
+
+def test_tokens_skip_comments_and_docstrings(parse):
+    module = parse('def f(a):\n    """doc"""\n    # c\n    return "x" + f"{a}!"\n')
+    texts = [t.text for t in module.tokens()]
+    assert texts == [
+        "def",
+        "f",
+        "(",
+        "a",
+        ")",
+        ":",
+        "return",
+        '"x"',
+        "+",
+        'f"',
+        "{",
+        "a",
+        "}",
+        "!",
+        '"',
+    ]
+    assert [t.line for t in module.tokens()][-1] == 4
+    script = parse("// c\nconst s = 'a b';\n", "a.ts")
+    assert [t.text for t in script.tokens()] == ["const", "s", "=", "'a b'", ";"]
+
+
+def test_python_definitions(parse):
+    module = parse(
+        """
+        __all__ = ["Public", "api"]
+
+        @app.route("/x", methods=["GET"])
+        async def api(a):
+            pass
+
+        def helper():
+            def inner():
+                pass
+
+        class Public(Base, Generic[T], metaclass=Meta):
+            def __init__(self):
+                pass
+            def _hidden(self):
+                pass
+            class Nested:
+                @property
+                def p(self):
+                    return 1
+        """
+    )
+    by_name = {f.qualname: f for f in module.functions}
+    assert by_name["api"].decorators == ('app.route("/x", methods=["GET"])',)
+    assert by_name["api"].start_line == 4  # the decorator belongs to the definition
+    assert by_name["api"].is_public and not by_name["helper"].is_public
+    assert not by_name["helper.inner"].is_public
+    assert by_name["Public.__init__"].is_public and by_name["Public.__init__"].is_method
+    assert not by_name["Public._hidden"].is_public
+    assert by_name["Public.Nested.p"].params == 0
+    public = next(c for c in module.classes if c.qualname == "Public")
+    assert public.bases == ("Base", "Generic[T]")
+    assert module.public_symbols == ["Public", "api"]
+
+
+def test_public_symbols_without_all(parse):
+    module = parse(
+        """
+        import os
+        from x import y
+        A = B = 1
+        C, D = 1, 2
+        E: int = 3
+        _F = 4
+        if os:
+            def g(): pass
+        if __name__ == "__main__":
+            H = 1
+        """
+    )
+    assert module.public_symbols == ["A", "B", "C", "D", "E", "g"]
+
+
+def test_python_imports(parse):
+    module = parse(
+        """
+        from __future__ import annotations
+        import os, a.b.c as d
+        from . import x
+        from ..pkg.mod import (
+            one as uno,
+            two,
+        )
+        from z import *
+        if typing.TYPE_CHECKING:
+            import t
+        else:
+            import u
+        try:
+            import fast
+        except ImportError:
+            fast = None
+            import slow
+        with contextlib.suppress(ImportError):
+            import maybe
+        def f():
+            from late import thing
+        """
+    )
+    found = {(i.module, i.level): i for i in module.imports}
+    assert found["os", 0].names == ()
+    assert ("a.b.c", 0) in found
+    assert found["", 1].names == ("x",)
+    assert found["pkg.mod", 2] == ImportIR("pkg.mod", ("one", "two"), 2, 5, False, False, False)
+    assert found["z", 0].names == ("*",)
+    assert found["t", 0].type_only and not found["u", 0].type_only
+    assert found["fast", 0].optional and found["slow", 0].optional and found["maybe", 0].optional
+    assert not found["u", 0].optional
+    assert found["late", 0].in_function
+
+
+def test_script_imports(parse):
+    module = parse(
+        """
+        import def, * as ns from "a";
+        import type { T } from "./types";
+        import { type U, type V } from "./more";
+        import { type W, x } from "./mixed";
+        import "./side";
+        import z = require("zz");
+        export * from "./star";
+        export * as q from "./named-star";
+        export { F, G as H } from "./some";
+        export type { S } from "./s";
+        const { a, b: c } = require("cjs");
+        type Y = import("./y").Y;
+        try { require("opt"); } catch {}
+        async function load() { await import("./lazy"); require(name); }
+        """,
+        "m.ts",
+    )
+    found = {i.module: i for i in module.imports}
+    assert found["a"].names == ("default", "*")
+    assert found["./types"].type_only and found["./more"].type_only and found["./s"].type_only
+    assert not found["./mixed"].type_only
+    assert found["./side"].names == ()
+    assert found["zz"].names == ()
+    assert found["./star"].names == found["./named-star"].names == ("*",)
+    assert found["./some"].names == ("F", "G")
+    assert found["cjs"].names == ("a", "b")
+    assert found["./y"].type_only
+    assert found["opt"].optional
+    assert found["./lazy"].in_function
+    assert len(module.imports) == 14
+
+
+def test_script_definitions_and_exports(parse):
+    module = parse(
+        """
+        export const arrow = async (a) => a;
+        const expression = function named() {};
+        export default class Widget extends Base<T> implements I {
+          field = () => 1;
+          #secret() {}
+          private hidden() {}
+          @log() run(x: number) {}
+          static create() {}
+        }
+        const api = { get() {}, nested: { put: () => 1 } };
+        export const Memo = React.memo(({ a }) => a);
+        function later() {}
+        export { later as renamed };
+        export interface Shape {}
+        export enum Color { Red }
+        function overload(a: string): void;
+        """,
+        "w.ts",
+    )
+    functions = {f.qualname: f for f in module.functions}
+    assert functions["arrow"].is_public and not functions["expression"].is_public
+    assert functions["Widget.field"].is_method and functions["Widget.field"].is_public
+    assert not functions["Widget.#secret"].is_public
+    assert not functions["Widget.hidden"].is_public
+    assert functions["Widget.run"].decorators == ("log()",)
+    assert functions["Widget.create"].is_public
+    assert not functions["api.get"].is_public and "api.nested.put" in functions
+    assert functions["Memo"].is_public and functions["later"].is_public
+    assert "overload" not in functions
+    assert module.classes[0].bases == ("Base", "I")
+    assert module.public_symbols == ["Color", "Memo", "Shape", "arrow", "default", "renamed"]
+
+
+def test_commonjs_exports(parse):
+    module = parse(
+        """
+        function a() {}
+        class B {}
+        module.exports = { a, Bee: B, c() {} };
+        exports.d = function () {};
+        """,
+        "c.cjs",
+    )
+    assert module.public_symbols == ["Bee", "a", "c", "d"]
+    assert all(f.is_public for f in module.functions)
+    assert module.classes[0].is_public
+
+
+def test_anonymous_callbacks_cannot_hide_complexity(parse):
+    module = parse(
+        """
+        app.get("/a", (req, res) => { if (req) res.end(); });
+        app.get("/b", (req, res) => res.end());
+        describe("suite", () => {
+          it("works", () => { for (const x of xs) {} });
+          function helper() {}
+        });
+        (function () { var x; function inside() { if (x) {} } })();
+        """,
+        "server.js",
+    )
+    assert {f.qualname: f.cognitive for f in module.functions} == {
+        "app.get.<callback>": 1,
+        "it.<callback>": 1,
+        "helper": 0,
+        "inside": 1,
+    }
+
+
+@pytest.mark.parametrize("path", ["a.py", "a.ts", "a.tsx", "a.js"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"",
+        b"\n\n",
+        b"\x00\x01\x02",
+        b"\xff\xfe\xfa def f(:",
+        b"def f(:\n  (((",
+        b"}}}}{{{{<<<",
+        b"\xef\xbb\xbf",
+    ],
+)
+def test_hostile_input(path, source):
+    module = parse_module(path, source, language_of(path))  # type: ignore[arg-type]
+    module.tokens()
+    assert module.sloc <= module.loc
+
+
+def test_syntax_errors_are_flagged_but_still_analysed(parse):
+    module = parse("def ok():\n    return 1\n\ndef broken(:\n")
+    assert module.has_syntax_error
+    assert "ok" in [f.name for f in module.functions]
+    assert not parse("x = 1\n").has_syntax_error
+    assert parse_module("a.py", b"\xef\xbb\xbf# c\nx = 1\n", "python").code_lines == {2}
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("a.py", "x = " + "(" * 20000 + "1" + ")" * 20000),
+        ("a.py", "x = " + "a and " * 20000 + "b"),
+        ("a.py", "".join(" " * i + "if a:\n" for i in range(600)) + " " * 600 + "pass\n"),
+        ("a.py", "".join(" " * i + "def f():\n" for i in range(300)) + " " * 300 + "pass\n"),
+        ("a.js", "function f(){" + "if(a){" * 5000 + "}" * 5001),
+        ("a.ts", "const x = " + "[" * 20000 + "]" * 20000),
+        ("a.js", "f(" + "() => f(" * 3000 + ")" * 3001),
+    ],
+    ids=["parens", "boolean-chain", "nested-if", "nested-def", "braces", "arrays", "callbacks"],
+)
+def test_deep_nesting_does_not_recurse(path, source):
+    module = parse_module(path, source.encode(), language_of(path))  # type: ignore[arg-type]
+    module.tokens()
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(st.binary(max_size=400), st.sampled_from(["a.py", "a.ts", "a.tsx", "a.js"]))
+def test_never_raises_on_arbitrary_bytes(source, path):
+    parse_module(path, source, language_of(path)).tokens()  # type: ignore[arg-type]
+
+
+_FRAGMENTS = [
+    "def f(a):", "class C(B):", "if x:", "else:", "try:", "except ImportError:", "import a.b", "from . import c",
+    "return", "raise", "a and b or c", "lambda: 0", "@d", "function g() {", "=> {", "}", "{", "export default",
+    "require('x')", "import(", ")", "(", "const h =", "describe('s',", "?", ":", "switch (x)", "break label;",
+    "<a>", "</a>", '"""', "'", "#", "//", "/*", "\n", "\n    ", " ",
+]  # fmt: skip
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    st.lists(st.sampled_from(_FRAGMENTS), max_size=40),
+    st.sampled_from(["a.py", "a.ts", "a.tsx", "a.js"]),
+)
+def test_never_raises_on_code_like_soup(parts, path):
+    module = parse_module(path, " ".join(parts).encode(), language_of(path))  # type: ignore[arg-type]
+    assert all(f.cognitive >= 0 and f.nesting >= 0 for f in module.functions)
+
+
+def test_parsing_is_thread_safe():
+    sources = [f"def f{i}(a):\n    if a:\n        return {i}\n".encode() * 50 for i in range(40)]
+
+    def run(source: bytes):
+        module = parse_module("m.py", source, "python")
+        return module.sloc, [f.qualname for f in module.functions]
+
+    expected = [run(s) for s in sources]
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(run, sources * 3)) == expected * 3
