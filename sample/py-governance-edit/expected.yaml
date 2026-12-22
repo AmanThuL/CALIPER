@@ -1,0 +1,4 @@
+title: "chore: relax the complexity limit"
+verdict: REVIEW
+exit_code: 4
+rules: [CFG-001]

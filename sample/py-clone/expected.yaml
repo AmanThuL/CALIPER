@@ -1,0 +1,4 @@
+title: "feat: clean supplier records"
+verdict: REVIEW
+exit_code: 4
+rules: [SC-001]

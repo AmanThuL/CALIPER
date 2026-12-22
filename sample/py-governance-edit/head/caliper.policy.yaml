@@ -1,0 +1,4 @@
+version: 1
+rules:
+  COC-001:
+    thresholds: {max_cognitive: 500}

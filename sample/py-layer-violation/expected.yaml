@@ -1,0 +1,4 @@
+title: "feat: total a stored order"
+verdict: REVIEW
+exit_code: 4
+rules: [AEI-001]

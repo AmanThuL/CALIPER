@@ -1,0 +1,666 @@
+{
+  "$defs": {
+    "Confidence": {
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "type": "string"
+    },
+    "ConfigInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "contract_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contract_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contract_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_digest": {
+          "type": "string"
+        },
+        "policy_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_source": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Coverage": {
+      "additionalProperties": false,
+      "properties": {
+        "analysed_files": {
+          "type": "integer"
+        },
+        "excluded_files": {
+          "type": "integer"
+        },
+        "languages": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "skipped_files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sloc": {
+          "type": "integer"
+        },
+        "total_files": {
+          "type": "integer"
+        },
+        "unsupported_files": {
+          "type": "integer"
+        },
+        "unsupported_languages": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "Criticality": {
+      "enum": [
+        "security",
+        "advisory"
+      ],
+      "type": "string"
+    },
+    "Enforcement": {
+      "additionalProperties": false,
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "effective_verdict": {
+          "$ref": "#/$defs/Verdict"
+        },
+        "exit_code": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "$ref": "#/$defs/EnforcementMode"
+        },
+        "unenforced_rules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "effective_verdict",
+        "exit_code"
+      ],
+      "type": "object"
+    },
+    "EnforcementMode": {
+      "enum": [
+        "enforce",
+        "shadow"
+      ],
+      "type": "string"
+    },
+    "EngineInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "criticality": {
+          "$ref": "#/$defs/Criticality"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/EngineStatus"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "status"
+      ],
+      "type": "object"
+    },
+    "EngineStatus": {
+      "enum": [
+        "ok",
+        "missing",
+        "crashed",
+        "timeout",
+        "unavailable",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "Finding": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "pattern": "^[A-Z0-9_]+$",
+          "type": "string"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "end_line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metric": {
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "rule_id": {
+          "pattern": "^[A-Z]{2,4}-\\d{3}$",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "start_line": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "rule_id",
+        "code",
+        "severity",
+        "message"
+      ],
+      "type": "object"
+    },
+    "IncompleteCause": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "criticality": {
+          "$ref": "#/$defs/Criticality"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "engine": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "code",
+        "criticality"
+      ],
+      "type": "object"
+    },
+    "MetricResult": {
+      "additionalProperties": false,
+      "properties": {
+        "abbr": {
+          "type": "string"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/Finding"
+          },
+          "type": "array"
+        },
+        "incomplete": {
+          "items": {
+            "$ref": "#/$defs/IncompleteCause"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/Note"
+          },
+          "type": "array"
+        },
+        "pillar": {
+          "$ref": "#/$defs/Pillar"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/MetricStatus"
+        },
+        "values": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "abbr",
+        "pillar",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "MetricStatus": {
+      "enum": [
+        "ok",
+        "not_run",
+        "not_applicable",
+        "incomplete"
+      ],
+      "type": "string"
+    },
+    "Note": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metric": {
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Pillar": {
+      "enum": [
+        "P1_Struct",
+        "P2_Agentic",
+        "P3_Security",
+        "P4_Integrity"
+      ],
+      "type": "string"
+    },
+    "Profile": {
+      "additionalProperties": false,
+      "properties": {
+        "caliper_index": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "p1_struct": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "p2_agentic": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "p3_security": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "p4_integrity": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Scope": {
+      "enum": [
+        "PR_DIFF",
+        "FULL_REPO",
+        "LONGITUDINAL"
+      ],
+      "type": "string"
+    },
+    "Severity": {
+      "enum": [
+        "block",
+        "review",
+        "warning",
+        "info"
+      ],
+      "type": "string"
+    },
+    "Trigger": {
+      "additionalProperties": false,
+      "properties": {
+        "band": {
+          "$ref": "#/$defs/Verdict"
+        },
+        "code": {
+          "type": "string"
+        },
+        "count": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "fingerprints": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metric": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule_id",
+        "code",
+        "band"
+      ],
+      "type": "object"
+    },
+    "Verdict": {
+      "enum": [
+        "PASS",
+        "REVIEW",
+        "INCOMPLETE",
+        "BLOCK"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:caliper:report:1.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "base": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "config": {
+      "$ref": "#/$defs/ConfigInfo"
+    },
+    "coverage": {
+      "$ref": "#/$defs/Coverage"
+    },
+    "enforcement": {
+      "$ref": "#/$defs/Enforcement"
+    },
+    "engines": {
+      "items": {
+        "$ref": "#/$defs/EngineInfo"
+      },
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "type": "array"
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "head": {
+      "type": "string"
+    },
+    "incomplete": {
+      "items": {
+        "$ref": "#/$defs/IncompleteCause"
+      },
+      "type": "array"
+    },
+    "metrics": {
+      "additionalProperties": {
+        "$ref": "#/$defs/MetricResult"
+      },
+      "type": "object"
+    },
+    "mode": {
+      "$ref": "#/$defs/Scope"
+    },
+    "notes": {
+      "items": {
+        "$ref": "#/$defs/Note"
+      },
+      "type": "array"
+    },
+    "profile": {
+      "$ref": "#/$defs/Profile"
+    },
+    "repo": {
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.1",
+      "type": "string"
+    },
+    "tool_version": {
+      "type": "string"
+    },
+    "triggers": {
+      "items": {
+        "$ref": "#/$defs/Trigger"
+      },
+      "type": "array"
+    },
+    "verdict": {
+      "$ref": "#/$defs/Verdict"
+    }
+  },
+  "required": [
+    "mode",
+    "repo",
+    "head",
+    "verdict",
+    "enforcement"
+  ],
+  "type": "object"
+}

@@ -1,0 +1,5 @@
+title: "feat: fetch exchange rates"
+verdict: PASS
+exit_code: 0
+rules: []
+packages: {pypi: [httpx]}

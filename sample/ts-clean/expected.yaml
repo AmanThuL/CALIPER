@@ -1,0 +1,5 @@
+title: "feat: format a total"
+verdict: PASS
+exit_code: 0
+rules: []
+packages: {npm: [vitest]}

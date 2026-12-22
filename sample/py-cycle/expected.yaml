@@ -1,0 +1,4 @@
+title: "feat: tax per item"
+verdict: REVIEW
+exit_code: 4
+rules: [MCD-001]

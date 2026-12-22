@@ -1,1 +1,142 @@
-# CALIPER
+# Caliper
+
+Caliper is a deterministic quality gate for pull requests written by AI agents. It reads two git
+trees, judges what the change introduces, and returns a verdict with the file, line and evidence
+for each finding. It never imports or runs the analysed code, and no model takes part in a verdict.
+
+Current version: `1.0.0b1`
+
+**This is a beta.** No rule or threshold has been calibrated on real pull requests. Run it in
+shadow mode until you have measured it on your own repository (`docs/OPERATIONS.md`).
+
+It checks, for Python and TypeScript/JavaScript:
+
+- invented packages and, for Python, APIs that do not exist
+- injection flows and verifiable secrets
+- tampered tests: forced oracles, removed or weakened assertions, added skips
+- new import cycles and violations of declared layers
+- clones, high cognitive complexity, God Modules, dead code, type escape hatches
+
+Formulas and thresholds are in `docs/METRICS.md`.
+
+## Install
+
+Requires Python 3.12 or later, git and [uv](https://docs.astral.sh/uv/). The package is not
+published to PyPI yet, so install from a checkout of this repository:
+
+```bash
+uv tool install --constraints <(uv export --frozen --no-dev --no-emit-project --no-hashes) .
+install-engines     # pinned Biome and PMD, checksum verified; PMD needs Java
+caliper doctor      # every required engine must be "ok"
+```
+
+For development, use `uv sync` and `uv run caliper` instead (`CONTRIBUTING.md`).
+
+## Quick start
+
+In the repository to be checked:
+
+```bash
+caliper gate                          # uncommitted changes, or HEAD, against the default branch
+caliper gate --base origin/main --head HEAD
+caliper gate --shadow                 # report only, always exit 0
+caliper gate --format markdown --output sarif=caliper.sarif
+caliper scan                          # audit the whole tree
+caliper scan --full --window 14d      # with churn from git history
+caliper init                          # starter policy, contract and shadow-mode CI workflow
+```
+
+The workflow written by `init` installs whatever the repository variable `CALIPER_PACKAGE_SPEC`
+names, for example `git+https://github.com/OWNER/REPOSITORY@FULL_COMMIT_SHA`. There is no default,
+so that CI never installs an unverified package of the same name.
+
+| Command | Purpose |
+| :- | :- |
+| `gate`, `scan` | Judge a change; audit a tree |
+| `mcp` | MCP server on stdio |
+| `init`, `doctor` | Starter files; check engines and offline data |
+| `registry refresh`, `registry status` | Offline package-name filters |
+| `shadow label`, `export`, `import`, `report` | Shadow telemetry and calibration |
+| `dashboard` | HTML page of tracked runs |
+| `schema`, `version` | Report JSON Schema; every contract version |
+
+Report formats: `text`, `json`, `markdown`, `sarif`, `html`, `prometheus`.
+
+## Verdict and exit codes
+
+Verdict precedence is BLOCK > INCOMPLETE > REVIEW > PASS.
+
+| Verdict | Meaning | Exit code |
+| :- | :- | :- |
+| PASS | No finding that needs action | 0 |
+| BLOCK | Do not merge | 1 |
+| INCOMPLETE | Part of the analysis did not run; the change is not verified | 3 (see below) |
+| REVIEW | A person has to sign off | 4, or 0 with `--approved` |
+
+Exit code 2 is a usage or internal error. Shadow mode always exits 0 on a completed run.
+
+An INCOMPLETE from a security engine exits 3. One from an advisory engine keeps the INCOMPLETE
+verdict but fails open: the run can exit 0. The 0-5 scores in the report are an uncalibrated summary and never affect the verdict.
+
+## Configuration
+
+`caliper.policy.yaml` overrides any part of `config/policy.yaml`; `caliper.arch.yaml` declares
+layers, forbidden imports and cycle severity. In `gate`, both are read from the base ref, so a
+change cannot weaken the gate that judges it. Editing them raises CFG-001 (REVIEW). Protect them,
+and the workflow file, with CODEOWNERS.
+
+## Use from a coding agent (MCP)
+
+`caliper mcp` serves `caliper_gate_diff`, `caliper_check_packages`, `caliper_explain_rule`,
+`caliper_get_remediation` and `caliper_schema`. See `docs/AGENTS.md`.
+
+Claude Code:
+
+```bash
+claude mcp add caliper -- caliper mcp
+```
+
+Cursor, in `.cursor/mcp.json`:
+
+```json
+{ "mcpServers": { "caliper": { "command": "caliper", "args": ["-C", "${workspaceFolder}", "mcp"] } } }
+```
+
+Codex, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.caliper]
+command = "caliper"
+args = ["mcp"]
+```
+
+## Limits
+
+- **Uncalibrated.** Every threshold, weight and list is a starting heuristic. The accuracy targets
+  of the design (BLOCK precision at least 90 %, at most 0.5 false blocks per 100 PRs) have not
+  been measured.
+- **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all text files.
+- **API hallucination** is checked for Python only, against the standard library and libraries
+  installed in the project's environment.
+- **Type escape hatches** are counted from syntax; Rust is not covered.
+- **Semantic clones.** Only an optional structural similarity stage, off by default.
+- **CodeQL** is optional and not bundled. Caliper reads its SARIF (`CALIPER_CODEQL_SARIF`), or runs
+  an installed `codeql` when the policy makes the engine required. Not exercised with a real
+  CodeQL installation.
+- **Smell density** is a static count, not the logit-based Propensity Smelly Score.
+- **Network.** Package checks need the public registries, or offline filters younger than 7 days.
+  Without either, the gate is INCOMPLETE.
+- A gate is not a review. A PASS means no rule fired, not that the change is correct.
+
+## Documentation
+
+| File | Content |
+| :- | :- |
+| `docs/METRICS.md` | Formulas, thresholds, rules, evidence tiers |
+| `docs/AGENTS.md` | Integrating coding agents |
+| `docs/OPERATIONS.md` | Offline use, budgets, INCOMPLETE, shadow rollout, calibration |
+| `docs/VERSIONING.md` | Versions and releases |
+| `docs/SCHEMA_CHANGELOG.md` | Report schema changes |
+| `docs/REFERENCES.md` | Research behind each metric |
+| `docs/DESIGN.md` | Design decisions |
+| `CONTRIBUTING.md`, `CHANGELOG.md` | Working on Caliper; release history |

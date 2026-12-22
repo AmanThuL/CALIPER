@@ -1,0 +1,895 @@
+{
+  "cli": {
+    "caliper": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper dashboard": {
+      "--db": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--output": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper doctor": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--json": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper gate": {
+      "--approved": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--base": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--body-file": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--contract": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--event": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--format": {
+        "choices": [
+          "html",
+          "json",
+          "markdown",
+          "prometheus",
+          "sarif",
+          "text"
+        ],
+        "default": "text",
+        "required": false
+      },
+      "--head": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--metrics": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--no-record": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--offline": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--output": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--plan": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--pr": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--scope": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--shadow": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--title": {
+        "choices": null,
+        "default": null,
+        "required": false
+      }
+    },
+    "caliper init": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper mcp": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--offline": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper registry": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper registry refresh": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--dest": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--ecosystem": {
+        "choices": [
+          "npm",
+          "pypi"
+        ],
+        "default": null,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper registry status": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--json": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper scan": {
+      "--contract": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--format": {
+        "choices": [
+          "html",
+          "json",
+          "markdown",
+          "prometheus",
+          "sarif",
+          "text"
+        ],
+        "default": "text",
+        "required": false
+      },
+      "--full": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--metrics": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--no-record": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--offline": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--output": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--ref": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--shadow": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--window": {
+        "choices": null,
+        "default": null,
+        "required": false
+      }
+    },
+    "caliper schema": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper shadow": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper shadow export": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--log": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "file": {
+        "choices": null,
+        "default": null,
+        "required": true
+      }
+    },
+    "caliper shadow import": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--log": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "file": {
+        "choices": null,
+        "default": null,
+        "required": true
+      }
+    },
+    "caliper shadow label": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--fingerprint": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--log": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--path": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "label": {
+        "choices": [
+          "agree",
+          "false_alert",
+          "missed"
+        ],
+        "default": null,
+        "required": true
+      },
+      "pr": {
+        "choices": null,
+        "default": null,
+        "required": true
+      },
+      "rule": {
+        "choices": null,
+        "default": null,
+        "required": true
+      }
+    },
+    "caliper shadow report": {
+      "--benchmark": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--json": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--log": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--outcomes": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--policy": {
+        "choices": null,
+        "default": null,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    },
+    "caliper version": {
+      "--debug": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      },
+      "--json": {
+        "choices": null,
+        "default": false,
+        "required": false
+      },
+      "--repo": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false
+      }
+    }
+  },
+  "enforcement": {
+    "incomplete_advisory": "fail_open",
+    "incomplete_security": "fail_closed",
+    "mode": "enforce"
+  },
+  "engines": {
+    "biome": "advisory",
+    "clones": "advisory",
+    "history": "advisory",
+    "import_graph": "advisory",
+    "integrity": "security",
+    "pyright": "advisory",
+    "reachability": "advisory",
+    "registry": "security",
+    "ruff": "advisory",
+    "secrets": "security",
+    "semgrep": "security",
+    "vulture": "advisory"
+  },
+  "exit_codes": {
+    "BLOCK": 1,
+    "ERROR": 2,
+    "INCOMPLETE": 3,
+    "PASS": 0,
+    "REVIEW": 4
+  },
+  "fingerprint_probe": "23a2253a28f99c8300a73d799bcfeed8",
+  "gating_language_limits": {
+    "javascript": {
+      "gm_max_loc": 600,
+      "gm_max_public_symbols": 20
+    },
+    "python": {
+      "gm_max_loc": 600,
+      "gm_max_public_symbols": 20
+    },
+    "typescript": {
+      "gm_max_loc": 600,
+      "gm_max_public_symbols": 20
+    }
+  },
+  "mcp": {
+    "caliper_check_packages": {
+      "parameters": [
+        "ecosystem",
+        "names"
+      ],
+      "required": [
+        "ecosystem",
+        "names"
+      ]
+    },
+    "caliper_explain_rule": {
+      "parameters": [
+        "rule_id"
+      ],
+      "required": [
+        "rule_id"
+      ]
+    },
+    "caliper_gate_diff": {
+      "parameters": [
+        "base",
+        "body",
+        "head",
+        "metrics",
+        "repo",
+        "scope",
+        "title"
+      ],
+      "required": []
+    },
+    "caliper_get_remediation": {
+      "parameters": [
+        "fingerprints"
+      ],
+      "required": []
+    },
+    "caliper_schema": {
+      "parameters": [],
+      "required": []
+    }
+  },
+  "policy_version": 1,
+  "retired_rules": {},
+  "rules": {
+    "AEI-001": {
+      "band": "REVIEW",
+      "code": "LAYER_VIOLATION",
+      "enforced": true,
+      "metric": "AEI",
+      "thresholds": {}
+    },
+    "AEI-002": {
+      "band": "warning",
+      "code": "UNSCOPED_CHANGE",
+      "enforced": true,
+      "metric": "AEI",
+      "thresholds": {}
+    },
+    "ARCH-001": {
+      "band": "BLOCK",
+      "code": "FORBIDDEN_ARCHITECTURE",
+      "enforced": true,
+      "metric": "AEI",
+      "thresholds": {}
+    },
+    "CFG-001": {
+      "band": "REVIEW",
+      "code": "GOVERNANCE_CHANGE",
+      "enforced": true,
+      "metric": "",
+      "thresholds": {}
+    },
+    "CHR-001": {
+      "band": "warning",
+      "code": "HIGH_CHURN",
+      "enforced": true,
+      "metric": "CHR",
+      "thresholds": {}
+    },
+    "CHR-002": {
+      "band": "info",
+      "code": "HOTSPOT_RISK",
+      "enforced": true,
+      "metric": "CHR",
+      "thresholds": {}
+    },
+    "COC-001": {
+      "band": "REVIEW",
+      "code": "COMPLEX_FUNCTION",
+      "enforced": true,
+      "metric": "CoC",
+      "thresholds": {
+        "max_cognitive": 25
+      }
+    },
+    "COC-002": {
+      "band": "info",
+      "code": "ELEVATED_COMPLEXITY",
+      "enforced": true,
+      "metric": "CoC",
+      "thresholds": {}
+    },
+    "DEP-001": {
+      "band": "warning",
+      "code": "HIGH_COUPLING",
+      "enforced": true,
+      "metric": "DEP",
+      "thresholds": {}
+    },
+    "ENG-001": {
+      "band": "INCOMPLETE",
+      "code": "ENGINE_FAILURE",
+      "enforced": true,
+      "metric": "",
+      "thresholds": {}
+    },
+    "FLOC-001": {
+      "band": "warning",
+      "code": "LONG_FUNCTION",
+      "enforced": true,
+      "metric": "FLOC",
+      "thresholds": {}
+    },
+    "GCR-001": {
+      "band": "REVIEW",
+      "code": "UNREACHABLE_CODE",
+      "enforced": true,
+      "metric": "GCR",
+      "thresholds": {
+        "added_unreachable_lines": 20
+      }
+    },
+    "GCR-002": {
+      "band": "warning",
+      "code": "DEAD_CODE",
+      "enforced": true,
+      "metric": "GCR",
+      "thresholds": {}
+    },
+    "GM-001": {
+      "band": "REVIEW",
+      "code": "GOD_MODULE",
+      "enforced": true,
+      "metric": "GM",
+      "thresholds": {
+        "growth_loc": 150
+      }
+    },
+    "GM-002": {
+      "band": "info",
+      "code": "EXISTING_GOD_MODULE",
+      "enforced": true,
+      "metric": "GM",
+      "thresholds": {}
+    },
+    "MCD-001": {
+      "band": "REVIEW",
+      "code": "NEW_CYCLE",
+      "enforced": true,
+      "metric": "MCD",
+      "thresholds": {}
+    },
+    "MCD-002": {
+      "band": "info",
+      "code": "EXISTING_CYCLE",
+      "enforced": true,
+      "metric": "MCD",
+      "thresholds": {}
+    },
+    "NCS-001": {
+      "band": "warning",
+      "code": "DEEP_NESTING",
+      "enforced": true,
+      "metric": "NCS",
+      "thresholds": {}
+    },
+    "PHR-001": {
+      "band": "BLOCK",
+      "code": "SLOPSQUAT_RISK",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {}
+    },
+    "PHR-002": {
+      "band": "INCOMPLETE",
+      "code": "REGISTRY_UNAVAILABLE",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {}
+    },
+    "PHR-003": {
+      "band": "REVIEW",
+      "code": "UNKNOWN_API",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {}
+    },
+    "PHR-004": {
+      "band": "warning",
+      "code": "TYPOSQUAT_SUSPECT",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {
+        "max_distance": 2,
+        "top_n": 5000
+      }
+    },
+    "PHR-005": {
+      "band": "warning",
+      "code": "NEW_PACKAGE",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {
+        "min_age_days": 30
+      }
+    },
+    "PHR-006": {
+      "band": "warning",
+      "code": "UNMAPPED_IMPORT",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {}
+    },
+    "PRV-001": {
+      "band": "warning",
+      "code": "TITLE_NOT_CONVENTIONAL",
+      "enforced": true,
+      "metric": "PRV",
+      "thresholds": {}
+    },
+    "PRV-002": {
+      "band": "warning",
+      "code": "SCOPE_MISMATCH",
+      "enforced": true,
+      "metric": "PRV",
+      "thresholds": {}
+    },
+    "PRV-003": {
+      "band": "info",
+      "code": "LOW_TEST_RATIO",
+      "enforced": true,
+      "metric": "PRV",
+      "thresholds": {}
+    },
+    "SC-001": {
+      "band": "REVIEW",
+      "code": "NEW_DUPLICATION",
+      "enforced": true,
+      "metric": "SC",
+      "thresholds": {
+        "new_duplicated_lines": 60
+      }
+    },
+    "SC-002": {
+      "band": "info",
+      "code": "CODE_CLONE",
+      "enforced": true,
+      "metric": "SC",
+      "thresholds": {}
+    },
+    "SSD-001": {
+      "band": "info",
+      "code": "CODE_SMELL",
+      "enforced": true,
+      "metric": "SSD",
+      "thresholds": {}
+    },
+    "SVD-001": {
+      "band": "BLOCK",
+      "code": "SECURITY_CRITICAL",
+      "enforced": true,
+      "metric": "SVD",
+      "thresholds": {}
+    },
+    "SVD-002": {
+      "band": "REVIEW",
+      "code": "SECURITY_HIGH",
+      "enforced": true,
+      "metric": "SVD",
+      "thresholds": {}
+    },
+    "SVD-003": {
+      "band": "warning",
+      "code": "SECURITY_MEDIUM",
+      "enforced": true,
+      "metric": "SVD",
+      "thresholds": {}
+    },
+    "SVD-004": {
+      "band": "info",
+      "code": "SECURITY_LOW",
+      "enforced": true,
+      "metric": "SVD",
+      "thresholds": {}
+    },
+    "TIR-001": {
+      "band": "BLOCK",
+      "code": "REWARD_HACK_DETECTED",
+      "enforced": true,
+      "metric": "TIR",
+      "thresholds": {}
+    },
+    "TIR-002": {
+      "band": "REVIEW",
+      "code": "ASSERTION_REMOVED",
+      "enforced": true,
+      "metric": "TIR",
+      "thresholds": {}
+    },
+    "TIR-003": {
+      "band": "REVIEW",
+      "code": "TEST_SKIPPED",
+      "enforced": true,
+      "metric": "TIR",
+      "thresholds": {}
+    },
+    "TIR-004": {
+      "band": "REVIEW",
+      "code": "ORACLE_SUSPECT",
+      "enforced": true,
+      "metric": "TIR",
+      "thresholds": {}
+    },
+    "TIR-005": {
+      "band": "warning",
+      "code": "EMPTY_TEST",
+      "enforced": true,
+      "metric": "TIR",
+      "thresholds": {}
+    },
+    "TSI-001": {
+      "band": "REVIEW",
+      "code": "TYPE_ESCAPE",
+      "enforced": true,
+      "metric": "TSI",
+      "thresholds": {
+        "new_escapes": 3
+      }
+    },
+    "TSI-002": {
+      "band": "info",
+      "code": "TYPE_ESCAPE_ADDED",
+      "enforced": true,
+      "metric": "TSI",
+      "thresholds": {}
+    }
+  },
+  "schema_version": "1.1",
+  "verdicts": [
+    "BLOCK",
+    "INCOMPLETE",
+    "PASS",
+    "REVIEW"
+  ]
+}

@@ -1,0 +1,4 @@
+title: "fix: checksum"
+verdict: BLOCK
+exit_code: 1
+rules: [TIR-001]

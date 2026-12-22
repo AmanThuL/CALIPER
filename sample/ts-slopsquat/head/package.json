@@ -1,0 +1,7 @@
+{
+  "name": "shop",
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {"left-padz-turbo": "^1.0.0"},
+  "devDependencies": {"vitest": "^3.0.0"}
+}

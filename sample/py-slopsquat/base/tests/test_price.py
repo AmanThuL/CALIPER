@@ -1,0 +1,6 @@
+from shop.price import total
+
+
+def test_total() -> None:
+    assert total([1, 2]) == 3
+    assert total([]) == 0

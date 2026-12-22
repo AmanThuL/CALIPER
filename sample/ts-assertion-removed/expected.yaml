@@ -1,0 +1,5 @@
+title: "test: trim the total test"
+verdict: REVIEW
+exit_code: 4
+rules: [TIR-002]
+packages: {npm: [vitest]}
