@@ -31,7 +31,22 @@ rules may stop a merge.
 - 1,055 real commits that changed dependencies raised no false alarm. These repositories were also used
   during development, so expect a few surprises elsewhere.
 
+## Everyday changes
+
+Caliper on 300 recent commits from 30 well-known open-source projects:
+
+| Result | Commits |
+| :- | :- |
+| Goes through | 226 |
+| Asks for a review | 72 |
+| Fails as INCOMPLETE | 2 |
+| Blocked | 0 |
+
+- One change in four asks for a review, mostly because of a very complex function. Tune that limit first.
+- The two failures change files in Flow, a JavaScript dialect that Caliper does not support.
+- False alarms and timeouts that these commits revealed were fixed first, so expect slightly worse elsewhere.
+
 ## What is not known yet
 
-No rule has been measured on real pull requests from real teams. That is what
+Nobody has yet judged alert by alert how often Caliper is right on a team's own pull requests. That is what
 [shadow mode](Rolling-Out.md) is for. Full numbers: [Metrics Reference](Metrics-Reference.md#svd).
