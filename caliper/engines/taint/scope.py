@@ -69,6 +69,9 @@ def _pairs(target: Node | None, value: Node | None) -> list[tuple[Node | None, N
 _TUPLES = frozenset({"pattern_list", "tuple_pattern", "expression_list", "tuple"})
 
 
+_OWNERS = t.CLASSES | t.FUNCTIONS
+
+
 @dataclass
 class Scope:
     """Every definition of a module, found on first use."""
@@ -102,6 +105,14 @@ class Scope:
     def functions(self) -> list[Node]:
         self._index()
         return self._functions
+
+    def function_named(self, name: str) -> Node | None:
+        """The function that a plain name means, if the file has only one of that name."""
+        found = [f for f in self.functions() if name and t.name_of(f) == name]
+        if len(found) != 1 or found[0].type == "method_definition":
+            return None
+        around = next((a.type for a in t.ancestors(found[0]) if a.type in _OWNERS), "")
+        return found[0] if around not in t.CLASSES else None
 
     def class_named(self, name: str) -> Node | None:
         self._index()

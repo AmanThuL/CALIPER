@@ -358,7 +358,8 @@ def test_garbage_on_stdin_does_not_crash(repo):
 def test_check_packages_offline(repo, monkeypatch, tmp_path):
     monkeypatch.setenv("CALIPER_ENGINE_DIR", str(tmp_path / "engines"))
     listed = ["requests", "flask", "reqests", *(f"filler-{n}" for n in range(2000))]
-    build = BloomFilter.build(listed, ecosystem="pypi", snapshot=datetime.now(UTC))
+    now = datetime.now(UTC)
+    build = BloomFilter.build(listed, ecosystem="pypi", snapshot=now, complete=True)
     (tmp_path / "engines" / "cache").mkdir(parents=True)
     build.save(tmp_path / "engines" / "cache" / "pypi.bloom")
     service = CaliperService(repo.path, metrics=[], engines={}, offline=True)

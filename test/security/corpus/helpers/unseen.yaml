@@ -1,0 +1,964 @@
+# Written after the summaries of local functions, and first run against them unchanged: 17 of
+# the 18 vulnerable cases went to review; so did 4 of the 34 safe ones.
+cases:
+- name: 10-kw
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(user=None, cmd="ls"):
+        print(user)
+        subprocess.run(cmd, shell=True)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run(user=v)
+        return "ok"
+- name: 11-list-argv
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(args):
+        return subprocess.run(["git", *args], check=True)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run(['log', v])
+        return "ok"
+- name: 12-placeholder
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def execute(sql, params=()):
+        return get_db().execute(sql, params)
+    def find(name):
+        return execute("SELECT * FROM t WHERE a = ?", (name,))
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        find(v)
+        return "ok"
+- name: 13-placeholders-built
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def execute(sql, params=()):
+        return get_db().execute(sql, params)
+    def find(names):
+        marks = ",".join("?" for _ in names)
+        return execute(f"SELECT * FROM t WHERE a IN ({marks})", names)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        find(v.split(','))
+        return "ok"
+- name: 14-where-dict
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def where(filters):
+        parts, values = [], []
+        for column in ("a", "b"):
+            if column in filters:
+                parts.append(f"{column} = ?")
+                values.append(filters[column])
+        return " AND ".join(parts), values
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        clause, values = where(request.form)
+        get_db().execute('SELECT * FROM t WHERE ' + clause, values)
+        return "ok"
+- name: 15-reassigned
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(name):
+        name = "fixed"
+        os.system("x " + name)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run(v)
+        return "ok"
+- name: 16-uuid
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import uuid
+    def parse(value):
+        return uuid.UUID(value)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        get_db().execute(f"SELECT * FROM t WHERE id = '{parse(v)}'")
+        return "ok"
+- name: 17-url-builder
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import requests
+    def api(pathname):
+        return "https://api.example.com/items/" + pathname
+    def get(url):
+        return requests.get(url, timeout=3)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        get(api(v))
+        return "ok"
+- name: 18-url-two
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import requests
+    def get(url):
+        return requests.get(url, timeout=3)
+    def item(name):
+        return get(f"https://api.example.com/items/{name}")
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        item(v)
+        return "ok"
+- name: 19-status
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def status(name):
+        return "ok" if name else "missing"
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        os.system('notify ' + status(v))
+        return "ok"
+- name: 1-resolve
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def safe_path(name):
+        p = (ROOT / name).resolve()
+        if not p.is_relative_to(ROOT):
+            raise PermissionError(name)
+        return p
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        return safe_path(v).read_text()
+        return "ok"
+- name: 20-method-same
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    class A:
+        def execute(self, cmd):
+            os.system(cmd)
+    class B:
+        def execute(self, cmd):
+            return cmd.upper()
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        B().execute(v)
+        return "ok"
+- name: 21-nested-def
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def outer(name):
+        def inner(cmd):
+            os.system(cmd)
+        inner("ls")
+        return 1
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        outer(v)
+        return "ok"
+- name: 21-zod
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const { z } = require("zod");
+    const parse = (b) => z.object({ id: z.number() }).parse(b);
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      const b = parse(req.body); await db.query(`SELECT * FROM t WHERE id = ${b.id}`);
+      res.end();
+    });
+- name: 22-throw
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function check(name) { if (!/^[a-z]+$/.test(name)) throw new Error("bad"); return name; }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      exec('ls ' + check(v));
+      res.end();
+    });
+- name: 23-map
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const COLS = { a: "a", b: "b" };
+    function col(k) { return COLS[k] || "a"; }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await db.query(`SELECT * FROM t ORDER BY ${col(v)}`);
+      res.end();
+    });
+- name: 24-path
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function resolveSafe(p) { const full = path.resolve("/srv", p); if (!full.startsWith("/srv" + path.sep)) throw new Error("no"); return full; }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      res.send(fs.readFileSync(resolveSafe(v)));
+      res.end();
+    });
+- name: 25-basename
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const target = (p) => path.join("/srv", path.basename(p));
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      fs.unlinkSync(target(v));
+      res.end();
+    });
+- name: 26-values
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function build(filters) { const values = []; const parts = []; for (const k of ["a", "b"]) { if (filters[k]) { values.push(filters[k]); parts.push(`${k} = $${values.length}`); } } return { text: "SELECT * FROM t WHERE " + parts.join(" AND "), values }; }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      const q = build(req.body); await db.query(q.text, q.values);
+      res.end();
+    });
+- name: 27-objkey
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function run({ cmd, user }) { console.log(user); return execSync(cmd); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      run({ cmd: 'ls', user: v });
+      res.end();
+    });
+- name: 28-objrename
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function run({ cmd: c, user: u }) { console.log(u); return execSync(c); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      run({ cmd: 'ls', user: v });
+      res.end();
+    });
+- name: 29-token
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function sign(u) { return jwt.sign({ u }, SECRET); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await db.query(`INSERT INTO t VALUES ('${sign(v)}')`);
+      res.end();
+    });
+- name: 2-commonpath
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def safe_path(name):
+        p = os.path.realpath(os.path.join('/srv', name))
+        if os.path.commonpath([p, '/srv']) != '/srv':
+            abort(400)
+        return p
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        with open(safe_path(v)) as f:
+            f.read()
+        return "ok"
+- name: 30-url
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const api = (p) => fetch(`https://api.example.com/${p}`);
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await api(v);
+      res.end();
+    });
+- name: 31-url2
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const get = (u) => fetch(u);
+    const item = (id) => get("https://api.example.com/items/" + id);
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await item(v);
+      res.end();
+    });
+- name: 32-parse
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const toId = (x) => parseInt(x, 10);
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await db.query('SELECT * FROM t WHERE id = ' + toId(v));
+      res.end();
+    });
+- name: 33-cb
+  ext: js
+  label: safe
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function each(items, fn) { items.forEach(fn); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      each(v, (x) => console.log(x)); exec('ls');
+      res.end();
+    });
+- name: 3-default
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def column(name):
+        allowed = {"a", "b"}
+        return name if name in allowed else "a"
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        get_db().execute(f'SELECT * FROM t ORDER BY {column(v)}')
+        return "ok"
+- name: 4-validate-first
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import re
+    def check(name):
+        if not re.fullmatch(r"[a-z]+", name):
+            raise ValueError(name)
+        return name
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        subprocess.run('x ' + check(v), shell=True)
+        return "ok"
+- name: 5-find-row
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def lookup(name):
+        for row in rows():
+            if row.name == name:
+                return row
+        return None
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        r = lookup(v)
+        os.system('x ' + r.command)
+        return "ok"
+- name: 6-cache
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    CACHE = {}
+    def cached(key):
+        if key not in CACHE:
+            CACHE[key] = compute()
+        return CACHE[key]
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        os.system('x ' + cached(v))
+        return "ok"
+- name: 7-hash
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import hashlib
+    def digest(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        open('/srv/' + digest(v)).read()
+        return "ok"
+- name: 8-logging
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    import logging
+    def log(msg, cmd="ls"):
+        logging.info(msg)
+        os.system(cmd)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        log(v)
+        return "ok"
+- name: 9-two-params
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(user, cmd):
+        print(user)
+        subprocess.run(cmd, shell=True)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run(v, 'ls -l')
+        return "ok"
+- name: 22-23-static
+  ext: js
+  label: vuln
+  cwe: 22
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    class Store { static file(n) { return path.join("/srv", n); } }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      fs.createReadStream(Store.file(v)).pipe(res);
+      res.end();
+    });
+- name: 22-5-static
+  ext: py
+  label: vuln
+  cwe: 22
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    class Store:
+        base = "/srv"
+        @staticmethod
+        def path(name):
+            return os.path.join("/srv", name)
+        @classmethod
+        def read(cls, name):
+            with open(cls.path(name)) as f:
+                return f.read()
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        Store.read(v)
+        return "ok"
+- name: 22-6-method
+  ext: py
+  label: vuln
+  cwe: 22
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    class Store:
+        def __init__(self, base):
+            self.base = base
+        def read(self, name):
+            return open(os.path.join(self.base, name)).read()
+    store = Store("/srv")
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        store.read(v)
+        return "ok"
+- name: 78-1-after-log
+  ext: py
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(cmd, timeout=5):
+        print("running", cmd)
+        out = subprocess.run(cmd, shell=True, timeout=timeout)
+        return out
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run('tar cf x ' + v, timeout=3)
+        return "ok"
+- name: 78-20-promise
+  ext: js
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function run(cmd) { return new Promise((resolve, reject) => { exec(cmd, (e, out) => (e ? reject(e) : resolve(out))); }); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      const o = await run('ping ' + v);
+      res.end();
+    });
+- name: 78-26-opts
+  ext: js
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function convert(opts) { const { src, format = "png" } = opts; execSync(`convert ${src} out.${format}`); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      convert(req.body);
+      res.end();
+    });
+- name: 78-27-prop
+  ext: js
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const tools = { convert: (src) => execSync(`convert ${src} x`) };
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      tools.convert(v);
+      res.end();
+    });
+- name: 78-7-try
+  ext: py
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def archive(name):
+        try:
+            subprocess.check_call(f"tar czf {name}.tgz {name}", shell=True)
+        except subprocess.CalledProcessError:
+            return False
+        return True
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        if not archive(v):
+            return 'x', 500
+        return "ok"
+- name: 78-9-none-check
+  ext: py
+  label: vuln
+  cwe: 78
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def run(name):
+        if not name:
+            return None
+        if len(name) > 100:
+            raise ValueError
+        return os.popen("dig " + name).read()
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        run(v)
+        return "ok"
+- name: 89-21-fnexpr
+  ext: js
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const find = async function (name) { return db.query("SELECT * FROM t WHERE a = '" + name + "'"); };
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await find(v);
+      res.end();
+    });
+- name: 89-22-where
+  ext: js
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    function where(q) { const parts = []; for (const [k, val] of Object.entries(q)) { parts.push(`${k} = '${val}'`); } return parts.join(" AND "); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await db.query('SELECT * FROM t WHERE ' + where(req.body));
+      res.end();
+    });
+- name: 89-24-default
+  ext: js
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    async function find(name, limit = 10) { const sql = `SELECT * FROM t WHERE a = '${name}' LIMIT ${limit}`; return pool.query(sql); }
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await find(v, 5);
+      res.end();
+    });
+- name: 89-25-obj
+  ext: js
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    const express = require("express");
+    const { exec, execSync } = require("child_process");
+    const fs = require("fs");
+    const path = require("path");
+    const app = express();
+    const build = (n) => ({ text: `SELECT * FROM t WHERE a = '${n}'`, values: [] });
+    app.post("/a", async (req, res) => {
+      const v = req.body.v;
+      await db.query(build(v));
+      res.end();
+    });
+- name: 89-28-service
+  ext: ts
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    import { Controller, Get, Query, Injectable } from "@nestjs/common";
+    @Injectable()
+    export class UsersService {
+      constructor(private readonly db: DataSource) {}
+      find(name: string) { return this.db.query(`SELECT * FROM users WHERE name = '${name}'`); }
+    }
+    @Controller("users")
+    export class UsersController {
+      constructor(private readonly users: UsersService) {}
+      @Get()
+      list(@Query("name") name: string) { return this.users.find(name); }
+    }
+- name: 89-2-db-helper
+  ext: py
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def execute(sql, params=()):
+        con = sqlite3.connect("x")
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+    def find(name):
+        sql = "SELECT * FROM t"
+        if name:
+            sql += " WHERE a = '" + name + "'"
+        return execute(sql)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        find(v)
+        return "ok"
+- name: 89-3-where
+  ext: py
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def where(filters):
+        parts = []
+        for key, value in filters.items():
+            parts.append(f"{key} = '{value}'")
+        return " AND ".join(parts)
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        get_db().execute('SELECT * FROM t WHERE ' + where(request.form))
+        return "ok"
+- name: 89-4-order
+  ext: py
+  label: vuln
+  cwe: 89
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    def order(field, direction="asc"):
+        return f" ORDER BY {field} {direction}"
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        get_db().execute('SELECT * FROM t' + order(v))
+        return "ok"
+- name: 94-8-tpl
+  ext: py
+  label: vuln
+  cwe: 94
+  tier: review
+  code: |
+    from flask import Flask, request, jsonify
+    import os, subprocess, sqlite3, shutil
+    from pathlib import Path
+    app = Flask(__name__)
+    ROOT = Path('/srv')
+    from flask import render_template_string
+    def page(body):
+        return render_template_string("<html>" + body + "</html>")
+
+    @app.post("/a")
+    def a():
+        v = request.form["v"]
+        return page(v)
+        return "ok"

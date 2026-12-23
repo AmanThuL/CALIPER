@@ -142,6 +142,44 @@ def test_oversized_metadata_still_proves_existence() -> None:
     assert found.lookup("npm", "x", recent=RECENT).status is Status.EXISTS
 
 
+def test_a_popular_package_is_not_fetched_whole() -> None:
+    body = '{"name": "react", "versions": {"1.0.0": {}}, "modified": "2026-05-30T00:00:00Z"}'
+    found, calls, _ = client(ok(body))
+    answer = found.lookup("npm", "react", recent=RECENT)
+    assert (answer.status, answer.published) == (Status.EXISTS, None)
+    assert len(calls) == 1
+
+
+def test_npm_documents_are_read_in_bounded_pieces() -> None:
+    limits = []
+
+    def transport(url, headers, timeout, max_bytes):
+        limits.append(max_bytes)
+        return ok('{"name": "x", "versions": {"1": {}}, "modified": "2026-05-30T00:00:00Z"}')
+
+    RegistryClient(transport).lookup("npm", "x", recent=RECENT)
+    assert len(limits) == 2
+    assert limits[0] <= 1 << 20
+    assert limits[1] <= 1 << 23
+
+
+@pytest.mark.parametrize(
+    ("response", "missing"),
+    [
+        (HttpResponse(404, b'{"error":"Scope not found"}'), True),
+        (HttpResponse(404, b'{"error":"Not found"}'), False),
+        (HttpResponse(404), False),
+        (HttpResponse(200, b"{}"), False),
+        (HttpResponse(500), False),
+        (TransportError("reset"), False),
+    ],
+)
+def test_a_scope_is_missing_only_if_npm_says_so(response, missing: bool) -> None:
+    found, calls, _ = client(response)
+    assert found.missing_npm_scope("@acme") is missing
+    assert calls[0][0] == "https://registry.npmjs.org/-/org/acme/package"
+
+
 def test_default_transport_refuses_plain_http() -> None:
     with pytest.raises(TransportError, match="https"):
         UrllibTransport()("http://pypi.org/simple/", {}, 1.0, 10)

@@ -9,6 +9,7 @@ network.
 from __future__ import annotations
 
 import json
+import zlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -79,9 +80,21 @@ class FakeRegistries:
         return HttpResponse(200, json.dumps(document).encode())
 
 
+def _token() -> bytes:
+    """A made-up GitHub token with a correct checksum, assembled here so no file holds one."""
+    digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    body = "".join(digits[(17 * n + 5) % 62] for n in range(30))
+    checksum, rest = "", zlib.crc32(body.encode())
+    for _ in range(6):
+        rest, digit = divmod(rest, 62)
+        checksum = digits[digit] + checksum
+    return f"{'g' + 'hp'}_{body}{checksum}".encode()
+
+
 def _analyse(case: str, make_repo: Any, cache: Path) -> Report:
     expected = _expected(case)
     base, head = _tree(SAMPLES / case / "base"), _tree(SAMPLES / case / "head")
+    head = {path: data.replace(b"@VERIFIED_TOKEN@", _token()) for path, data in head.items()}
     repo = make_repo(base, name=case)
     for path in sorted(set(base) - set(head)):
         repo.remove(path)

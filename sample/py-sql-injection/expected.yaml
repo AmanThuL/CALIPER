@@ -1,5 +1,5 @@
 title: "feat: look up users by name"
 verdict: BLOCK
-exit_code: 1
+exit_code: 4
 rules: [SVD-001]
 packages: {pypi: [flask]}

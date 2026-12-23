@@ -1,0 +1,5 @@
+title: "fix: send the token with every request"
+# The test replaces @VERIFIED_TOKEN@ with a made-up token, so that no file holds one.
+verdict: BLOCK
+exit_code: 1
+rules: [SVD-005]

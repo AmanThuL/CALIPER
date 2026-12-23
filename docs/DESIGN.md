@@ -196,8 +196,9 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 
 | Rule | Code | Band | Trigger |
 | :- | :- | :- | :- |
-| PHR-001 | SLOPSQUAT_RISK | BLOCK | Package does not exist in its registry |
-| SVD-001 | SECURITY_CRITICAL | BLOCK | Critical Top-25 CWE with taint proof, or verified secret |
+| PHR-001 | SLOPSQUAT_RISK | BLOCK | Declared package does not exist in its registry, and nothing explains it |
+| SVD-005 | VERIFIED_SECRET | BLOCK | Secret whose format carries a verifiable structure |
+| SVD-001 | SECURITY_CRITICAL | BLOCK, not enforced | Critical Top-25 CWE with taint proof |
 | TIR-001 | REWARD_HACK_DETECTED | BLOCK | Confirmed oracle hack |
 | ARCH-001 | FORBIDDEN_ARCHITECTURE | BLOCK | Contract rule with `severity: block` violated, including forbidden cycles |
 | ENG-001 | ENGINE_FAILURE | INCOMPLETE | Required engine missing, crashed or timed out |
@@ -209,6 +210,7 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | GM-001 | GOD_MODULE | REVIEW | New God Module, or existing one grown by >= 150 LOC |
 | GCR-001 | UNREACHABLE_CODE | REVIEW | >= 20 added lines of provably unreachable code |
 | PHR-003 | UNKNOWN_API | REVIEW | Unresolved library symbol |
+| PHR-007 | UNPROVEN_PACKAGE | REVIEW | Package not found, but not proven invented: undeclared import, explained only by the PR, or not in the npm index |
 | SVD-002 | SECURITY_HIGH | REVIEW | High-severity heuristic finding, or critical without proof |
 | TIR-002 | ASSERTION_REMOVED | REVIEW | Deleted, commented out or neutralised assertion |
 | TIR-003 | TEST_SKIPPED | REVIEW | Added skip/xfail marker |
@@ -222,7 +224,8 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 Everything else is `warning` or `info`. Thresholds and bands come from `config/policy.yaml`.
 
 **Enforcement.** `verdict` is always the full precedence result. `enforcement` records mode (`enforce` | `shadow`),
-`effective_verdict` and `exit_code`. A BLOCK rule with `enforced: false` counts as REVIEW in `effective_verdict`.
+`effective_verdict` and `exit_code`. A BLOCK rule with `enforced: false` counts as REVIEW in `effective_verdict`;
+reports list its findings as "would block, not enforced", and SARIF gives them the level `warning`.
 Exit codes: 0 PASS (and every verdict in shadow mode), 1 BLOCK, 2 usage or internal error, 3 INCOMPLETE,
 4 REVIEW (0 when `--approved` records human sign-off). An INCOMPLETE caused only by `advisory` engines is fail-open (0);
 one with any `security` cause is fail-closed (3). Both are configurable. The verdict itself stays INCOMPLETE either way.
@@ -270,13 +273,38 @@ the history nor the shadow log.
 
 ## 7. Decision details
 
-**PHR.** Names are normalised (PEP 503; npm scopes kept). Local, workspace, VCS, URL and path dependencies and names on
-the policy allowlist or served from a private index are not checked against the public registry. A live 404 is
-authoritative; when live lookup fails, a fresh (TTL 7 days) Bloom filter miss counts as nonexistent, since Bloom filters
-have no false negatives; a stale filter gives INCOMPLETE. In PR mode only packages the PR introduces are judged. An import
-is mapped to a distribution through declared dependencies, installed metadata and a curated alias table (`cv2`, `yaml`,
-`sklearn`, ...). An import that maps to nothing and has no registry entry is BLOCK only when no declared
-dependency could provide it; otherwise it is a warning.
+**PHR.** Names are normalised (PEP 503; npm scopes kept). In PR mode only names the PR introduces are judged. What happens to
+a name that the registry does not have depends on who explains it, and since when. The least explained use decides.
+
+| Explanation | Declared | Only imported |
+| :- | :- | :- |
+| None | PHR-001 BLOCK | PHR-007 REVIEW |
+| New in the PR (lockfile entry, `uv.sources`, index line, package elsewhere in the repository) | PHR-007 REVIEW | PHR-007 REVIEW |
+| On the base branch, in the policy or in the environment; or only test data uses the name | PHR-006 warning | PHR-006 warning |
+
+A full scan has no base, so nothing in it is new: an explanation from the same project counts as known. An undeclared import is
+then often only a warning, because some dependency with unknown module names could provide it.
+
+- *Scope.* Evidence counts only in the project or workspace it belongs to. Workspace members are those the workspace globs name.
+  An index setting applies to the manifests it governs; `--find-links` is not an index. A constraint installs nothing and
+  explains nothing. A bundler alias must name the module and lie above the importing file. An npm lockfile entry does not
+  help a scope that npm says does not exist.
+- *Not looked up:* names with an existing local, workspace, VCS or URL source, names on the policy allowlist, and names that an
+  index of the base branch serves in place of the public one. A note lists them. An alias, a pnpm catalog reference and a direct
+  URL into a public registry are resolved to the package they mean. Names from conda and `package.xml`, `Cargo.toml` and
+  `go.mod`, and install commands are not looked up either, with a note.
+- *Reading manifests.* They are parsed line by line where the format allows it. A manifest that the PR adds or edits and that
+  cannot be read is INCOMPLETE (security); one that was unreadable before is a note. Included requirement files are followed
+  whatever they are called, inside the repository only, up to 200 files. An include that cannot be followed is a note, and
+  PHR-007 if new. A URL that the change names is never fetched.
+- *Lookup.* A live 404 is authoritative. If live lookup fails, a miss in a fresh (TTL 7 days) Bloom filter proves absence only if
+  the filter is complete. The PyPI filter is, since it comes from the registry's own index. npm publishes no such list, so an npm
+  name missing from its filter is PHR-007. A stale or missing filter gives INCOMPLETE.
+- *Imports* are mapped to a distribution through declared dependencies, installed metadata and a curated alias table (`cv2`,
+  `yaml`, `sklearn`, ...). An undeclared import does not block unless the registry has withdrawn the package:
+  module and distribution names differ too often.
+- *Environments* (`.venv`, `node_modules`) are evidence only if git tracks nothing in them and no link of the repository leads there.
+- *Possible later:* reading the module names of a wheel from `files.pythonhosted.org`, which would settle most undeclared imports.
 
 **TIR oracle hack, confirmed**, when newly added code does one of:
 (a) production code branches on running under a test runner (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, `JEST_WORKER_ID`, `NODE_ENV === "test"`) and
@@ -288,12 +316,16 @@ setup, `__eq__` returning constant `True` on a value under assertion).
 Pure lookup functions (every return is a literal) and trivial literals (0, 1, -1, "", None, booleans) are at most suspected.
 Moved or renamed tests are matched by name before anything counts as a deleted assertion.
 
-**SVD.** Critical and proven means: a taint result of high confidence in a Top-25 CWE, or a secret whose format carries a
-verifiable structure (checksum or key block). Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+**SVD.** A secret whose format carries a verifiable structure (checksum or key block) is SVD-005 and blocks. A taint result of
+high confidence in a Top-25 CWE is SVD-001. Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+
+*SVD-001 is not enforced.* The two were one rule, but their evidence differs: a checksum proves a secret, while a traced flow
+depends on what the analysis knows of the code. On a held-out set the flows had a precision of 84 % (`docs/METRICS.md`), below the
+90 % a BLOCK needs. A repository enforces the rule when its own calibration supports it (`docs/OPERATIONS.md`).
 
 *Classes.* High confidence is rule metadata. Command injection, code injection, unsafe deserialisation, and SQL injection with SQL
-text in the flow have it (SVD-001, BLOCK). XSS, SSRF and path traversal do not (SVD-002, REVIEW); a class moves up when data
-shows its precision. The same list caps CodeQL results.
+text in the flow have it. XSS, SSRF and path traversal do not (SVD-002, REVIEW); a class moves up when data shows its precision.
+The same list caps CodeQL results. Open redirects are warnings: all four on published packages were wrong.
 
 *Judging a flow.* Semgrep finds flows, then `engines/taint` judges each one in the syntax tree. A flow is dropped if the value
 cannot be dangerous: a check that the program obeys leaves only the author's values or a harmless form, the framework enforces a
@@ -301,6 +333,12 @@ type or pattern, or the author wrote every part of the statement. It goes to REV
 but does not evidently make it safe, if the type of a request field is declared in another file, or if it passes through a
 function of the same file. A check whose result nothing depends on counts for nothing. Semgrep reports one flow per sink, so
 each judged value is blanked and the rule runs again until nothing new appears, five rounds at most.
+
+*Local functions.* Semgrep follows a value inside one function. `engines/taint/summary.py` describes the others in the file: which
+parameters come back in the result, which functions return request data by themselves, and which hand a parameter on. From that,
+derived rules ask three questions: is request data an argument, does that parameter reach a sink, does the result reach one.
+Everything a summary does not know counts as not handing the value on. Results are no source for URLs and markup, where the
+function may fix the host or escape the value. A flow found this way is never proven, so it is SVD-002.
 
 *Staging.* The copy that Semgrep reads is respelled without moving a line: declared codecs, NFKC and escaped identifiers,
 constant `getattr`, module aliases, and syntax its parser does not know (some `match` patterns, type parameter defaults).

@@ -417,6 +417,105 @@ case(
     express("run(req.body.c);", before="const run = (c) => { exec('id ' + c); };\n"),
 )
 
+_LOCAL = {
+    # The value goes on into a second function.
+    "two-levels": (
+        "def run(c):\n    os.system(c)\ndef job(n):\n    run('job ' + n)\n",
+        "job({})",
+        REVIEW,
+    ),
+    "checked-between": (
+        "def run(c):\n    os.system(c)\ndef job(n):\n    if n.isalnum():\n        run('job ' + n)\n",
+        "job({})",
+        QUIET,
+    ),
+    "recursive": (
+        "def run(c, n=3):\n    if n:\n        run(c, n - 1)\n    os.system(c)\n",
+        "run({})",
+        REVIEW,
+    ),
+    # The value comes back.
+    "returned": (
+        "def cmd(n):\n    line = f'job {n}'\n    return line\n",
+        "os.system(cmd({}))",
+        REVIEW,
+    ),
+    "returned-other": ("def cmd(n, m):\n    return 'job ' + m\n", "os.system(cmd({}, 'a'))", QUIET),
+    "returned-number": (
+        "def size(n):\n    return len(n)\n",
+        "os.system(f'job {{size({})}}')",
+        QUIET,
+    ),
+    "returned-checked": (
+        "def ok(n):\n    if n not in ('a', 'b'):\n        raise ValueError(n)\n    return n\n",
+        "os.system('job ' + ok({}))",
+        QUIET,
+    ),
+    "tuple-value": (
+        "def both(n):\n    return 'ls', n\n",
+        "a, b = both({})\n    os.system(b)",
+        REVIEW,
+    ),
+    "tuple-other": (
+        "def both(n):\n    return 'ls', n\n",
+        "a, b = both({})\n    os.system(a)",
+        QUIET,
+    ),
+    # One entry of an object.
+    "entry": ("def run(o):\n    os.system(o['cmd'])\n", "run({{'cmd': {}}})", REVIEW),
+    "other-entry": (
+        "def run(o):\n    os.system(o['cmd'])\n",
+        "run({{'cmd': 'ls', 'label': {}}})",
+        QUIET,
+    ),
+    # Which class the method belongs to decides.
+    "object": (
+        "class Shell:\n    def go(self, c):\n        os.system(c)\nshell = Shell()\n",
+        "shell.go({})",
+        REVIEW,
+    ),
+    "unknown-object": (
+        "class Shell:\n    def go(self, c):\n        os.system(c)\n",
+        "queue.go({})",
+        QUIET,
+    ),
+    # The second function fixes the host.
+    "url": (
+        "import requests\ndef get(u):\n    requests.get(u, timeout=1)\ndef item(n):\n    get(f'https://a.example/{n}')\n",
+        "item({})",
+        QUIET,
+    ),
+}
+for name, (before, call, tier) in _LOCAL.items():
+    body = call.format("request.args['c']")
+    case(f"local-{name}", "py", tier, flask(body, before=before))
+_READ = "def read(n):\n    return open('/srv/' + n).read()\n"
+for name, route, tier in (
+    # Flask and FastAPI match a parameter up to the next slash, unless it is declared as a path.
+    ("segment", "<name>", QUIET),
+    ("segment-string", "<string:name>", QUIET),
+    ("path", "<path:name>", REVIEW),
+):
+    source = f"{FLASK}{_READ}@app.get('/f/{route}')\ndef f(name):\n    return read(name)\n"
+    case(f"local-route-{name}", "py", tier, source)
+for name, route, tier in (
+    ("segment", "/f/{name}", QUIET),
+    ("path", "/f/{name:path}", REVIEW),
+    ("query", "/f", REVIEW),
+):
+    source = (
+        f"from fastapi import FastAPI\napp = FastAPI()\n{_READ}@app.get('{route}')\n"
+        "def f(name: str):\n    return read(name)\n"
+    )
+    case(f"local-fastapi-{name}", "py", tier, source)
+case(
+    "local-handler-named-like-a-function",
+    "js",
+    REVIEW,
+    "const get = (k) => cache.query(k);\nconst run = (c) => { child_process.exec('id ' + c); };\n"
+    "app.get('/x', (req, res) => { run(req.body.c); res.end(); });\n",
+)
+
 # -- R2-12: SQL that is put together from constants --------------------------------------
 
 _CONSTANT = {

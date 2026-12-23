@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
+from caliper.registry.typosquat import popular_names
+
 __all__ = [
     "NPM_REGISTRY",
     "PYPI_SIMPLE",
@@ -43,6 +45,10 @@ USER_AGENT = "caliper"
 PYPI_ACCEPT = "application/vnd.pypi.simple.v1+json"
 NPM_ABBREVIATED = "application/vnd.npm.install-v1+json"
 MAX_METADATA_BYTES = 64 * 1024 * 1024
+# npm documents of busy packages reach 30 MB. What decides comes early or in a header, and
+# only a document with a long history is ever this large.
+_MAX_ABBREVIATED_BYTES = 512 * 1024
+_MAX_FULL_BYTES = 8 * 1024 * 1024
 _CA_VARIABLES = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT", "NODE_EXTRA_CA_CERTS")
 # The version npm gives the placeholder that replaces a package removed for security.
 _SECURITY_PLACEHOLDER = re.compile(r"^0\.0\.\d+-security(?:\.\d+)?$")
@@ -137,6 +143,8 @@ class Status(StrEnum):
     """PyPI withholds every file of the project."""
     EMPTY = "empty"
     """The name is registered but has nothing to install."""
+    UNLISTED = "unlisted"
+    """Missing from an offline index that is known to be incomplete."""
     UNKNOWN = "unknown"
 
 
@@ -228,6 +236,17 @@ class RegistryClient:
         except TransportError as exc:
             return Lookup(Status.UNKNOWN, detail=str(exc)[:200])
 
+    def missing_npm_scope(self, scope: str, deadline: float | None = None) -> bool:
+        """Whether npm says outright that nobody owns ``scope`` (written with its ``@``)."""
+        url = f"{NPM_REGISTRY}-/org/{quote(scope.lstrip('@'), safe='')}/package"
+        try:
+            response = self.fetch(url, "application/json", deadline=deadline, max_bytes=1 << 20)
+        except TransportError:
+            return False
+        # A proxy that answers 404 to everything does not say this.
+        document = self._document(response) if response.status == 404 else None
+        return document is not None and document.get("error") == "Scope not found"
+
     def _document(self, response: HttpResponse) -> dict[str, Any] | None:
         try:
             value = json.loads(response.body)
@@ -262,13 +281,15 @@ class RegistryClient:
 
     def _npm(self, name: str, recent: datetime, deadline: float | None) -> Lookup:
         url = NPM_REGISTRY + quote(name, safe="@")
-        response = self.fetch(url, NPM_ABBREVIATED, deadline=deadline)
+        response = self.fetch(
+            url, NPM_ABBREVIATED, deadline=deadline, max_bytes=_MAX_ABBREVIATED_BYTES
+        )
         if response.status == 404:
             return Lookup(Status.ABSENT)
         if response.status != 200:
             return Lookup(Status.UNKNOWN, detail=f"HTTP {response.status}")
         if response.truncated:
-            return Lookup(Status.EXISTS, detail="metadata too large to read")
+            return Lookup(Status.EXISTS, detail="a package with a long history")
         document = self._document(response)
         if document is None or "name" not in document:
             return Lookup(Status.UNKNOWN, detail="not a package document")
@@ -281,8 +302,10 @@ class RegistryClient:
         modified = _timestamp(document.get("modified"))
         if modified is not None and modified < recent:
             return Lookup(Status.EXISTS, published=modified)
+        if name in popular_names("npm"):  # busy, not new
+            return Lookup(Status.EXISTS)
         # Only the full document records when the package was created.
-        full = self.fetch(url, "application/json", deadline=deadline)
+        full = self.fetch(url, "application/json", deadline=deadline, max_bytes=_MAX_FULL_BYTES)
         document = self._document(full) if full.status == 200 and not full.truncated else None
         times = document.get("time") if document else None
         created = _timestamp(times.get("created")) if isinstance(times, dict) else None

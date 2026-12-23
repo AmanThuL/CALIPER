@@ -8,7 +8,7 @@ from hypothesis import strategies as st
 
 from caliper.ingest.manifests import (
     SourceKind,
-    inline_script_declarations,
+    inline_script_manifest,
     manifest_kind,
     parse_manifests,
 )
@@ -207,10 +207,9 @@ def test_javascript_lockfiles(path: str, text: str) -> None:
     ["pyproject.toml", "package.json", "package-lock.json", "uv.lock", "pnpm-lock.yaml",
      "Pipfile.lock", "setup.cfg", "setup.py"],
 )  # fmt: skip
-def test_malformed_manifest_is_a_note_not_a_crash(path: str) -> None:
+def test_malformed_manifest_is_a_problem_not_a_crash(path: str) -> None:
     result = parse({path: "{[ not = valid ((\n  - x: ["})
     assert result.declarations == []
-    assert result.notes
     assert path in result.unparsed
 
 
@@ -223,7 +222,7 @@ def test_arbitrary_bytes_never_raise(data: bytes, path: str) -> None:
 
 def test_inline_script_metadata() -> None:
     script = b'# /// script\n# dependencies = [\n#   "rich",\n# ]\n# ///\nimport rich\n'
-    (declaration,) = inline_script_declarations("tool.py", script)
+    (declaration,) = inline_script_manifest("tool.py", script).declarations
     assert (declaration.name, declaration.path) == ("rich", "tool.py")
 
 

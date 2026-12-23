@@ -57,9 +57,9 @@ def test_strict_precedence(found, failed):
     assert decision.verdict is expected
     assert decision.verdict is Verdict.highest(t.band for t in decision.triggers)
     # A review or blocking situation can never exit like a pass.
-    if expected is Verdict.BLOCK:
+    if any(f.severity.value == "block" and POLICY.rule(f.rule_id).enforced for f in found):
         assert decision.enforcement.exit_code == 1
-    if "review" in severities:
+    if severities & {"block", "review"}:
         assert decision.enforcement.exit_code != 0
 
 
@@ -149,6 +149,18 @@ def test_unenforced_block_rule_counts_as_review():
     assert not decision.triggers[0].enforced
 
 
+def test_a_traced_flaw_asks_for_review_and_a_verified_secret_blocks():
+    flaw, secret = _finding("SVD-001"), _finding("SVD-005")
+    alone = decide([flaw], [], POLICY).enforcement
+    assert (alone.effective_verdict, alone.exit_code) == (Verdict.REVIEW, 4)
+    assert decide([flaw], [], POLICY, approved=True).enforcement.exit_code == 0
+    assert decide([secret], [], POLICY, approved=True).enforcement.exit_code == 1
+    both = decide([flaw, secret], [], POLICY).enforcement
+    assert (both.exit_code, both.unenforced_rules) == (1, ["SVD-001"])
+    enforcing = parse_policy("rules: {SVD-001: {enforced: true}}", "p")
+    assert decide([flaw], [], enforcing).enforcement.exit_code == 1
+
+
 def test_shadow_mode_from_policy():
     policy = parse_policy("enforcement: {mode: shadow}", "p")
     assert decide([policy.finding("PHR-001", "m")], [], policy).enforcement.exit_code == 0
@@ -181,5 +193,5 @@ def test_approval_answers_for_an_unparsed_file_but_not_for_an_engine():
     assert engine_too.enforcement.exit_code == 3 and engine_too.waived == ()
     advisory_too = [_unparsed(), _cause(Criticality.ADVISORY)]
     assert decide([], advisory_too, POLICY, approved=True).enforcement.exit_code == 0
-    blocked = decide([_finding("SVD-001")], [_unparsed()], POLICY, approved=True)
+    blocked = decide([_finding("SVD-005")], [_unparsed()], POLICY, approved=True)
     assert blocked.enforcement.exit_code == 1

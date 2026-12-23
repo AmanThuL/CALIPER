@@ -21,6 +21,8 @@ modules:
   _cffi_backend: [cffi]
   _distutils_hack: [setuptools]
   _pytest: [pytest]
+  _win32sysloader: [pywin32]
+  _winxptheme: [pywin32]
   absl: [absl-py]
   adodbapi: [pywin32]
   airflow: [apache-airflow, apache-airflow-core, apache-airflow-task-sdk]
@@ -34,11 +36,12 @@ modules:
   azure.keyvault.secrets: [azure-keyvault-secrets]
   azure.servicebus: [azure-servicebus]
   azure.storage.blob: [azure-storage-blob]
-  bson: [pymongo, bson]
   bs4: [beautifulsoup4]
+  bson: [pymongo, bson]
   cairo: [pycairo]
   charset_normalizer: [charset-normalizer]
   chromadb: [chromadb, chromadb-client]
+  commctrl: [pywin32]
   community: [python-louvain]
   concurrent_log_handler: [concurrent-log-handler]
   corsheaders: [django-cors-headers]
@@ -47,6 +50,7 @@ modules:
   cython: [cython]
   dateutil: [python-dateutil]
   dbus: [dbus-python]
+  dde: [pywin32]
   debug_toolbar: [django-debug-toolbar]
   decouple: [python-decouple]
   dingtalk: [dingtalk-sdk]
@@ -56,8 +60,8 @@ modules:
   dotenv: [python-dotenv]
   elftools: [pyelftools]
   environ: [django-environ]
-  fitz: [pymupdf]
   faiss: [faiss-cpu, faiss-gpu]
+  fitz: [pymupdf]
   fontTools: [fonttools]
   future: [future]
   gi: [pygobject]
@@ -96,18 +100,23 @@ modules:
   lxml: [lxml]
   magic: [python-magic, python-magic-bin]
   markdown_it: [markdown-it-py]
+  mmapfile: [pywin32]
+  mmsystem: [pywin32]
   mpl_toolkits: [matplotlib]
   msgpack: [msgpack, msgpack-python]
   multipart: [python-multipart]
   mx: [egenix-mx-base]
   mypy_extensions: [mypy-extensions]
   nacl: [pynacl]
+  ntsecuritycon: [pywin32]
   objc: [pyobjc-core]
+  odbc: [pywin32]
   odf: [odfpy]
   opensearchpy: [opensearch-py]
   opentelemetry: [opentelemetry-api, opentelemetry-sdk]
   osgeo: [gdal]
   paho: [paho-mqtt]
+  perfmon: [pywin32]
   pgpy: [pgpy]
   pkg_resources: [setuptools]
   pptx: [python-pptx]
@@ -116,10 +125,12 @@ modules:
   py: [py, pytest]
   pydantic_core: [pydantic-core]
   pylab: [matplotlib]
-  pyximport: [cython]
   pythoncom: [pywin32]
+  pythonwin: [pywin32]
   pywintypes: [pywin32]
+  pyximport: [cython]
   redis: [redis]
+  regutil: [pywin32]
   rest_framework: [djangorestframework]
   rest_framework_simplejwt: [djangorestframework-simplejwt]
   ruamel.yaml: [ruamel-yaml]
@@ -127,6 +138,7 @@ modules:
   scipy: [scipy]
   sentence_transformers: [sentence-transformers]
   serial: [pyserial]
+  servicemanager: [pywin32]
   shapefile: [pyshp]
   skimage: [scikit-image]
   sklearn: [scikit-learn]
@@ -139,22 +151,62 @@ modules:
   socks: [pysocks]
   speech_recognition: [speechrecognition]
   sqlalchemy: [sqlalchemy]
+  sspicon: [pywin32]
   telegram: [python-telegram-bot]
+  timer: [pywin32]
   tlz: [toolz, cytoolz]
   usb: [pyusb]
   websocket: [websocket-client]
+  win2kras: [pywin32]
   win32api: [pywin32]
   win32clipboard: [pywin32]
   win32com: [pywin32]
+  win32comext: [pywin32]
   win32con: [pywin32]
+  win32console: [pywin32]
+  win32cred: [pywin32]
+  win32crypt: [pywin32]
+  win32cryptcon: [pywin32]
   win32event: [pywin32]
+  win32evtlog: [pywin32]
+  win32evtlogutil: [pywin32]
   win32file: [pywin32]
   win32gui: [pywin32]
+  win32gui_struct: [pywin32]
+  win32help: [pywin32]
+  win32inet: [pywin32]
+  win32inetcon: [pywin32]
+  win32job: [pywin32]
+  win32lz: [pywin32]
+  win32net: [pywin32]
+  win32netcon: [pywin32]
+  win32pdh: [pywin32]
+  win32pdhquery: [pywin32]
+  win32pdhutil: [pywin32]
   win32pipe: [pywin32]
+  win32print: [pywin32]
   win32process: [pywin32]
+  win32profile: [pywin32]
+  win32ras: [pywin32]
+  win32rcparser: [pywin32]
   win32security: [pywin32]
   win32service: [pywin32]
   win32serviceutil: [pywin32]
+  win32timezone: [pywin32]
+  win32trace: [pywin32]
+  win32traceutil: [pywin32]
+  win32transaction: [pywin32]
+  win32ts: [pywin32]
+  win32ui: [pywin32]
+  win32uiole: [pywin32]
+  win32verstamp: [pywin32]
+  win32wnet: [pywin32]
+  winerror: [pywin32]
+  winioctlcon: [pywin32]
+  winnt: [pywin32]
+  winperf: [pywin32]
+  winxpgui: [pywin32]
+  winxptheme: [pywin32]
   wx: [wxpython]
   xdg: [pyxdg, xdg]
   yaml: [pyyaml]
@@ -177,69 +229,153 @@ host_modules:
   - FreeCAD
   - FreeCADGui
   - Part
+  - RPi
   - _typeshed
+  - adafruit_platformdetect
+  - alarm
+  - ament_index_python
+  - analogio
   - android
   - apt
   - apt_pkg
+  - awsglue
+  - bluetooth
   - bmesh
   - board
   - bpy
+  - busio
+  - c4d
   - clr
   - com
+  - cryptolib
+  - cv_bridge
+  - deflate
   - digitalio
+  - displayio
+  - esp
+  - esp32
+  - espnow
+  - framebuf
   - gdb
+  - geometry_msgs
   - gi
+  - gimp
+  - gimpfu
+  - gimpui
   - hou
   - ida_bytes
   - idaapi
   - idautils
   - idc
+  - isaacgym
   - java
   - javax
   - js
+  - launch_ros
+  - launch_testing
+  - lcd160cr
   - lldb
+  - lwip
   - machine
   - mathutils
   - maya
+  - microcontroller
   - micropython
+  - mimxrt
+  - nav_msgs
+  - neopixel
+  - neopixel_write
+  - network
   - nuke
+  - openamp
   - org
+  - pcbnew
+  - psi4
+  - pwmio
+  - pyb
   - pyodide
   - pyodide_js
+  - qgis
   - rclpy
+  - rosbag
+  - rosbag2_py
+  - rosidl_runtime_py
+  - roslaunch
+  - roslib
   - rospy
+  - rp2
+  - samd
+  - sensor_msgs
   - sitecustomize
+  - socketpool
+  - std_msgs
+  - std_srvs
+  - stm
   - sublime
   - sublime_plugin
+  - supervisor
+  - terminalio
+  - tf2_geometry_msgs
+  - tf2_ros
+  - trajectory_msgs
   - uasyncio
+  - ubinascii
+  - ubluetooth
+  - ucollections
+  - ucryptolib
+  - uctypes
+  - uerrno
+  - uhashlib
+  - uheapq
+  - uio
   - ujson
   - uno
   - unohelper
   - unreal
   - uos
+  - urandom
+  - ure
+  - uselect
   - usercustomize
+  - usocket
+  - ussl
+  - ustruct
+  - usys
   - utime
+  - uwebsockets
+  - uzlib
+  - vfs
   - vim
+  - visualization_msgs
+  - webrepl
+  - wipy
   - xbmc
   - xbmcaddon
   - xbmcgui
   - xbmcplugin
   - xbmcvfs
+  - zephyr
 
 # Standard library modules that the running interpreter does not list: Python 2,
 # removed from 3.x, or added after 3.12.
 other_stdlib:
   - __builtin__
   - __main__
+  - _winreg
   - aifc
   - annotationlib
+  - anydbm
   - asynchat
   - asyncore
   - audioop
   - BaseHTTPServer
+  - binhex
   - cgi
+  - CGIHTTPServer
   - cgitb
   - chunk
+  - commands
+  - compiler
   - compression
   - ConfigParser
   - Cookie
@@ -248,39 +384,82 @@ other_stdlib:
   - cPickle
   - crypt
   - cStringIO
+  - dbhash
+  - dircache
   - distutils
+  - DocXMLRPCServer
+  - dumbdbm
+  - dummy_thread
+  - dummy_threading
+  - exceptions
+  - formatter
+  - future_builtins
+  - gdbm
+  - hotshot
   - htmlentitydefs
+  - htmllib
   - HTMLParser
   - httplib
+  - ihooks
   - imghdr
   - imp
   - lib2to3
+  - macpath
   - mailcap
+  - markupbase
+  - md5
+  - mhlib
+  - mimetools
   - msilib
+  - multifile
+  - mutex
   - nis
   - nntplib
   - ossaudiodev
   - pipes
+  - popen2
   - profiling
   - Queue
   - repr
+  - rfc822
+  - robotparser
+  - ScrolledText
+  - sets
+  - sgmllib
+  - sha
   - SimpleHTTPServer
+  - SimpleXMLRPCServer
   - smtpd
   - sndhdr
   - SocketServer
   - spwd
+  - sre
+  - statvfs
   - StringIO
   - sunau
+  - symbol
   - telnetlib
   - thread
+  - Tix
+  - tkColorChooser
+  - tkCommonDialog
+  - Tkconstants
+  - Tkdnd
   - tkFileDialog
+  - tkFont
+  - Tkinter
   - tkMessageBox
+  - tkSimpleDialog
+  - ttk
   - urllib2
   - urlparse
   - UserDict
   - UserList
+  - UserString
   - uu
+  - whichdb
   - xdrlib
+  - xmllib
   - xmlrpclib
 
 node:
@@ -396,6 +575,7 @@ node:
     - moduleNameMapper
     - module-resolver
     - modulePaths
+    - remotes
     - resolve.modules
     - _moduleAliases
     - tsconfigPaths

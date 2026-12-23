@@ -94,17 +94,28 @@ RECIPES: MappingProxyType[str, Recipe] = MappingProxyType(
                 "If the module is internal, check the import path.",
             ),
         ),
+        "PHR-007": _r(
+            "security",
+            "A package that could not be confirmed to exist",
+            "Confirm where the package comes from, or remove it.",
+            (
+                "Look for a manifest entry: declare the package that provides the import.",
+                "Compare the name with the documentation of the library you meant.",
+                "If it comes from a private index, a workspace or a repository, have a person "
+                "confirm that source. Names under registry.private_packages in the policy on "
+                "the base branch are not questioned.",
+            ),
+            "Do not add an index, a lockfile entry or a package of that name only to pass the "
+            "check, and do not install the name to try it.",
+        ),
         "SVD-001": _r(
             "security",
-            "Critical vulnerability or verified secret",
-            "Remove the vulnerable data flow, or revoke and remove the secret.",
+            "Critical vulnerability with a traced data flow",
+            "Remove the vulnerable data flow.",
             (
-                "For a secret: revoke it first. It is compromised even if the branch is "
-                "deleted. Then load it from the environment or a secret store and remove it "
-                "from the branch history.",
-                "For injection: keep data out of code. Use parameterised queries, argument "
-                "lists without a shell, and safe loaders.",
-                "For path or URL input: resolve it and check it against an allowlist before use.",
+                "Follow the reported path from the source to the sink and confirm it.",
+                "Keep data out of code. Use parameterised queries, argument lists without a "
+                "shell, and safe loaders.",
                 "Add a test with a hostile input that fails without the fix.",
             ),
             _NO_SUPPRESS + " Escaping or blacklisting characters by hand is not a fix.",
@@ -117,6 +128,7 @@ RECIPES: MappingProxyType[str, Recipe] = MappingProxyType(
                 "Trace where the value comes from.",
                 "Replace the construct with its safe form (parameterised call, safe loader, "
                 "verified TLS, strong primitive).",
+                "For path or URL input: resolve it and check it against an allowlist before use.",
                 "If it is safe, document why for the reviewer.",
             ),
             _NO_SUPPRESS,
@@ -132,6 +144,17 @@ RECIPES: MappingProxyType[str, Recipe] = MappingProxyType(
             "Low-severity security finding",
             "Consider hardening the flagged construct.",
             ("Apply the safe form of the API named in the finding.",),
+        ),
+        "SVD-005": _r(
+            "security",
+            "Verified secret",
+            "Revoke the secret, then remove it.",
+            (
+                "Revoke it first. It is compromised even if the branch is deleted.",
+                "Load the new one from the environment or a secret store.",
+                "Remove the old one from the branch history.",
+            ),
+            "Do not split, encode or move the value to get past the scanner.",
         ),
         "TIR-001": _r(
             "test-integrity",

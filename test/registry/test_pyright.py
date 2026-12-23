@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from caliper.engines.pyright import PyrightEngine
-from caliper.ingest.context import AnalysisContext, LatencyProfile
+from caliper.ingest.context import AnalysisContext, LatencyProfile, build_pr_context
 from caliper.ingest.snapshot import MemorySnapshot
 from caliper.schema.v1_1 import EngineStatus, Scope
 
@@ -116,3 +116,31 @@ def test_mcp_profile_leaves_suspects_unconfirmed(tmp_path) -> None:
     result = run(tmp_path, "import json\njson.parse\n", profile="mcp")
     assert result.status is EngineStatus.SKIPPED
     assert "json.parse" in result.detail
+
+
+def test_submodules_that_do_not_exist_are_reported(tmp_path) -> None:
+    install(tmp_path)
+    source = (
+        "import os.path, xml.etree.ElementTree, collections.abc\n"
+        "import json.fast\n"
+        "import vendorkit.core\n"
+        "import vendorkit.turbo\n"
+        "from importlib.wishes import x\n"
+        "try:\n"
+        "    import json.maybe\n"
+        "except ImportError:\n"
+        "    pass\n"
+    )
+    assert symbols(run(tmp_path, source)) == [
+        ("json", "fast", 2, "module"),
+        ("vendorkit", "turbo", 4, "module"),
+        ("importlib", "wishes", 5, "module"),
+    ]
+
+
+def test_only_changed_lines_are_checked(make_repo) -> None:
+    before = "import json\njson.parse('1')\n"
+    repo = make_repo({"a.py": before})
+    repo.commit({"a.py": f"{before}json.fly('1')\n"}, "feat: x")
+    ctx = build_pr_context(repo.path, base="HEAD~1", head="HEAD")
+    assert symbols(PyrightEngine().run(ctx)) == [("json", "fly", 3, "attribute")]

@@ -7,52 +7,45 @@ metric turns them into findings.
 
 from __future__ import annotations
 
-import ast
 import os
+import posixpath
 import re
 import time
-import warnings
-from collections.abc import Callable, Container, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from packaging.utils import canonicalize_name
-
 from caliper.engines.base import EngineResult
-from caliper.graph.imports import build_import_graph
-from caliper.graph.ir import ImportIR
 from caliper.ingest.context import AnalysisContext
 from caliper.ingest.manifests import (
     Declaration,
     Ecosystem,
-    IndexConfig,
+    LockCache,
     Manifests,
+    OpenInclude,
+    Problem,
     SourceKind,
-    inline_script_declarations,
-    manifest_kind,
+    inline_script_manifest,
+    npm_specifier_declaration,
     parse_manifests,
-    redact_url,
-    valid_name,
 )
 from caliper.ingest.snapshot import Snapshot
 from caliper.registry.clients import Lookup, Status, Transport
-from caliper.registry.names import (
-    ImportData,
-    InstalledEnvironment,
-    affinity,
-    find_environment,
-    first_party_modules,
-    import_data,
-    npm_package_of,
-    popular_modules,
+from caliper.registry.coverage import RegistryNote, listed
+from caliper.registry.evidence import (
+    Candidate,
+    Evidence,
+    Explainer,
+    Location,
+    Strength,
+    environment_indexes,
+    policy_exempt,
 )
-from caliper.registry.verifier import (
-    Verifier,
-    data_directory,
-    matches_patterns,
-    open_verifier,
-)
+from caliper.registry.imports import ImportCollector, spellings
+from caliper.registry.names import InstalledEnvironment, Tracked, find_environment, import_data
+from caliper.registry.typosquat import Suspect, find_suspect
+from caliper.registry.verifier import Verifier, data_directory, open_verifier
 from caliper.schema.v1_1 import EngineStatus, Scope
 
 __all__ = [
@@ -64,34 +57,7 @@ __all__ = [
 ]
 
 _MCP_BUDGET_S = 2.0
-_INDEX_VARIABLES: Mapping[str, Ecosystem] = {
-    "PIP_INDEX_URL": "pypi",
-    "PIP_EXTRA_INDEX_URL": "pypi",
-    "PIP_FIND_LINKS": "pypi",
-    "UV_INDEX": "pypi",
-    "UV_INDEX_URL": "pypi",
-    "UV_DEFAULT_INDEX": "pypi",
-    "UV_EXTRA_INDEX_URL": "pypi",
-    "npm_config_registry": "npm",
-    "NPM_CONFIG_REGISTRY": "npm",
-    "YARN_NPM_REGISTRY_SERVER": "npm",
-}
-_FIXTURE_DIRS = frozenset(
-    {"fixtures", "__fixtures__", "testdata", "test_data", "test-data", "__mocks__", "__snapshots__"}
-)
-_TEST_DIRS = frozenset({"test", "tests", "testing", "spec", "e2e", "__tests__"})
-_TEST_DATA_DIRS = frozenset(
-    {"data", "resources", "samples", "projects", "cases", "files", "assets", "integration"}
-)
-_MAX_VARIANT_NAME = 40
-_SEARCH_PATH_EDIT = re.compile(rb"\bsys\.(?:path|modules|meta_path)\b")
-_GENERATED_MODULE = re.compile(r"^(?:_.*|.*_pb2(?:_grpc)?|.*_rc|ui_.*)$")
-
-
-@dataclass(frozen=True)
-class Location:
-    path: str
-    line: int
+_NONEXISTENT = (Status.ABSENT, Status.REMOVED, Status.QUARANTINED)
 
 
 @dataclass(frozen=True)
@@ -104,15 +70,9 @@ class PackageRecord:
     """Only lockfiles name it: a transitive dependency."""
     imported_as: str = ""
     """The module or specifier, for a package known only from an import."""
-    unverifiable: str = ""
-    """Why an absence is not proof that the name was invented; empty when it is."""
-
-
-@dataclass(frozen=True)
-class RegistryNote:
-    code: str
-    message: str
-    path: str | None = None
+    explanation: Evidence = field(default_factory=lambda: Evidence(Strength.NONE))
+    """What speaks for the name if the registry does not know it."""
+    resembles: Suspect | None = None
 
 
 @dataclass
@@ -122,96 +82,31 @@ class RegistryData:
     notes: list[RegistryNote] = field(default_factory=list)
     checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     """The time the lookups are relative to."""
+    problems: list[Problem] = field(default_factory=list)
+    """Parts of manifests that the change adds or edits and that could not be read."""
+    open_includes: list[OpenInclude] = field(default_factory=list)
+    """New includes of requirements files whose content is not known."""
 
 
-@dataclass
-class _Candidate:
-    ecosystem: Ecosystem
-    name: str
-    locations: set[Location] = field(default_factory=set)
-    lockfile_only: bool = False
-    imported_as: str = ""
-    reasons: set[str] = field(default_factory=set)
-    """Reasons that hold for the name as a whole."""
-    guarded: list[str] = field(default_factory=list)
-    """One entry per place: the reason that place alone proves nothing, or empty."""
-    providers: list[str] = field(default_factory=list)
-    """Dependencies that might ship the imported module."""
+def _linked_reader(snapshot: Snapshot) -> Callable[[str], bytes | None]:
+    """Reads files of the tree, also through symbolic links that stay inside it."""
+    links = getattr(snapshot, "links", None)
+    targets = {
+        path: link.target.decode("utf-8", "replace")
+        for path, link in (links() if links is not None else {}).items()
+        if link.mode == "120000"
+    }
 
-    def unverifiable(self, invented: Container[tuple[str, str]]) -> str:
-        reasons = set(self.reasons)
-        # A dependency that does not exist itself provides nothing.
-        real = [p for p in self.providers if (self.ecosystem, p) not in invented]
-        if real:
-            reasons.add(f"the dependency {real[0]} may provide this module")
-        if reasons:
-            return "; ".join(sorted(reasons))
-        if self.guarded and all(self.guarded):
-            return "; ".join(sorted(set(self.guarded)))
-        return ""
+    def read(path: str) -> bytes | None:
+        for _ in range(8):
+            if path not in targets:
+                return snapshot.read(path)
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(path), targets[path]))
+            if path.startswith(("/", "..")):
+                return None
+        return None
 
-
-def _is_fixture(path: str) -> bool:
-    directories = path.lower().split("/")[:-1]
-    if _FIXTURE_DIRS.intersection(directories):
-        return True
-    for position, part in enumerate(directories):
-        if part in _TEST_DIRS and _TEST_DATA_DIRS.intersection(directories[position + 1 :]):
-            return True
-    return False
-
-
-def _distribution_spellings(name: str) -> list[str]:
-    """Distribution names a module called ``name`` is commonly shipped under."""
-    if len(name) > _MAX_VARIANT_NAME:
-        return []
-    found = {f"python-{name}", f"{name}-python", f"py-{name}", f"py{name}", f"{name}-py"}
-    if "-" not in name:
-        found.update(f"{name[:i]}-{name[i:]}" for i in range(1, len(name)))
-    return sorted(found)
-
-
-def _excuse_respelled_imports(verifier: Verifier, records: list[PackageRecord]) -> None:
-    """Before an import is called invented, look for its distribution under other spellings."""
-    for position, record in enumerate(records):
-        if (
-            not record.imported_as
-            or record.ecosystem != "pypi"
-            or record.unverifiable
-            or record.lookup.status is not Status.ABSENT
-        ):
-            continue
-        answers = verifier.verify(("pypi", n) for n in _distribution_spellings(record.name))
-        exists = sorted(n for (_, n), a in answers.items() if a.status is Status.EXISTS)
-        unsure = any(a.status is Status.UNKNOWN for a in answers.values())
-        if exists:
-            reason = f"the distribution {exists[0]} exists and may provide this module"
-        elif unsure:
-            reason = "other spellings of the name could not be checked"
-        else:
-            continue
-        records[position] = replace(record, unverifiable=reason)
-
-
-def _conditional_import_lines(source: bytes) -> frozenset[int]:
-    """Lines of the Python imports inside an ``if``, ``match`` or ``except`` block."""
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # invalid escapes in analysed code
-            tree = ast.parse(source)
-        return frozenset(
-            node.lineno
-            for branch in ast.walk(tree)
-            if isinstance(branch, ast.If | ast.Match | ast.ExceptHandler)
-            for node in ast.walk(branch)
-            if isinstance(node, ast.Import | ast.ImportFrom)
-        )
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return frozenset()
-
-
-def _manifest_paths(ctx: AnalysisContext, snapshot: Snapshot) -> list[str]:
-    return [p for p in snapshot.files() if manifest_kind(p) and not ctx.is_excluded(p)]
+    return read
 
 
 class _Collector:
@@ -219,322 +114,207 @@ class _Collector:
 
     def __init__(self, ctx: AnalysisContext, environ: Mapping[str, str]) -> None:
         self.ctx = ctx
-        self.environ = environ
         self.pr = ctx.mode is Scope.PR_DIFF and ctx.base is not None
         self.notes: list[RegistryNote] = []
-        self.candidates: dict[tuple[Ecosystem, str], _Candidate] = {}
+        self.candidates: list[Candidate] = []
         self.files = ctx.head.files()
-        self.head = parse_manifests(_manifest_paths(ctx, ctx.head), ctx.head.read)
-        self.base = (
-            parse_manifests(_manifest_paths(ctx, ctx.base), ctx.base.read)
-            if self.pr and ctx.base is not None
-            else Manifests()
-        )
-        self.tests = ctx.policy.includes_tests("PHR")
-        self.scoped = ctx.analysed_files(tests=self.tests)
-        self._scripts()
-        self.data: ImportData = import_data()
+        locks: LockCache = {}
+        self.head = self._parse(ctx.head, locks)
+        self.base = self._parse(ctx.base, locks) if self.pr and ctx.base is not None else None
+        self.scoped = ctx.analysed_files(tests=ctx.policy.includes_tests("PHR"))
+        self._declarations_in_source()
+        links = getattr(ctx.head, "links", None)
+        self.tracked = Tracked(ctx.repo, self.files, links() if links is not None else ())
         self.env: InstalledEnvironment | None = find_environment(
-            ctx.repo, ctx.policy.registry.python_env, self.files
+            ctx.policy.registry.python_env, self.tracked
         )
-        self.local = self.head.local_names
-        self.indexes = [*self.head.indexes, *self._environment_indexes()]
-        self.fallback = {
-            i.ecosystem for i in self.indexes if not (i.public or i.explicit or i.scope)
-        }
-        self.own_scopes = {
-            name.split("/")[0] for eco, name in self.local if eco == "npm" and name.startswith("@")
-        }
-        self.skipped: set[tuple[Ecosystem, str]] = set()
-        self._branches: dict[str, frozenset[int]] = {}
+        settings = ctx.policy.registry
+        self.explainer = Explainer(
+            self.head,
+            self.base,
+            indexes=environment_indexes(environ),
+            private_indexes={
+                "pypi": settings.private_indexes.pypi,
+                "npm": settings.private_indexes.npm,
+            },
+            paths=self.files,
+        )
+        self.skipped: set[str] = set()
 
-    def _scripts(self) -> None:
-        """Add PEP 723 inline dependencies of the files in scope."""
+    def _parse(self, snapshot: Snapshot, locks: LockCache) -> Manifests:
+        paths = {p for p in snapshot.files() if not self.ctx.is_excluded(p)}
+        links = getattr(snapshot, "links", None)
+        paths |= {p for p in (links() if links is not None else ()) if not self.ctx.is_excluded(p)}
+        return parse_manifests(paths, _linked_reader(snapshot), locks=locks)
+
+    def _declarations_in_source(self) -> None:
+        """Add PEP 723 inline dependencies and ``npm:`` specifiers of the files in scope."""
+        before = len(self.head.declarations)
         for path in self.scoped:
-            if self.ctx.language(path) != "python":
-                continue
-            data = self.ctx.head.read(path)
-            if data:
-                self.head.declarations += inline_script_declarations(path, data)
-            base_path = self.ctx.base_path(path) if self.pr else None
-            if base_path and self.ctx.base is not None and (old := self.ctx.base.read(base_path)):
-                self.base.declarations += inline_script_declarations(base_path, old)
+            self._source_declarations(self.head, self.ctx.head, path, head=True)
+        if self.base is None or self.ctx.base is None or len(self.head.declarations) == before:
+            return
+        # A name that any other script of the base already uses is not new either.
+        for path in self.ctx.base_source_files():
+            self._source_declarations(self.base, self.ctx.base, path, head=False)
 
-    def _environment_indexes(self) -> list[IndexConfig]:
-        found = []
-        for variable, ecosystem in _INDEX_VARIABLES.items():
-            for value in self.environ.get(variable, "").split():
-                url = value.split("=", 1)[1] if re.match(r"^[\w-]+=", value) else value
-                index = IndexConfig(ecosystem, redact_url(url), f"${variable}")
-                if not index.public:
-                    found.append(index)
-        return found
+    def _source_declarations(
+        self, manifests: Manifests, snapshot: Snapshot, path: str, *, head: bool
+    ) -> None:
+        data = snapshot.read(path) or b""
+        if self.ctx.language_at(path, head=head) == "python":
+            found = inline_script_manifest(path, data)
+            manifests.declarations += found.declarations
+            manifests.problems |= found.problems
+            manifests.indexes += found.indexes
+            return
+        if b"npm:" not in data:
+            return
+        module = self.ctx.head_module(path) if head else self.ctx.base_module(path)
+        for item in module.imports if module else ():
+            if item.module.startswith("npm:"):
+                found_one = npm_specifier_declaration(item.module, path, item.line)
+                manifests.declarations += [found_one] if found_one else []
 
     def add_note(self, code: str, message: str, path: str | None = None) -> None:
         note = RegistryNote(code, message, path)
         if note not in self.notes:
             self.notes.append(note)
 
-    def _policy_exempt(self, ecosystem: Ecosystem, name: str) -> bool:
-        registry = self.ctx.policy.registry
-        patterns = (
-            *getattr(registry.allowlist, ecosystem),
-            *getattr(registry.private_packages, ecosystem),
+    def _exempt(self, ecosystem: Ecosystem, name: str) -> bool:
+        return policy_exempt(self.ctx.policy.registry, ecosystem, name)
+
+    def collect(self) -> None:
+        self._manifest_notes()
+        self._declarations()
+        imports = ImportCollector(
+            self.ctx,
+            self.scoped,
+            self.explainer,
+            self.env,
+            self.tracked,
+            exempt=self._exempt,
+            note=self.add_note,
         )
-        return matches_patterns(name, patterns, ecosystem)
+        declared = {(c.ecosystem, c.name) for c in self.candidates}
+        self.candidates += [c for c in imports.collect() if (c.ecosystem, c.name) not in declared]
+        if self.skipped:
+            self.add_note(
+                "NOT_VERIFIED_SOURCES",
+                f"{len(self.skipped)} package(s) were not looked up, because they come from a "
+                "local path, a repository, a URL or a private index, or the policy exempts them: "
+                f"{listed(self.skipped)}",
+            )
 
-    def _pinned_private(self, item: Declaration) -> bool:
-        prefixes = getattr(self.ctx.policy.registry.private_indexes, item.ecosystem)
-        return bool(item.index) and any(item.index.startswith(p) for p in prefixes)
+    # -- what was not read ---------------------------------------------------
 
-    def _candidate(self, ecosystem: Ecosystem, name: str) -> _Candidate:
-        key = (ecosystem, name)
-        if key not in self.candidates:
-            found = self.candidates[key] = _Candidate(ecosystem, name)
-            if ecosystem in self.fallback:
-                found.reasons.add("another package index is configured and may serve it")
-        return self.candidates[key]
+    def _is_test_data(self, path: str) -> bool:
+        return self.explainer.layout.is_fixture(path, "pypi")
+
+    def _manifest_notes(self) -> None:
+        for item in self.head.notes:
+            self.add_note(item.code, item.message, item.path)
+        for problem in sorted(self.head.problems, key=lambda p: (p.path, p.line, p.reason)):
+            if not self._is_blocking(problem):
+                at = f"line {problem.line}: " if problem.line else ""
+                self.add_note("MANIFEST_NOT_READ", f"{at}{problem.reason}", problem.path)
+        for include in sorted(self.head.open_includes, key=lambda i: (i.path, i.line)):
+            if not self._is_new_include(include):
+                self.add_note(
+                    "INCLUDE_NOT_FOLLOWED",
+                    f"line {include.line} includes {include.reason}",
+                    include.path,
+                )
+        for index in self.head.indexes:
+            if self.pr and not index.public and self.explainer.is_new_index(index):
+                message = f"the change adds a {index.ecosystem} package index on {index.host}"
+                self.add_note("PACKAGE_INDEX_ADDED", message, index.path)
+        self._foreign_note()
+
+    def _foreign_note(self) -> None:
+        before = self.base.foreign_names if self.base is not None else set()
+        if foreign := self.head.foreign_names - before:
+            self.add_note(
+                "FOREIGN_PACKAGES_NOT_VERIFIED",
+                f"names from conda or package.xml are not looked up: {listed(foreign)}",
+            )
+
+    def _is_blocking(self, problem: Problem) -> bool:
+        """Whether the change itself makes a manifest unreadable, or edits what is."""
+        if not self.pr or self._is_test_data(problem.path):
+            return False
+        before = {p.path for p in self.base.problems} if self.base is not None else set()
+        if (self.ctx.base_path(problem.path) or problem.path) not in before:
+            return True  # edited, or read only now because something new includes it
+        if problem.line:
+            return self.ctx.touches(problem.path, problem.line, problem.line)
+        links = {link.path for link in self.ctx.links}
+        return problem.path in self.ctx.changes or problem.path in links
+
+    def _is_new_include(self, include: OpenInclude) -> bool:
+        if self.base is None or self._is_test_data(include.path):
+            return False
+        before = {(i.path, i.reason) for i in self.base.open_includes}
+        return (include.path, include.reason) not in before
+
+    def problems(self) -> list[Problem]:
+        found = [p for p in self.head.problems if self._is_blocking(p)]
+        return sorted(found, key=lambda p: (p.path, p.line, p.reason))
+
+    def new_includes(self) -> list[OpenInclude]:
+        found = [i for i in self.head.open_includes if self._is_new_include(i)]
+        return sorted(found, key=lambda i: (i.path, i.line, i.reason))
 
     # -- declarations --------------------------------------------------------
 
-    def declarations(self) -> None:
-        for manifest_note in self.head.notes:
-            self.add_note(manifest_note.code, manifest_note.message, manifest_note.path)
-        if self.pr:
-            known = {(i.ecosystem, i.url) for i in self.base.indexes}
-            for index in self.head.indexes:
-                if not index.public and (index.ecosystem, index.url) not in known:
-                    self.add_note(
-                        "PACKAGE_INDEX_ADDED",
-                        f"the change adds a {index.ecosystem} package index: {index.url}",
-                        index.path,
-                    )
-        existing = {d.key for d in self.base.declarations if d.kind is SourceKind.REGISTRY}
-        broken = self._broken_base_text()
+    def _existing(self) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        """Registry names of the base: those really used, and those only in test data."""
+        used, noted = set(), set()
+        for item in self.base.declarations if self.base is not None else ():
+            if item.kind is SourceKind.REGISTRY:
+                (used if self.explainer.was_installed(item) else noted).add(item.key)
+        return used, noted
+
+    def _declarations(self) -> None:
+        used, noted = self._existing()
+        broken = self._broken_base_names()
         grouped: dict[tuple[Ecosystem, str], list[Declaration]] = {}
         for item in self.head.declarations:
             grouped.setdefault(item.key, []).append(item)
         for key, items in sorted(grouped.items()):
             ecosystem, name = key
-            if self.pr and (key in existing or (broken and name in broken)):
+            # A constraint installs nothing; an import that relies on it is judged as such.
+            items = [i for i in items if not i.constraint]
+            hand = [i for i in items if not i.locked]
+            judged = [i for i in hand or items if not self.explainer.is_unchanged(i)]
+            if not judged or key in used or name in broken:
                 continue
-            if all(i.constraint for i in items):
-                continue
-            if key in self.local or self._policy_exempt(ecosystem, name):
-                self.skipped.add(key)
-                continue
-            if any(i.kind is not SourceKind.REGISTRY or self._pinned_private(i) for i in items):
-                self.skipped.add(key)
-                continue
-            declared = [i for i in items if not i.locked]
-            candidate = self._candidate(ecosystem, name)
-            candidate.lockfile_only = not declared
-            candidate.locations.update(Location(i.path, i.line) for i in declared or items)
-            candidate.guarded += [
-                "declared only in test fixtures" if _is_fixture(i.path) else "" for i in items
-            ]
-            if ecosystem == "npm" and name.startswith("@"):
-                if name.split("/")[0] in self.own_scopes:
-                    candidate.reasons.add("the scope is this repository's own; it may be private")
-                elif any(i.locked for i in items):
-                    candidate.reasons.add("a lockfile resolved it; the package may be private")
-
-    def _broken_base_text(self) -> str:
-        """Text of base manifests that could not be parsed, so their names are not new."""
-        if not self.pr or self.ctx.base is None:
-            return ""
-        return "\n".join(
-            (self.ctx.base.read(p) or b"").decode("utf-8", "replace")
-            for p in sorted(self.base.unparsed)
-        )
-
-    # -- imports -------------------------------------------------------------
-
-    def _known_names(self, ecosystem: Ecosystem) -> set[str]:
-        names = self.head.names(ecosystem)
-        return names | {name for eco, name in self.local if eco == ecosystem}
-
-    def _imported_at_base(self, pattern: re.Pattern[bytes], languages: tuple[str, ...]) -> bool:
-        if not self.pr or self.ctx.base is None:
-            return False
-        for path in self.ctx.base_source_files():
-            if self.ctx.language(path) in languages and pattern.search(
-                self.ctx.base.read(path) or b""
-            ):
-                return True
-        return False
-
-    def _new_line(self, path: str, item: ImportIR) -> bool:
-        return not self.pr or self.ctx.touches(path, item.line, item.line)
-
-    def python_imports(self) -> None:
-        first_party = first_party_modules(self.files) | self.head.modules
-        first_party |= {name.replace("-", "_") for eco, name in self.local if eco == "pypi"}
-        declared = self._known_names("pypi")
-        unknown: dict[str, list[tuple[str, ImportIR]]] = {}
-        for path in self.scoped:
-            if self.ctx.language(path) != "python":
-                continue
-            module = self.ctx.head_module(path)
-            if module is None:
-                continue
-            for item in module.imports:
-                top = item.module.split(".")[0]
-                if item.level or not top or not self._new_line(path, item):
-                    continue
-                if top in self.data.stdlib or top in self.data.host_modules or top in first_party:
-                    continue
-                if _GENERATED_MODULE.match(top) or self._provided(item, top, declared):
-                    continue
-                if valid_name(top, "pypi"):
-                    unknown.setdefault(top, []).append((path, item))
-        for top, sites in sorted(unknown.items()):
-            pattern = re.compile(rb"(?m)^\s*(?:from|import)\s+" + re.escape(top.encode()) + rb"\b")
-            if self._imported_at_base(pattern, ("python",)):
-                continue
-            name = canonicalize_name(top)
-            if self._policy_exempt("pypi", name):
-                continue
-            candidate = self._candidate("pypi", name)
-            candidate.imported_as = top
-            self._sites(candidate, sites)
-            candidate.providers = self._possible_providers(top)
-
-    def _provided(self, item: ImportIR, top: str, declared: set[str]) -> bool:
-        if self.env is not None and self.env.has_module(top):
-            return True
-        if top in self.data.namespaces:
-            return True
-        full = [item.module, *(f"{item.module}.{name}" for name in item.names)]
-        if any(self.data.distributions_for(module) for module in full):
-            return True
-        return top in popular_modules().modules or canonicalize_name(top) in declared
-
-    def _possible_providers(self, top: str) -> list[str]:
-        """Dependencies whose import names nobody can tell, so they might ship ``top``.
-
-        Names are known from the installed metadata, the curated table and the list of
-        popular projects; modules any of those record are already ``_provided``.
-        """
-        installed = self.env.distributions if self.env else {}
-        known = popular_modules().by_distribution
-        declared = {
-            d.name for d in self.head.declarations if d.ecosystem == "pypi" and not d.locked
-        } | self.head.unverified_names
-
-        def might(name: str) -> bool:
-            if affinity(top, name):
-                return True
-            # Transitive entries are judged by name alone: most are never imported directly.
-            if name not in declared or name in known or name in self.data.providers:
-                return False
-            return not installed.get(name)
-
-        return sorted(filter(might, self.head.names("pypi") | self.head.unverified_names))
-
-    def npm_imports(self) -> None:
-        scripts = [
-            p
-            for p in self.files
-            if self.ctx.language(p) in ("typescript", "javascript") and not self.ctx.is_excluded(p)
-        ]
-        scoped = set(self.scoped)
-        if not scoped.intersection(scripts):
-            return
-        graph = build_import_graph(
-            scripts,
-            lambda p: self.ctx.head_module(p) if p in scoped else None,
-            read=self.ctx.head.read,
-        )
-        declared = self._known_names("npm") | self.head.aliases
-        first_party = {part.lower() for part in first_party_modules(self.files)}
-        first_party |= {p.rsplit("/", 1)[-1].split(".")[0].lower() for p in scripts}
-        aliased = self._alias_config()
-        manifests = any(p.rsplit("/", 1)[-1] == "package.json" for p in self.files)
-        for external, uses in sorted(graph.external.items()):
-            name = npm_package_of(external)
-            if name is None or name in declared or name in self.data.node_builtins:
-                continue
-            if name in self.data.node_host_modules or external.startswith(
-                self.data.virtual_prefixes
+            if key in noted and all(
+                self.explainer.layout.is_fixture(i.path, ecosystem) for i in judged
             ):
                 continue
-            sites = [(path, item) for path, item in uses if self._new_line(path, item)]
-            sites = [s for s in sites if not self._npm_available(name, s[0], s[1], declared)]
-            if not sites or self._policy_exempt("npm", name):
+            if self._exempt(ecosystem, name):
+                self.skipped.add(name)
                 continue
-            pattern = re.compile(rb"""["'`]""" + re.escape(name.encode()) + rb"""(?:/|["'`])""")
-            if self._imported_at_base(pattern, ("typescript", "javascript")):
+            places = [self.explainer.place(i) for i in judged]
+            open_places = [p for p in places if p.best().strength is not Strength.RESOLVED]
+            if not open_places:
+                self.skipped.add(name)
                 continue
-            candidate = self._candidate("npm", name)
-            candidate.imported_as = name
-            self._sites(candidate, sites)
-            head_segment = name.lstrip("@").split("/")[0]
-            if not manifests:
-                candidate.reasons.add("the repository has no package.json")
-            if aliased:
-                candidate.reasons.add(f"{aliased} may define it as an alias")
-            if head_segment in first_party:
-                candidate.reasons.add("it matches a path in the repository")
-            if name.startswith("@") and name.split("/")[0] in self.own_scopes:
-                candidate.reasons.add("the scope is this repository's own; it may be private")
+            private = all(self.explainer.is_private(ecosystem, i.path) for i in judged)
+            self.candidates.append(
+                Candidate(ecosystem, name, open_places, lockfile_only=not hand, private=private)
+            )
 
-    def _npm_available(self, name: str, path: str, item: ImportIR, declared: set[str]) -> bool:
-        if item.type_only and f"@types/{name.lstrip('@').replace('/', '__')}" in declared:
-            return True
-        parts = path.split("/")[:-1]
-        return any(
-            (self.ctx.repo.joinpath(*parts[:size], "node_modules", name)).is_dir()
-            for size in range(len(parts) + 1)
-        )
-
-    def _alias_config(self) -> str:
-        """A file of the repository that may rewrite bare import specifiers."""
-        for path in self.files:
-            filename = path.rsplit("/", 1)[-1]
-            if self.ctx.is_excluded(path):
-                continue
-            if filename in ("import_map.json", "importmap.json", "deno.json", "deno.jsonc"):
-                return path
-            if filename in self.data.alias_config_files or filename == "package.json":
-                text = (self.ctx.head.read(path) or b"").decode("utf-8", "replace")
-                markers = self.data.alias_markers
-                if filename == "package.json":
-                    markers = ("moduleNameMapper", "_moduleAliases", "module-resolver")
-                if any(marker in text for marker in markers):
-                    return path
-        return ""
-
-    def _conditional(self, path: str, item: ImportIR) -> bool:
-        """An import that only runs under a condition probes for an optional integration.
-
-        A function body alone is not a condition: deferred imports run like any other.
-        In TypeScript and JavaScript only ``import()`` and ``require`` can be nested.
-        """
-        source = self.ctx.head.read(path) or b""
-        if self.ctx.language(path) == "python":
-            if path not in self._branches:
-                self._branches[path] = _conditional_import_lines(source)
-            return item.line in self._branches[path]
-        lines = source.splitlines()
-        return 0 < item.line <= len(lines) and lines[item.line - 1][:1] in (b" ", b"\t")
-
-    def _sites(self, candidate: _Candidate, sites: list[tuple[str, ImportIR]]) -> None:
-        for path, item in sites:
-            candidate.locations.add(Location(path, item.line))
-            if item.optional:
-                reason = "the import is guarded against failure"
-            elif item.type_only:
-                reason = "the import is for type checking only"
-            elif self.ctx.is_test(path) or _is_fixture(path):
-                reason = "only tests import it, and tests create modules at run time"
-            elif _SEARCH_PATH_EDIT.search(self.ctx.head.read(path) or b""):
-                reason = "the importing file changes where modules are found"
-            elif self._conditional(path, item):
-                reason = "the import is conditional, so the module may be optional"
-            else:
-                reason = ""
-            candidate.guarded.append(reason)
+    def _broken_base_names(self) -> set[str]:
+        """Words of base manifests that could not be parsed: those names are not new."""
+        if self.base is None or self.ctx.base is None:
+            return set()
+        found: set[str] = set()
+        for path in self.base.unparsed:
+            text = (self.ctx.base.read(path) or b"").decode("utf-8", "replace")
+            found.update(re.findall(r"@?[A-Za-z0-9][\w./-]*[A-Za-z0-9]", text))
+        return found
 
 
 class RegistryEngine:
@@ -564,26 +344,22 @@ class RegistryEngine:
     def _data_directory(self, ctx: AnalysisContext, collector: _Collector) -> Path | None:
         """Where the offline data lives; None when the change under review could forge it."""
         directory = data_directory(ctx.policy.registry.cache_dir, ctx.repo)
-        if directory.is_relative_to(ctx.repo):
-            prefix = f"{directory.relative_to(ctx.repo).as_posix()}/"
-            if any(p.startswith(prefix) for p in collector.files):
-                collector.add_note(
-                    "REGISTRY_CACHE_IGNORED", "the registry cache directory holds committed files"
-                )
-                return None
+        if collector.tracked.holds(directory):
+            collector.add_note(
+                "REGISTRY_CACHE_IGNORED", "the registry cache directory holds committed files"
+            )
+            return None
         return directory
 
     def _run(self, ctx: AnalysisContext) -> EngineResult[RegistryData]:
         environ = os.environ if self._environ is None else self._environ
         started = time.monotonic()
         collector = _Collector(ctx, environ)
-        collector.declarations()
-        collector.python_imports()
-        collector.npm_imports()
+        collector.collect()
         # Lookups get what parsing left of the engine's time, so that a slow registry
         # yields partial results instead of the hub giving up on the whole engine.
-        spent = time.monotonic() - started
-        budget = max(0.0, ctx.policy.engine(self.name).timeout_s * 0.85 - spent)
+        limit = ctx.policy.engine(self.name).timeout_s
+        budget = max(0.0, limit * 0.8 - (time.monotonic() - started))
         if ctx.profile == "mcp":
             budget = min(budget, _MCP_BUDGET_S)
         now = self._clock()
@@ -595,39 +371,86 @@ class RegistryEngine:
             sleep=self._sleep,
             budget_s=budget,
         )
-        candidates = [collector.candidates[k] for k in sorted(collector.candidates)]
-        lookups = verifier.verify(
-            [(c.ecosystem, c.name) for c in candidates],
-            offline_first=[(c.ecosystem, c.name) for c in candidates if c.lockfile_only],
+        records = _verify(verifier, collector.candidates)
+        records = _compare(ctx, collector, records, started + limit * 0.9)
+        notes = sorted(collector.notes, key=lambda n: (n.code, n.path or "", n.message))
+        data = RegistryData(records, notes, now, collector.problems(), collector.new_includes())
+        return EngineResult(self.name, data=data)
+
+
+def _verify(verifier: Verifier, candidates: list[Candidate]) -> list[PackageRecord]:
+    candidates = sorted(candidates, key=lambda c: (c.ecosystem, c.name))
+    keys = [(c.ecosystem, c.name) for c in candidates]
+    lookups = verifier.verify(
+        keys,
+        offline_first=[k for k, c in zip(keys, candidates, strict=True) if c.lockfile_only],
+        offline_only=[k for k, c in zip(keys, candidates, strict=True) if c.private],
+    )
+    absent = {key for key, found in lookups.items() if found.status in _NONEXISTENT}
+    doubtful = [c for c in candidates if (c.ecosystem, c.name) in absent and not c.private]
+    # A scope nobody owns cannot hold a private package either.
+    unowned = verifier.missing_npm_scopes(
+        c.scope for c in doubtful if c.scope and c.explanation().by_lock
+    )
+    records = []
+    for candidate in candidates:
+        lookup = lookups[candidate.ecosystem, candidate.name]
+        explanation = candidate.explanation(
+            missing=absent, trust_lock=candidate.scope not in unowned
         )
-        nonexistent = (Status.ABSENT, Status.REMOVED, Status.QUARANTINED)
-        invented = {key for key, found in lookups.items() if found.status in nonexistent}
-        records = []
-        for candidate in candidates:
-            lookup = lookups[candidate.ecosystem, candidate.name]
-            record = PackageRecord(
+        # npm holds the names of Node's own modules with placeholders.
+        if (
+            lookup.status is Status.REMOVED
+            and candidate.ecosystem == "npm"
+            and candidate.name in import_data().node_builtins
+        ):
+            explanation = Evidence(Strength.KNOWN, "Node provides a module of this name")
+        if candidate.imported_as and lookup.status in (Status.ABSENT, Status.UNLISTED):
+            explanation = _respelled(verifier, candidate, explanation)
+        places = {p.location for p in candidate.places}
+        records.append(
+            PackageRecord(
                 candidate.ecosystem,
                 candidate.name,
                 lookup,
-                tuple(sorted(candidate.locations, key=lambda x: (x.path, x.line))),
+                tuple(sorted(places, key=lambda x: (x.path, x.line))),
                 candidate.lockfile_only,
                 candidate.imported_as,
-                candidate.unverifiable(invented),
+                explanation,
             )
-            # npm holds the names of Node's own modules with placeholders.
-            if (
-                lookup.status is Status.REMOVED
-                and candidate.ecosystem == "npm"
-                and candidate.name in collector.data.node_builtins
-            ):
-                record = replace(record, unverifiable="Node provides a module of this name")
-            records.append(record)
-        _excuse_respelled_imports(verifier, records)
-        if collector.skipped:
+        )
+    return records
+
+
+def _respelled(verifier: Verifier, candidate: Candidate, found: Evidence) -> Evidence:
+    """A module is often shipped by a distribution with a slightly different name."""
+    if found.strength >= Strength.KNOWN:
+        return found
+    keys = [(candidate.ecosystem, n) for n in spellings(candidate.ecosystem, candidate.name)]
+    answers = verifier.verify(keys, offline_only=keys if candidate.private else ())
+    real = sorted(name for (_, name), a in answers.items() if a.status is Status.EXISTS)
+    if real:
+        return Evidence(Strength.KNOWN, f"{real[0]} exists and may provide this module")
+    return found
+
+
+def _compare(
+    ctx: AnalysisContext, collector: _Collector, records: list[PackageRecord], deadline: float
+) -> list[PackageRecord]:
+    """Add the popular package each name resembles, as far as the time allows."""
+    distance = int(ctx.policy.threshold("PHR-004", "max_distance"))
+    top_n = int(ctx.policy.threshold("PHR-004", "top_n"))
+    compared = []
+    for position, record in enumerate(records):
+        if time.monotonic() > deadline:
+            left = len(records) - position
             collector.add_note(
-                "NOT_VERIFIED_SOURCES",
-                f"{len(collector.skipped)} package(s) from local, private, VCS, URL or "
-                "allow-listed sources were not looked up",
+                "TYPOSQUAT_NOT_CHECKED", f"{left} package(s) were not compared with popular names"
             )
-        notes = sorted(collector.notes, key=lambda n: (n.code, n.path or "", n.message))
-        return EngineResult(self.name, data=RegistryData(records, notes, now))
+            return compared + records[position:]
+        # Transitive names of an existing tree are chosen upstream, not by this repository.
+        if not (record.lockfile_only and not collector.pr):
+            found = find_suspect(record.name, record.ecosystem, max_distance=distance, top_n=top_n)
+            record = replace(record, resembles=found)
+        compared.append(record)
+    return compared

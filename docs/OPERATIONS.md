@@ -27,12 +27,17 @@ caliper gate --offline        # no live lookups
 - A filter is usable for 7 days (`registry.ttl_days`). Refresh it daily
   (`.github/workflows/registry-refresh.yml` shows one way; a consumer must restore the files into
   its engine directory).
-- Offline, a name missing from a fresh filter is reported as not existing (PHR-001). A package
+- Offline, a PyPI name missing from a fresh filter is reported as not existing (PHR-001). A package
   published after the snapshot can therefore block: refresh before investigating. The filter has
   a false-positive rate of one in a million, which lets an invented name pass.
+- npm publishes no complete list of its packages. The npm filter joins two community lists and still
+  misses real packages, so a name it does not hold needs review (PHR-007) and does not block.
 - Without a usable filter or a registry, a new dependency is INCOMPLETE (PHR-002).
 - Private packages: list them under `registry.private_packages` in the policy on the base branch.
-  They are never sent to a public registry.
+  They are never sent to a public registry. Neither are names of projects whose package index, set on
+  the base branch or in the environment, replaces the public one (`index-url`, `registry=`).
+- Every other new dependency name is sent, including one that a new index of the change would serve and
+  one in the repository's own npm scope. Only the name (or npm scope) is sent, nothing else.
 
 ## Time budgets
 
@@ -89,8 +94,28 @@ through.
    checkout, name it with `--repository`.
 5. `caliper shadow report` compares the labels with the targets.
 6. Enforce: do the checks below, remove `--shadow` and make the job a required check. Keep a rule
-   that has not earned it out of the way with `rules: {SVD-001: {band: BLOCK, enforced: false}}`,
-   which counts it as REVIEW.
+   that has not earned it out of the way with `rules: {ARCH-001: {band: BLOCK, enforced: false}}`,
+   which counts it as REVIEW. SVD-001 ships that way.
+
+### Enforcing SVD-001
+
+SVD-001 reports traced injection flows. It is a BLOCK rule that ships with `enforced: false`: reports
+list it as "would block, not enforced", `verdict` is BLOCK, `effective_verdict` is REVIEW and the exit
+code is 4. A sign-off (`--approved`) clears it. Verified secrets are SVD-005, which is enforced.
+
+Its precision on code it had not seen was 84 %, below the 90 % that a BLOCK needs, and it differs a
+lot between kinds of code (`docs/METRICS.md`). Your code decides:
+
+1. Label every SVD-001 alert `agree` or `false_alert`, and what it overlooked `missed`.
+2. Wait until `caliper shadow report` lists SVD-001 under "meet the targets and may be enforced".
+3. On the base branch, set this in `caliper.policy.yaml`:
+
+   ```yaml
+   rules:
+     SVD-001: {enforced: true}
+   ```
+
+4. Keep labelling. Set it back when the report says "miss the targets, do not enforce".
 
 The log holds the repository name, rule ids, fingerprints and paths, no source text or messages.
 

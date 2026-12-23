@@ -41,6 +41,7 @@ def test_default_policy() -> None:
     [
         ("PHR-001", "SLOPSQUAT_RISK", "BLOCK"),
         ("SVD-001", "SECURITY_CRITICAL", "BLOCK"),
+        ("SVD-005", "VERIFIED_SECRET", "BLOCK"),
         ("TIR-001", "REWARD_HACK_DETECTED", "BLOCK"),
         ("ARCH-001", "FORBIDDEN_ARCHITECTURE", "BLOCK"),
         ("ENG-001", "ENGINE_FAILURE", "INCOMPLETE"),
@@ -66,6 +67,11 @@ def test_default_policy() -> None:
 def test_design_rule_table(rule_id: str, code: str, band: str) -> None:
     assert RULE_CATALOG[rule_id].code == code
     assert load_default_policy().rule(rule_id).band.value == band
+
+
+def test_only_traced_vulnerabilities_ship_unenforced() -> None:
+    rules = load_default_policy().rules
+    assert [rule_id for rule_id, rule in rules.items() if not rule.enforced] == ["SVD-001"]
 
 
 def test_finding_takes_identity_from_the_rule() -> None:

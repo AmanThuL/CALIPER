@@ -49,6 +49,15 @@ def test_results_carry_rules_levels_fingerprints_and_relative_uris(rich_report):
     assert all(r["help"]["text"] and r["help"]["markdown"] for r in rules)
 
 
+def test_a_block_that_is_not_enforced_is_a_warning(make_report, finding):
+    found = [finding(rule, path="a.py", start_line=1) for rule in ("SVD-001", "SVD-005")]
+    run = to_sarif(make_report(found))["runs"][0]
+    levels = {r["ruleId"]: (r["level"], r["properties"]["enforced"]) for r in run["results"]}
+    assert levels == {"SVD-001": ("warning", False), "SVD-005": ("error", True)}
+    defaults = {r["id"]: r["defaultConfiguration"] for r in run["tool"]["driver"]["rules"]}
+    assert [d["level"] for d in defaults.values()] == ["warning", "error"]
+
+
 def test_a_finding_without_a_file_still_has_a_location(rich_report):
     results = to_sarif(rich_report)["runs"][0]["results"]
     prv = next(r for r in results if r["ruleId"] == "PRV-001")

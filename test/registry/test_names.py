@@ -7,6 +7,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from caliper.registry.names import (
+    Tracked,
     affinity,
     find_environment,
     first_party_modules,
@@ -121,7 +122,7 @@ def install(root, distribution: str, top: str) -> None:
 
 def test_installed_metadata_is_read_without_importing(tmp_path) -> None:
     install(tmp_path / ".venv", "Vendor_Kit", "vk")
-    env = find_environment(tmp_path, None, [])
+    env = find_environment(None, Tracked(tmp_path, []))
     assert env is not None
     assert env.python_version == "3.13"
     assert env.modules["vk"] == {"vendor-kit"}
@@ -132,4 +133,4 @@ def test_installed_metadata_is_read_without_importing(tmp_path) -> None:
 def test_a_committed_environment_is_not_believed(tmp_path) -> None:
     install(tmp_path / ".venv", "kit", "kit")
     tracked = [".venv/lib/python3.13/site-packages/kit/__init__.py"]
-    assert find_environment(tmp_path, None, tracked) is None
+    assert find_environment(None, Tracked(tmp_path, tracked)) is None

@@ -2,7 +2,7 @@
 #
 # Same contract as the Python file: flows stay inside one function, unknown calls do not
 # carry taint, known value-preserving calls are propagators, checks are judged in
-# caliper/engines/taint, and `confidence` decides between BLOCK and REVIEW. The copy that is
+# caliper/engines/taint, and `confidence` decides between SVD-001 and SVD-002. The copy that is
 # analysed spells `node:x`, `fs/promises` and `fs-extra` as `x` and `fs`.
 rules:
   - id: js.sql-injection
@@ -69,6 +69,32 @@ rules:
                 $VERB($REQ, {params})
           where:
             - {metavariable: $VERB, regex: '^(GET|POST|PUT|PATCH|DELETE)$'}
+        - all:
+            - any:
+                - inside: |
+                    export async function $VERB($REQ, $CTX) { ... }
+                - inside: |
+                    export async function $VERB($REQ, $CTX: $T) { ... }
+            - $CTX.params
+          where:
+            - {metavariable: $VERB, regex: '^(GET|POST|PUT|PATCH|DELETE)$'}
+        # Loaders and actions of Remix and React Router, pages of Next.js
+        - all:
+            - any:
+                - inside: |
+                    export async function $LOADER({..., params, ...}) { ... }
+                - inside: |
+                    export async function $LOADER({..., params, ...}: $T) { ... }
+            - params.$KEY
+          where:
+            - {metavariable: $LOADER, regex: '^(loader|action)$'}
+        - all:
+            - any:
+                - inside: |
+                    export default async function $PAGE({..., searchParams, ...}) { ... }
+                - inside: |
+                    export default async function $PAGE({..., searchParams, ...}: $T) { ... }
+            - searchParams.$KEY
         # NestJS parameter decorators. Numeric and boolean parameters are not sources.
         - inside: |
             $M(..., @$DEC(...) $X: $T, ...) { ... }
@@ -137,7 +163,7 @@ rules:
         - pattern: $DB.$M($Q, ...)
           where:
             - metavariable: $M
-              regex: ^(query|execute|raw|prepare|all|each|run|exec|get|one|oneOrNone|many|manyOrNone|any|none|unsafe|whereRaw|orderByRaw|selectRaw|havingRaw|joinRaw|\$queryRawUnsafe|\$executeRawUnsafe)$
+              regex: ^(query|execute|raw|prepare|all|each|run|exec|get|one|oneOrNone|many|manyOrNone|any|none|unsafe)$
             - metavariable: $Q
               regex: ^(?!\{)
             - focus: $Q
@@ -146,6 +172,23 @@ rules:
             - "$DB.$M({..., sql: $Q, ...}, ...)"
           where:
             - {metavariable: $M, regex: '^(query|execute)$'}
+            - focus: $Q
+        # Knex, Objection, Prisma, Sequelize: SQL whatever the receiver is called
+        - pattern: $BUILDER.$RAW($Q, ...)
+          where:
+            - metavariable: $RAW
+              regex: ^((where|orWhere|andWhere|orderBy|groupBy|select|having|join|from)Raw|\$queryRawUnsafe|\$executeRawUnsafe)$
+            - focus: $Q
+        - pattern: $ORM.literal($Q)
+          where:
+            - {metavariable: $ORM, regex: '(?i)^(\w+\.)*sequelize$'}
+            - focus: $Q
+        # TypeORM takes conditions as text
+        - pattern: $BUILDER.$PART($Q, ...)
+          where:
+            - {metavariable: $BUILDER, regex: '(?s)^(.*\.)?(createQueryBuilder\(.*|qb|queryBuilder)$'}
+            - {metavariable: $PART, regex: '^((and|or)?(Where|Having)|where|having|(add)?(OrderBy|GroupBy)|orderBy|groupBy)$'}
+            - {metavariable: $Q, regex: '(?s)^.*(\$\{|\+)'}
             - focus: $Q
 
   - id: js.command-injection
@@ -306,7 +349,13 @@ rules:
             - fs.promises.$F($P, ...)
           where:
             - metavariable: $F
-              regex: ^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|readdir|readdirSync|open|openSync|copyFile|copyFileSync|rename|renameSync|remove|outputFile|readJson)$
+              regex: ^(readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|readdir|readdirSync|open|openSync|copyFile|copyFileSync|rename|renameSync|remove|outputFile|readJson|mkdir|mkdirSync|opendir|opendirSync|truncate|truncateSync|cp|cpSync|ensureDir|emptyDir)$
+            - focus: $P
+        - any:
+            - fs.$F($FROM, $P, ...)
+            - fs.promises.$F($FROM, $P, ...)
+          where:
+            - {metavariable: $F, regex: '^(copyFile|copyFileSync|rename|renameSync|cp|cpSync|copy|move)$'}
             - focus: $P
         - all:
             - any:
@@ -476,7 +525,7 @@ rules:
     message: Request data controls a redirect target.
     metadata:
       cwe: CWE-601
-      severity: high
+      severity: medium
       confidence: medium
       proof: taint
       kind: redirect

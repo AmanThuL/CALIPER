@@ -85,11 +85,11 @@ def test_policy_exemptions_are_not_looked_up(analyse, registry) -> None:
     assert "NOT_VERIFIED_SOURCES" in notes(result)
 
 
-def test_private_index_replaces_blocking_by_a_warning(analyse, registry) -> None:
+def test_private_index_of_the_base_replaces_blocking_by_a_warning(analyse, registry) -> None:
     conf = "[global]\nextra-index-url = https://pypi.internal.example/simple\n"
-    result = analyse({}, {"pip.conf": conf, "requirements.txt": "internal-only-lib\n"})
+    result = analyse({"pip.conf": conf}, {"requirements.txt": "internal-only-lib\n"})
+    assert set(found(result, "PHR-006")) == {"internal-only-lib"}
     assert not found(result, "PHR-001")
-    assert "internal-only-lib" in found(result, "PHR-006")
     assert result.score == 5.0
 
 
@@ -104,7 +104,7 @@ def test_unavailable_registry_is_incomplete_never_a_pass(analyse, registry) -> N
 
 def test_fresh_offline_index_decides_without_network(analyse, registry, tmp_path) -> None:
     registry.down = True
-    built = BloomFilter.build(["requests"], ecosystem="pypi", snapshot=NOW)
+    built = BloomFilter.build(["requests"], ecosystem="pypi", snapshot=NOW, complete=True)
     built.save(tmp_path / "cache" / "pypi.bloom")
     result = analyse({}, {"requirements.txt": "requests\nnot-in-index-zz\n"})
     assert result.status is MetricStatus.OK
@@ -142,7 +142,7 @@ def test_lockfile_only_names_are_grouped(analyse, registry) -> None:
     assert finding.evidence["packages"] == ["ghost-one-zz", "ghost-two-zz"]
 
 
-def test_undeclared_import_of_an_unknown_name_blocks(analyse, registry) -> None:
+def test_undeclared_import_of_an_unknown_name_needs_review(analyse, registry) -> None:
     result = analyse(
         {},
         {
@@ -151,13 +151,16 @@ def test_undeclared_import_of_an_unknown_name_blocks(analyse, registry) -> None:
             "web/index.ts": 'import x from "invented-node-sdk-zz";\n',
         },
     )
-    assert set(found(result, "PHR-001")) == {"totally-invented-sdk", "invented-node-sdk-zz"}
-    assert "imported module" in found(result, "PHR-001")["totally-invented-sdk"].message
+    assert set(found(result, "PHR-007")) == {"totally-invented-sdk", "invented-node-sdk-zz"}
+    assert "no manifest declares it" in found(result, "PHR-007")["totally-invented-sdk"].message
+    assert not found(result, "PHR-001")
+    assert result.values["n_unproven_packages"] == 2
+    assert result.score == 1.0
 
 
-def test_deferred_import_of_an_unknown_name_still_blocks(analyse, registry) -> None:
+def test_deferred_import_of_an_unknown_name_needs_review(analyse, registry) -> None:
     result = analyse({}, {"app/main.py": "def go():\n    import totally_invented_sdk\n"})
-    assert "totally-invented-sdk" in found(result, "PHR-001")
+    assert "totally-invented-sdk" in found(result, "PHR-007")
 
 
 @pytest.mark.parametrize(
@@ -166,16 +169,21 @@ def test_deferred_import_of_an_unknown_name_still_blocks(analyse, registry) -> N
         ("app/a.py", "try:\n    import totally_invented_sdk\nexcept ImportError:\n    pass\n"),
         ("app/a.py", "import sys\nif sys.platform == 'x':\n    import totally_invented_sdk\n"),
         ("app/a.py", "import sys\nsys.path.append('vendor')\nimport totally_invented_sdk\n"),
-        ("tests/test_a.py", "import totally_invented_sdk\n"),
         (
             "app/a.py",
             "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import invented_zz\n",
         ),
     ],
 )
-def test_guarded_imports_never_block(analyse, registry, path, source) -> None:
+def test_a_guard_does_not_hide_an_invented_import(analyse, registry, path, source) -> None:
     result = analyse({}, {path: source})
     assert not found(result, "PHR-001")
+    assert found(result, "PHR-007")
+
+
+def test_imports_of_tests_only_warn(analyse, registry) -> None:
+    result = analyse({}, {"tests/test_a.py": "import totally_invented_sdk\n"})
+    assert set(found(result, "PHR-006")) == {"totally-invented-sdk"}
     assert result.score == 5.0
 
 
@@ -190,8 +198,7 @@ def test_guarded_imports_never_block(analyse, registry, path, source) -> None:
 )
 def test_ordinary_imports_are_quiet(analyse, registry, source) -> None:
     result = analyse({"app/helpers.py": ""}, {"app/main.py": source})
-    assert not found(result, "PHR-001")
-    assert not found(result, "PHR-006")
+    assert result.findings == []
 
 
 def test_import_a_dependency_may_provide_only_warns(analyse, registry) -> None:
@@ -209,7 +216,8 @@ def test_an_invented_dependency_provides_no_module(analyse, registry) -> None:
         {},
         {"pyproject.toml": pyproject("vendor-sdk-zz"), "app/main.py": "import other_thing_zz\n"},
     )
-    assert set(found(result, "PHR-001")) == {"vendor-sdk-zz", "other-thing-zz"}
+    assert set(found(result, "PHR-001")) == {"vendor-sdk-zz"}
+    assert "vendor-sdk-zz" not in found(result, "PHR-007")["other-thing-zz"].message
 
 
 def test_import_of_a_differently_spelled_distribution_only_warns(analyse, registry) -> None:

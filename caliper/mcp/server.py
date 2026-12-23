@@ -27,7 +27,7 @@ from packaging.utils import canonicalize_name
 
 from caliper._version import __version__
 from caliper.config.loader import load_default_policy, load_policy
-from caliper.config.models import RULE_CATALOG, Policy
+from caliper.config.models import RULE_CATALOG, Policy, RuleBand
 from caliper.core.metrics import Metric
 from caliper.core.pipeline import (
     EngineFactory,
@@ -334,7 +334,10 @@ class CaliperService:
             **info,
         }
         steps = "\n".join(f"- {step}" for step in info["steps"])
-        text = f"{rule_id} {spec.code} ({rule.band.value}): {info['title']}\n{info['summary']}\n"
+        band = rule.band.value
+        if rule.band is RuleBand.BLOCK and not rule.enforced:
+            band += ", not enforced: counts as REVIEW"
+        text = f"{rule_id} {spec.code} ({band}): {info['title']}\n{info['summary']}\n"
         return text + steps + (f"\nAvoid: {info['avoid']}" if info["avoid"] else ""), data
 
     def get_remediation(self, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -402,6 +405,7 @@ _ADVICE = {
     Status.REMOVED: "removed by the registry as malicious; do not use it",
     Status.QUARANTINED: "quarantined by the registry; do not use it",
     Status.EMPTY: "registered but has nothing to install; do not use it",
+    Status.UNLISTED: "not in the offline index, which is incomplete; confirm that it exists",
     Status.UNKNOWN: "could not be verified; do not assume it exists",
 }
 

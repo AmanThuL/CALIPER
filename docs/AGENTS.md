@@ -40,6 +40,7 @@ Add to the repository's `CLAUDE.md`, `AGENTS.md` or editor rules:
 - Declare the paths your task may change in the `scope` argument of caliper_gate_diff.
 - Before you finish, run caliper_gate_diff.
   - BLOCK: fix it and run again.
+  - Would block, not enforced: treat it like REVIEW.
   - REVIEW: fix it, or explain to the person why it should be accepted. Never approve it yourself.
   - INCOMPLETE: say which part did not run. Do not report the change as passing.
 - Never silence a finding by editing tests, adding suppressions, or changing the Caliper policy,

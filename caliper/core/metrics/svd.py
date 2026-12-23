@@ -1,8 +1,8 @@
-"""SVD: security vulnerability density (SDD 5.3.2, DESIGN SVD-001..004).
+"""SVD: security vulnerability density (SDD 5.3.2, DESIGN SVD-001..005).
 
-SVD-001 (BLOCK) needs a critical Top-25 weakness that is either traced from a source to a
-sink or a secret whose format was verified. Critical without that proof, and high, ask for
-review; medium warns; low informs.
+SVD-005 (BLOCK) is a secret whose format was verified. SVD-001 (BLOCK, not enforced as
+shipped) needs a critical Top-25 weakness that is traced from a source to a sink. Critical
+without that proof, and high, ask for review; medium warns; low informs.
 
 In a pull request a result counts only when the change introduces it:
 
@@ -383,7 +383,9 @@ def _minified(ctx: AnalysisContext, data: SemgrepData) -> list[Finding]:
 
 def _finding(ctx: AnalysisContext, cluster: _Cluster) -> tuple[Level, Finding]:
     issue = cluster.best()
-    rule_id = "SVD-001" if _blocks(issue) else _RULE_BY_LEVEL[issue.level]
+    rule_id = _RULE_BY_LEVEL[issue.level]
+    if _blocks(issue):
+        rule_id = "SVD-005" if issue.proof == "verified-secret" else "SVD-001"
     cwe = None if issue.cwe is None else f"CWE-{issue.cwe}"
     symbol = _symbol(ctx, issue.path, issue.line)
     title = _TITLES.get(issue.cwe or 0, "Security weakness")

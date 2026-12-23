@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -22,6 +22,7 @@ __all__ = [
     "ImportData",
     "InstalledEnvironment",
     "PopularModules",
+    "Tracked",
     "affinity",
     "find_environment",
     "first_party_modules",
@@ -104,8 +105,10 @@ def popular_modules() -> PopularModules:
     return PopularModules(known, frozenset().union(*known.values()))
 
 
-def first_party_modules(files: Iterable[str]) -> set[str]:
+def first_party_modules(files: Iterable[str], links: Iterable[str] = ()) -> set[str]:
     """Every name under which some file or directory of the repository could be imported.
+
+    ``links`` are symbolic links and submodules, whose content is not in ``files``.
 
     Deliberately generous: scripts, ``sys.path`` edits and test helpers make almost any
     file importable by its bare name.
@@ -117,7 +120,9 @@ def first_party_modules(files: Iterable[str]) -> set[str]:
         stem, dot, _ = filename.partition(".")
         if dot and filename.endswith(_MODULE_SUFFIXES):
             names.add(stem)
-    return names
+    for path in links:
+        names.update(part.partition(".")[0] for part in path.split("/"))
+    return names - {""}
 
 
 def npm_package_of(specifier: str) -> str | None:
@@ -217,9 +222,34 @@ def _load_environment(root: Path) -> InstalledEnvironment | None:
     return env
 
 
-def find_environment(
-    repo: Path, configured: str | None, tracked: Collection[str]
-) -> InstalledEnvironment | None:
+class Tracked:
+    """What the repository itself holds, which is no evidence of what is installed."""
+
+    def __init__(self, repo: Path, files: Iterable[str], links: Iterable[str] = ()) -> None:
+        self.repo = repo
+        self._links = frozenset(links)
+        directories: set[str] = set()
+        for path in files:
+            while path := path.rpartition("/")[0]:
+                if path in directories:
+                    break
+                directories.add(path)
+        self._directories = directories
+
+    def holds(self, path: Path) -> bool:
+        """Whether a directory is committed, or is reached through a committed link."""
+        for name, root in ((path, self.repo), (path.resolve(), self.repo.resolve())):
+            if not name.is_relative_to(root):
+                continue
+            inside = name.relative_to(root)
+            if inside.as_posix() in self._directories:
+                return True
+            if any(p.as_posix() in self._links for p in (inside, *inside.parents)):
+                return True
+        return False
+
+
+def find_environment(configured: str | None, tracked: Tracked) -> InstalledEnvironment | None:
     """The environment holding the project's libraries.
 
     ``configured`` comes from the policy; otherwise ``.venv`` or ``venv`` of the
@@ -228,11 +258,9 @@ def find_environment(
     """
     for candidate in [configured] if configured else [".venv", "venv"]:
         root = Path(candidate)
-        root = root if root.is_absolute() else repo / root
-        if root.is_relative_to(repo):
-            prefix = f"{root.relative_to(repo).as_posix()}/"
-            if any(path.startswith(prefix) for path in tracked):
-                continue
+        root = root if root.is_absolute() else tracked.repo / root
+        if tracked.holds(root):
+            continue
         if found := _load_environment(root):
             return found
     return None

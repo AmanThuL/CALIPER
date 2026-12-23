@@ -181,17 +181,36 @@ def test_advice_for_an_unenforced_block_next_to_a_failed_engine(make_report, fin
 
 @pytest.mark.parametrize("approved", [False, True])
 @pytest.mark.parametrize("causes", [(), (ENGINE,), (UNPARSED,), (ENGINE, UNPARSED)])
-@pytest.mark.parametrize("rules", [(), ("COC-001",), ("SVD-001",), ("COC-001", "SVD-001")])
+@pytest.mark.parametrize("rules", [(), ("COC-001",), ("SVD-005",), ("COC-001", "SVD-005")])
 def test_advice_names_every_reason(make_report, finding, rules, causes, approved):
     found = [finding(rule, path="a.py", start_line=1) for rule in rules]
     report = make_report(found, list(causes), approved=approved)
     advice = next_step(report)
-    assert ("blocking findings, then" in advice) == ("SVD-001" in rules)
+    assert ("blocking findings, then" in advice) == ("SVD-005" in rules)
     assert ("did not run" in advice) == (ENGINE in causes)
     assert ("a.py:3" in advice) == (UNPARSED in causes)
     if rules == ("COC-001",):
         assert (HUMAN in advice) != approved
     assert ("normal merge process" in advice) == (not rules and not causes)
+
+
+@pytest.mark.parametrize("others", [(), ("PHR-001",)])
+def test_a_block_that_is_not_enforced_is_explained_everywhere(make_report, finding, others):
+    found = [finding(rule, path="a.py", start_line=1) for rule in ("SVD-001", *others)]
+    report = make_report(found)
+    reason = "SVD-001 would block, but the policy does not enforce it"
+    text, markdown, html = render_text(report), render_markdown(report), render_html(report)
+    for output in (text, markdown, html):
+        assert reason in output
+    assert "  REVIEW SVD-001  (would block, not enforced)  a.py:1" in text
+    assert "1 would block (not enforced)" in text and "1 would block (not enforced)" in markdown
+    assert "### Would block, not enforced\n\n- **SVD-001" in markdown
+    assert "<h2>Would block, not enforced (1)</h2>" in html
+    if others:
+        assert text.startswith("BLOCK  (1 blocking,") and "### Blocking\n\n- **PHR-001" in markdown
+    else:
+        assert text.startswith("BLOCK, counted as REVIEW  (") and "Blocking" not in markdown
+        assert HUMAN in next_step(report)
 
 
 def test_a_restricted_run_says_so_wherever_the_verdict_is(make_report):

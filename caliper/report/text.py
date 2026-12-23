@@ -11,10 +11,13 @@ from caliper.report.common import (
     one_line,
     open_suspects,
     short_ref,
+    unenforced_line,
+    unverified_packages,
 )
 from caliper.schema.v1_1 import Report, Severity, Verdict
 
 _MAX_PER_RULE = 5
+_MAX_UNVERIFIED = 6
 
 
 def render_text(report: Report) -> str:
@@ -27,8 +30,8 @@ def render_text(report: Report) -> str:
         f"{headline(report)}  ({summary})",
         f"{report.mode.value} {one_line(refs + short_ref(report.head))}",
     ]
-    if enforcement.effective_verdict is not report.verdict:
-        lines.append(f"counted as {enforcement.effective_verdict.value} (rules not enforced yet)")
+    if explained := unenforced_line(report):
+        lines.append(explained)
     for trigger in report.triggers:
         if trigger.band is Verdict.INCOMPLETE:
             continue
@@ -40,9 +43,11 @@ def render_text(report: Report) -> str:
         for finding in found[:_MAX_PER_RULE]:
             where = one_line(location(finding), 200)
             prefix = f"{where}  " if where else ""
+            if not trigger.enforced:
+                prefix = f"(would block, not enforced)  {prefix}"
+            band = trigger.band if trigger.enforced else Verdict.REVIEW
             lines.append(
-                f"  {trigger.band.value:6} {finding.rule_id}  {prefix}"
-                f"{one_line(finding.message, 200)}"
+                f"  {band.value:6} {finding.rule_id}  {prefix}{one_line(finding.message, 200)}"
             )
         if len(found) > _MAX_PER_RULE:
             lines.append(f"         {trigger.rule_id}: {len(found) - _MAX_PER_RULE} more")
@@ -53,6 +58,12 @@ def render_text(report: Report) -> str:
     lines.extend(f"  not confirmed here, CI will: {one_line(s)}" for s in suspects)
     if excluded := excluded_line(report, lambda path: one_line(path, 200)):
         lines.append(f"  not analysed (excluded): {excluded}")
+    gaps = unverified_packages(report)
+    for note in gaps[:_MAX_UNVERIFIED]:
+        where = f"{one_line(note.path, 200)}  " if note.path else ""
+        lines.append(f"  not verified: {where}{one_line(note.message, 300)}")
+    if len(gaps) > _MAX_UNVERIFIED:
+        lines.append(f"  not verified: {len(gaps) - _MAX_UNVERIFIED} more, see the JSON report")
     coverage = report.coverage
     if coverage.unsupported_languages:
         counts = ", ".join(f"{n} {k}" for k, n in sorted(coverage.unsupported_languages.items()))

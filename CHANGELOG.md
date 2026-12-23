@@ -20,8 +20,15 @@ shadow mode.
   for a changed source file that only the built-in exclude list hides from analysis; CFG-003 for
   source that does not read as it executes; CFG-004 for symlinks and submodules that lead to code
   nobody analysed.
-- SVD-001 blocks on proven SQL, command and code injection, unsafe deserialisation and verified
-  secrets. Path traversal, SSRF and cross-site scripting are REVIEW, also with a proven path.
+- SVD-005 blocks on verified secrets. SVD-001, traced SQL, command and code injection and unsafe
+  deserialisation, is a BLOCK rule that ships with `enforced: false` and so asks for review: on code
+  it had not seen, its precision was 84 %. Path traversal, SSRF and cross-site scripting are REVIEW,
+  also with a proven path. Open redirects are warnings.
+- Reports say which findings would block but are not enforced. In SARIF these are warnings.
+- PHR-001 blocks a declared package that its registry does not have and nothing explains. PHR-007
+  asks for review where that is not proven: an undeclared import, a name that only the change itself
+  explains, or one missing from the incomplete offline npm index. A manifest that the change makes
+  unreadable is INCOMPLETE. Reports list what the package check did not cover.
 - An engine that feeds a BLOCK rule always fails closed. A policy cannot declare it advisory.
 - Runs limited by `--metrics` say so next to the verdict and enter neither the history nor the
   shadow log.

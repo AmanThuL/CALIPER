@@ -1,8 +1,9 @@
 """Bloom filters over the names of a package registry.
 
 A filter answers "is this name registered" offline. A false positive hides a
-hallucinated package, so the target rate is 1e-6; there are no false negatives,
-so a miss in a fresh filter means the name did not exist at the snapshot time.
+hallucinated package, so the target rate is 1e-6. The structure has no false negatives,
+but the list it was built from can: only a miss in a ``complete`` filter means that the
+name did not exist at the snapshot time.
 
 File layout: magic, header length, JSON header, bit array, SHA-256 of everything
 before it. A file that fails any check is unusable and counts as absent.
@@ -70,6 +71,8 @@ class BloomFilter:
     k: int
     bits: bytes
     source: str = ""
+    complete: bool = False
+    """The registry itself listed the names, so a missing one did not exist."""
 
     @classmethod
     def build(
@@ -80,6 +83,7 @@ class BloomFilter:
         snapshot: datetime,
         fp_rate: float = DEFAULT_FP_RATE,
         source: str = "",
+        complete: bool = False,
     ) -> BloomFilter:
         """Build a filter; ``names`` must already be normalised for the ecosystem."""
         if not 0 < fp_rate < 1:
@@ -107,7 +111,9 @@ class BloomFilter:
         del cells
         digits.reverse()
         bits = int(digits, 2).to_bytes(m // 8, "little")  # linear for base 2
-        return cls(ecosystem, count, fp_rate, snapshot.astimezone(UTC), m, k, bits, source)
+        return cls(
+            ecosystem, count, fp_rate, snapshot.astimezone(UTC), m, k, bits, source, complete
+        )
 
     def __contains__(self, name: str) -> bool:
         m, bits = self.m, self.bits
@@ -130,6 +136,7 @@ class BloomFilter:
                 "m": self.m,
                 "k": self.k,
                 "source": self.source,
+                "complete": self.complete,
             },
             sort_keys=True,
         ).encode()
@@ -165,8 +172,9 @@ class BloomFilter:
                 k=k,
                 bits=bits,
                 source=str(header.get("source", "")),
+                complete=header.get("complete") is True,
             )
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise BloomError(f"bad header: {exc}") from exc
 
     def save(self, path: Path) -> None:

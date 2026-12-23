@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 from caliper.config.loader import load_default_policy
@@ -18,9 +19,13 @@ from caliper.registry.verifier import (
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
 
-def index(names, age_days: float = 1, ecosystem: str = "pypi") -> dict[str, BloomFilter]:
-    snapshot = NOW - timedelta(days=age_days)
-    return {ecosystem: BloomFilter.build(names, ecosystem=ecosystem, snapshot=snapshot)}
+def index(
+    names, age_days: float = 1, ecosystem: str = "pypi", *, complete: bool = True
+) -> dict[str, BloomFilter]:
+    built = BloomFilter.build(
+        names, ecosystem=ecosystem, snapshot=NOW - timedelta(days=age_days), complete=complete
+    )
+    return {ecosystem: built}
 
 
 def verifier(registry=None, filters=None, **options) -> Verifier:
@@ -44,6 +49,30 @@ def test_fresh_index_decides_when_the_registry_is_down(registry) -> None:
     subject = verifier(registry, index(["known"]))
     assert status(subject, "known") is Status.EXISTS
     assert status(subject, "invented") is Status.ABSENT
+
+
+def test_a_miss_in_an_incomplete_index_is_not_an_absence() -> None:
+    subject = verifier(None, index(["known"], complete=False))
+    assert status(subject, "known") is Status.EXISTS
+    assert status(subject, "obscure") is Status.UNLISTED
+
+
+def test_names_that_may_be_private_are_never_sent(registry) -> None:
+    registry.add_pypi("internal", "listed")
+    keys = [("pypi", "internal"), ("pypi", "listed")]
+    subject = verifier(registry, index(["listed"], age_days=9))
+    assert {a.status for a in subject.verify(keys, offline_only=keys).values()} == {Status.UNKNOWN}
+    subject = verifier(registry, index(["listed"]))
+    assert subject.verify(keys, offline_only=keys)["pypi", "listed"].status is Status.EXISTS
+    assert registry.requested == []
+
+
+def test_a_cached_date_without_a_timezone_is_ignored(tmp_path) -> None:
+    path = tmp_path / "lookups.json"
+    entry = {"status": "exists", "checked": NOW.isoformat(), "published": "2026-05-30T00:00:00"}
+    path.write_text(json.dumps({"version": 1, "entries": {"pypi:a": entry}}))
+    cache = LookupCache(path, now=NOW, ttl=timedelta(days=7))
+    assert cache.get(("pypi", "a")) is None
 
 
 def test_stale_future_or_missing_index_leaves_the_name_unknown(registry) -> None:

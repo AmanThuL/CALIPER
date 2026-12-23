@@ -102,16 +102,19 @@ ARGUMENT = "--argument"
 """Suffix of a rule that reports request data handed to a function of the same file."""
 PARAMETER = "--parameter"
 """Suffix of a rule that reports a parameter reaching the sink of the original rule."""
+RESULT = "--result"
+"""Suffix of a rule that reports the result of a local function reaching the original sink."""
 
 _ARGUMENT_SINKS: dict[str, list[Any]] = {
     "python": [
         "$CALLEE(..., $X, ...)",
         "$CALLEE(..., $KEY=$X, ...)",
-        "self.$CALLEE(..., $X, ...)",
-        "self.$CALLEE(..., $KEY=$X, ...)",
+        "$OBJ.$CALLEE(..., $X, ...)",
+        "$OBJ.$CALLEE(..., $KEY=$X, ...)",
     ],
-    "javascript": ["$CALLEE(..., $X, ...)", "this.$CALLEE(..., $X, ...)"],
+    "javascript": ["$CALLEE(..., $X, ...)", "$OBJ.$CALLEE(..., $X, ...)"],
 }
+_RESULT_SOURCES: list[Any] = ["$CALLEE(...)", "$OBJ.$CALLEE(...)"]
 _PARAMETER_SOURCES: dict[str, list[Any]] = {
     "python": [
         "def $CALLEE(..., $PARAMETER, ...):\n    ...",
@@ -127,6 +130,13 @@ _PARAMETER_SOURCES: dict[str, list[Any]] = {
         "class $CLASS { ... $CALLEE(..., $PARAMETER, ...) { ... } ... }",
         "class $CLASS { ... $CALLEE(..., $PARAMETER: $TYPE, ...) { ... } ... }",
     ],
+}
+
+
+# With a handler as a sink, the engine does not report the sinks inside of it.
+_NOT_A_FUNCTION = {
+    "metavariable": "$X",
+    "regex": r"(?s)^(?!(?:async\s+)?(?:function\b|\w+\s*=>|\([^()]*\)[^()=]*=>)|lambda\b)",
 }
 
 
@@ -179,12 +189,30 @@ def argument_rules(rules: tuple[Rule, ...], helpers: Mapping[str, frozenset[str]
         )
         if base is None or not helpers:
             continue
-        names = "|".join(sorted({re.escape(n) for called in helpers.values() for n in called}))
-        where = [{"metavariable": "$CALLEE", "regex": f"^({names})$"}, {"focus": "$X"}]
+        where = [_named(helpers), _NOT_A_FUNCTION, {"focus": "$X"}]
         sinks = [{"any": _ARGUMENT_SINKS[language], "where": where}]
         rule = _derived(base, ARGUMENT, sinks=sinks)
         found.append(replace(rule, paths=frozenset(helpers)))
     return found
+
+
+def _named(functions: Mapping[str, frozenset[str]]) -> dict[str, str]:
+    names = "|".join(sorted({re.escape(n) for called in functions.values() for n in called}))
+    return {"metavariable": "$CALLEE", "regex": f"^({names})$"}
+
+
+def result_rules(rules: tuple[Rule, ...], functions: Mapping[str, frozenset[str]]) -> list[Rule]:
+    """The critical rules with the results of some functions in place of request data.
+
+    Not for URLs and markup: whether the function fixes the host or writes a tag is not visible
+    where it is called.
+    """
+    sources = [{"any": _RESULT_SOURCES, "where": [_named(functions)]}]
+    return [
+        replace(_derived(rule, RESULT, sources=sources), paths=frozenset(functions))
+        for rule in followed(rules)
+        if functions and rule.kind not in ("url", "markup")
+    ]
 
 
 def followed(rules: tuple[Rule, ...]) -> list[Rule]:

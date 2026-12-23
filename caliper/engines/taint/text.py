@@ -381,6 +381,8 @@ class Constants:
             return True
         if name in _NEUTRAL_CALLS:
             return self.all(given)
+        if (local := self._scope.function_named(name)) is not None:
+            return self._gives_constants(local)
         called = t.method(node)
         if called is not None:
             receiver, action = called
@@ -404,13 +406,18 @@ class Constants:
             name = t.text(function).rsplit(".", 1)[-1]
             known = name in _NUMERIC_CALLS or _QUOTING.search(name) is not None
             return known or self.holds(items)
-        body = t.field(function, "body")
-        if body is None:
-            return False
-        if body.type == "statement_block":
-            returned = [n for n in t.walk(body) if n.type == "return_statement"]
-            return bool(returned) and self.all([v for r in returned for v in t.named(r)[:1]])
-        return self.holds(body)
+        return self._gives_constants(function)
+
+    def _gives_constants(self, function: Node) -> bool:
+        key = ("()", function.id)
+        if key in self._active:
+            return True  # recursion: decided by the other results
+        self._active.add(key)
+        try:
+            results = t.results(function)
+            return bool(results) and self.all(results)
+        finally:
+            self._active.discard(key)
 
     def _name(self, node: Node) -> bool:
         name = t.text(node)

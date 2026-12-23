@@ -404,7 +404,7 @@ def test_token_in_a_file_name_is_introduced_by_the_change(pull_request, svd, fak
     token = fake.checksummed("ghp")
     ctx = pull_request({"a.txt": "x\n"}, {"a.txt": None, f"{token}.txt": "x\n"})
     result = svd(ctx, SecretsEngine())
-    assert [f.rule_id for f in result.findings] == ["SVD-001"]
+    assert [f.rule_id for f in result.findings] == ["SVD-005"]
     kept = pull_request({f"{token}.txt": "x\n"}, {f"{token}.txt": "y\n"})
     assert svd(kept, SecretsEngine()).findings == []
 
@@ -428,7 +428,7 @@ def test_secret_removed_by_a_later_commit_needs_review(make_repo, svd, fake):
     _, still_there = _history(
         lambda files: make_repo(files, name="kept"), {"c.env": f"GH={token}\n"}, {"b.py": "y = 1\n"}
     )
-    assert [f.rule_id for f in svd(still_there, SecretsEngine()).findings] == ["SVD-001"]
+    assert [f.rule_id for f in svd(still_there, SecretsEngine()).findings] == ["SVD-005"]
 
 
 def test_history_ignores_values_the_base_already_had(make_repo, svd, fake):

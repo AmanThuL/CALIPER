@@ -1,16 +1,18 @@
-"""What the security rules report on three sets of snippets.
+"""What the security rules report on four sets of snippets.
 
 * ``corpus/cwe*.yaml``: written together with the rules.
 * ``corpus/review/``: written by a reviewer who had read the rules, partly to defeat them.
 * ``corpus/idioms/``: written while the findings of that review were fixed. The two
   ``unseen`` files record how the rules did before they were corrected against them.
+* ``corpus/helpers/``: flows through functions of the same file, and further frameworks.
 
 None of them is independent. The rules were corrected against every one, so the figures
 printed here show that nothing regressed. They do not estimate precision or recall on
 other code; for that, see the measurement on published packages in docs/METRICS.md.
 
 A case is one file with the tier it belongs in: BLOCK (SVD-001) for the classes whose
-precision allows it, REVIEW (SVD-002) for the others, nothing for safe code. Every known
+precision allows it, REVIEW (SVD-002) for the others, nothing for safe code. ``tier: review``
+marks a flow that is found, but by design not certain enough for BLOCK. Every known
 deviation is listed in ``DEVIATIONS``, and anything else fails, in both directions.
 """
 
@@ -23,7 +25,12 @@ import pytest
 import yaml
 
 CORPUS = Path(__file__).parent / "corpus"
-SETS = {"in-house": "cwe*.yaml", "review": "review/*.yaml", "idioms": "idioms/*.yaml"}
+SETS = {
+    "in-house": "cwe*.yaml",
+    "review": "review/*.yaml",
+    "idioms": "idioms/*.yaml",
+    "helpers": "helpers/*.yaml",
+}
 BLOCKING = {78, 89, 94, 502}
 REVIEWED = {22, 79, 918}
 DEVIATIONS = {
@@ -42,6 +49,18 @@ DEVIATIONS = {
     "idioms/unseen-2/78-global-helper.py": "review",
     # The match object of a regular expression with a closed form.
     "idioms/unseen-1/js-match.js": "review",
+    # These calls take a path or an open file, and which one it is, is not known.
+    "helpers/frameworks/22-p-zip.py": "none",
+    "helpers/frameworks/22-p-gzip.py": "none",
+    # Handed to a thread, or as a whole request model.
+    "helpers/functions/78-h-thread.py": "none",
+    "helpers/functions/78-h-fastapi-model.py": "none",
+    # Through the result of one local function in another.
+    "helpers/unseen/22-5-static.py": "none",
+    # The statement is built from strings, and that the parts are harmless is not evident.
+    "helpers/unseen/14-where-dict.py": "review",
+    "helpers/unseen/21-zod.js": "review",
+    "helpers/unseen/29-token.js": "review",
 }
 
 
@@ -55,8 +74,10 @@ def _cases():
                 yield name, f"{name}/{path.stem}/{case['name']}.{case['ext']}", cwe, case
 
 
-def _expected(cwe: int | None) -> str:
-    return "none" if cwe is None else "block" if cwe in BLOCKING else "review"
+def _expected(cwe: int | None, case) -> str:
+    if cwe is None:
+        return "none"
+    return case.get("tier", "block" if cwe in BLOCKING else "review")
 
 
 def test_the_first_corpus_covers_every_class_in_both_languages():
@@ -120,8 +141,8 @@ def test_every_case_is_reported_in_its_tier(reported, name):
         got = max(tiers.values(), key=["review", "block"].index, default="none")
         if cwe is not None:
             got = tiers.get(cwe, "none")
-        counts[_expected(cwe), got] += 1
-        if got != DEVIATIONS.get(path, _expected(cwe)):
+        counts[_expected(cwe, case), got] += 1
+        if got != DEVIATIONS.get(path, _expected(cwe, case)):
             unexpected[path] = got
         others = {
             c: tier for c, tier in tiers.items() if c != cwe and c not in case.get("also", ())

@@ -16,6 +16,7 @@ import importlib.metadata
 import importlib.util
 import json
 import re
+import sysconfig
 import tempfile
 import time
 import warnings
@@ -28,6 +29,7 @@ from caliper.engines.base import EngineResult, find_tool, run_process
 from caliper.ingest.context import AnalysisContext
 from caliper.registry.names import (
     InstalledEnvironment,
+    Tracked,
     find_environment,
     first_party_modules,
     import_data,
@@ -38,6 +40,7 @@ __all__ = ["ApiData", "PyrightEngine", "UnknownSymbol"]
 
 _PYTHON_VERSION = "3.13"
 _ATTRIBUTE_ERRORS = frozenset({"AttributeError", "ImportError", "Exception", "BaseException"})
+_UNRESOLVED_MODULE = re.compile(r'^Import "(?P<name>[\w.]+)" could not be resolved')
 _UNKNOWN_IMPORT = re.compile(r'^"(?P<name>\w+)" is unknown import symbol')
 _UNKNOWN_ATTRIBUTE = re.compile(r'^"(?P<name>\w+)" is not a known attribute of module ')
 _MAX_SOURCE_BYTES = 30_000_000
@@ -53,7 +56,7 @@ class UnknownSymbol:
     module: str
     symbol: str
     kind: str
-    """``attribute`` or ``import``."""
+    """``attribute``, ``import`` or ``module`` (a submodule)."""
     snippet: str
 
 
@@ -134,6 +137,7 @@ class _FileReferences:
         self.imports: dict[str, list[tuple[str, str]]] = {}
         """Bound name to (module it stands for, import statement)."""
         self.froms: list[tuple[int, str, str]] = []
+        self.modules: list[tuple[int, str]] = []
         self._rebound: set[str] = set()
         self._probed: set[str] = set()
         self._guarded: set[int] = set()
@@ -147,12 +151,15 @@ class _FileReferences:
     def _visit(self, node: ast.AST) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
+                self.modules.append((alias.lineno, alias.name))
                 if alias.asname:
                     self._bind(alias.asname, alias.name, f"import {alias.name} as {alias.asname}")
                 else:
                     top = alias.name.split(".")[0]
                     self._bind(top, top, f"import {alias.name}")
         elif isinstance(node, ast.ImportFrom):
+            if node.module and not node.level:
+                self.modules.append((node.lineno, node.module))
             for alias in node.names:
                 if node.level or not node.module:
                     self._rebound.add(alias.asname or alias.name)
@@ -183,6 +190,10 @@ class _FileReferences:
                 self._guarded.update(id(child) for child in ast.walk(statement))
 
     def references(self, path: str) -> Iterator[_Reference]:
+        for line, module in self.modules:
+            package, dot, name = module.rpartition(".")
+            if dot:
+                yield _Reference(path, line, package, name, "module", (), f"import {module}")
         for line, module, name in self.froms:
             probe = f"from {module} import {name} as _"
             yield _Reference(path, line, module, name, "import", (), probe)
@@ -320,6 +331,22 @@ class _Definitions:
                 return True
         return False
 
+    def may_hold_module(self, package: str, name: str) -> bool:
+        """True unless ``package.name`` is certainly not a module."""
+        parts = [*package.split("."), name]
+        top = parts[0]
+        if not any(path.stem == "__init__" for path, _ in self._files(top)):
+            return True  # a namespace, which other distributions extend, or a single file
+        roots = [root / first for root, first in self._roots(top)]
+        if top in self.stdlib:
+            roots.append(Path(sysconfig.get_path("stdlib")) / top)
+        for root in roots:
+            base = root.joinpath(*parts[1:])
+            if base.is_dir() or any(base.parent.glob(f"{name}.*")):
+                return True
+        # Some packages create submodules at run time, as six.moves is.
+        return top not in self.stdlib and self._mentioned_in_package(top, name, compiled_only=False)
+
     def may_define(self, module: str, symbol: str) -> bool:
         """True unless the name is certainly not part of ``module``."""
         key = module, symbol
@@ -391,8 +418,11 @@ class PyrightEngine:
             return EngineResult(
                 self.name, status=EngineStatus.MISSING, detail="pyright is not installed"
             )
-        env = find_environment(ctx.repo, ctx.policy.registry.python_env, ctx.head.files())
-        first_party = first_party_modules(ctx.head.files())
+        listed = getattr(ctx.head, "links", None)
+        links = tuple(listed()) if listed is not None else ()
+        tracked = Tracked(ctx.repo, ctx.head.files(), links)
+        env = find_environment(ctx.policy.registry.python_env, tracked)
+        first_party = first_party_modules(ctx.head.files(), links)
         data = ApiData(
             checked_files=len(targets),
             unchecked_libraries=self._unchecked(ctx, targets, env, first_party),
@@ -460,7 +490,11 @@ class PyrightEngine:
                     or (top not in stdlib and (env is None or not env.has_module(top)))
                     or not ctx.touches(path, item.line, item.line)
                     or self._optional(ctx, path, item.line)
-                    or definitions.may_define(item.module, item.symbol)
+                    or (
+                        definitions.may_hold_module(item.module, item.symbol)
+                        if item.kind == "module"
+                        else definitions.may_define(item.module, item.symbol)
+                    )
                 ):
                     continue
                 suspects.append(item)
@@ -499,7 +533,7 @@ class PyrightEngine:
             "typeCheckingMode": "off",
             "useLibraryCodeForTypes": True,
             "reportAttributeAccessIssue": "error",
-            "reportMissingImports": "none",
+            "reportMissingImports": "error",
             "reportMissingModuleSource": "none",
         }
         (root / "pyrightconfig.json").write_text(json.dumps(config), encoding="utf-8")
@@ -526,17 +560,21 @@ class PyrightEngine:
     ) -> list[UnknownSymbol]:
         symbols = set()
         for diagnostic in document["generalDiagnostics"]:
-            if diagnostic.get("rule") != "reportAttributeAccessIssue":
-                continue
             message = str(diagnostic.get("message", "")).split("\n")[0]
-            imported = _UNKNOWN_IMPORT.match(message)
-            match = imported or _UNKNOWN_ATTRIBUTE.match(message)
+            modules = diagnostic.get("rule") == "reportMissingImports"
+            if modules:
+                match = _UNRESOLVED_MODULE.match(message)
+            elif diagnostic.get("rule") == "reportAttributeAccessIssue":
+                match = _UNKNOWN_IMPORT.match(message) or _UNKNOWN_ATTRIBUTE.match(message)
+            else:
+                continue
             if not match:
                 continue
+            wanted = match["name"].rpartition(".")[2]
             name = Path(str(diagnostic.get("file", ""))).name
             for item in probes.get((name, diagnostic["range"]["start"]["line"] + 1), []):
                 # An inner name of a chain is reported on its own probe, not on this one.
-                if item.symbol != match["name"]:
+                if item.symbol != wanted or (item.kind == "module") != modules:
                     continue
                 lines = targets[item.path].decode("utf-8", "replace").splitlines()
                 snippet = lines[item.line - 1].strip()[:200] if item.line <= len(lines) else ""

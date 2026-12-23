@@ -2488,6 +2488,13 @@
       "metric": "PHR",
       "thresholds": {}
     },
+    "PHR-007": {
+      "band": "REVIEW",
+      "code": "UNPROVEN_PACKAGE",
+      "enforced": true,
+      "metric": "PHR",
+      "thresholds": {}
+    },
     "PRV-001": {
       "band": "warning",
       "code": "TITLE_NOT_CONVENTIONAL",
@@ -2535,7 +2542,7 @@
     "SVD-001": {
       "band": "BLOCK",
       "code": "SECURITY_CRITICAL",
-      "enforced": true,
+      "enforced": false,
       "metric": "SVD",
       "thresholds": {}
     },
@@ -2556,6 +2563,13 @@
     "SVD-004": {
       "band": "info",
       "code": "SECURITY_LOW",
+      "enforced": true,
+      "metric": "SVD",
+      "thresholds": {}
+    },
+    "SVD-005": {
+      "band": "BLOCK",
+      "code": "VERIFIED_SECRET",
       "enforced": true,
       "metric": "SVD",
       "thresholds": {}

@@ -9,7 +9,7 @@
 # enforced, whether SQL text is involved and who controls the host of a URL is decided from
 # the syntax tree in caliper/engines/taint, by the rule's `kind`.
 #
-# Confidence decides the band: `high` blocks, `medium` asks for review. Path traversal, SSRF
+# Confidence decides the rule: `high` is SVD-001, `medium` SVD-002 (review). Path traversal, SSRF
 # and XSS stay at medium until measured precision supports more; see docs/METRICS.md.
 rules:
   - id: py.sql-injection
@@ -52,6 +52,14 @@ rules:
             - $WS.receive_text()
             - $WS.receive_json()
             - $WS.receive_bytes()
+        # aiohttp and Bottle, Pyramid, Falcon
+        - pattern: $REQ.$ATTR
+          where:
+            - {metavariable: $REQ, regex: '^(self\.)?request$'}
+            - {metavariable: $ATTR, regex: '^(query|forms|params|matchdict)$'}
+        - pattern: $REQ.get_param(...)
+          where:
+            - {metavariable: $REQ, regex: '^req(uest)?$'}
         # Tornado
         - any:
             - self.get_argument(...)
@@ -213,6 +221,7 @@ rules:
             - sqlalchemy.text($Q)
             - sqlalchemy.sql.text($Q)
             - $ENTITY.objects.raw($Q, ...)
+            - $CONNECTION.execute_sql($Q, ...)
             - $QS.extra(..., where=$Q, ...)
             - django.db.models.expressions.RawSQL($Q, ...)
             - pandas.read_sql($Q, ...)
@@ -364,17 +373,34 @@ rules:
             - os.listdir($P)
             - os.scandir($P)
             - os.makedirs($P, ...)
+            - os.mkdir($P, ...)
+            - os.removedirs($P)
+            - os.walk($P, ...)
             - os.rename($P, ...)
             - os.rename($SRC, $P)
+            - os.replace($P, ...)
+            - os.replace($SRC, $P)
             - shutil.rmtree($P, ...)
             - shutil.copy($P, ...)
+            - shutil.copy($SRC, $P)
+            - shutil.copy2($P, ...)
+            - shutil.copy2($SRC, $P)
             - shutil.copyfile($P, ...)
             - shutil.copyfile($SRC, $P)
+            - shutil.copytree($P, ...)
+            - shutil.copytree($SRC, $P, ...)
             - shutil.move($P, ...)
             - shutil.move($SRC, $P)
+            - tarfile.open($P, ...)  # ZipFile() and gzip.open() also take the uploaded file
             - flask.send_file($P, ...)
+            - flask.send_from_directory($P, ...)
             - fastapi.responses.FileResponse($P, ...)
+            - fastapi.responses.FileResponse(path=$P, ...)
             - starlette.responses.FileResponse($P, ...)
+            - starlette.responses.FileResponse(path=$P, ...)
+            - aiohttp.web.FileResponse($P, ...)
+            - $P.unlink(...)
+            - $P.iterdir()
             - $P.read_text(...)
             - $P.read_bytes()
             - $P.write_text(...)
@@ -497,7 +523,7 @@ rules:
     message: Request data controls a redirect target.
     metadata:
       cwe: CWE-601
-      severity: high
+      severity: medium
       confidence: medium
       proof: taint
       kind: redirect

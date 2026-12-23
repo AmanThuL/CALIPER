@@ -18,6 +18,7 @@ from caliper.schema.v1_1 import (
     EnforcementMode,
     Finding,
     MetricStatus,
+    Note,
     Report,
     Severity,
     Verdict,
@@ -27,6 +28,11 @@ from caliper.schema.v1_1 import (
 # paragraph separators.
 _HIDDEN = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
 _MAX_EXCLUDED = 15
+WOULD_BLOCK = "Would block, not enforced"
+# Notes of the package check that say something else than "this was not checked".
+_NOT_A_GAP = frozenset(
+    {"NOT_APPLICABLE", "NOT_RUN", "UNDECLARED_IMPORT", "PACKAGE_WITHOUT_RELEASE"}
+)
 
 
 def visible(text: str, *, newlines: bool = False) -> str:
@@ -64,15 +70,47 @@ def by_severity(findings: Iterable[Finding], *severities: Severity) -> list[Find
     return [f for f in findings if f.severity in severities]
 
 
+def is_unenforced(report: Report, finding: Finding) -> bool:
+    """Whether a finding would block, but its rule is set to ``enforced: false``."""
+    rules = report.enforcement.unenforced_rules
+    return finding.severity is Severity.BLOCK and finding.rule_id in rules
+
+
+def gating_groups(report: Report) -> list[tuple[str, list[Finding]]]:
+    """Titled groups of the findings that need a person or a fix, empty ones left out."""
+    blocks = by_severity(report.findings, Severity.BLOCK)
+    groups = [
+        ("Blocking", [f for f in blocks if not is_unenforced(report, f)]),
+        (WOULD_BLOCK, [f for f in blocks if is_unenforced(report, f)]),
+        ("Needs review", by_severity(report.findings, Severity.REVIEW)),
+    ]
+    return [(title, found) for title, found in groups if found]
+
+
+def unenforced_line(report: Report) -> str:
+    """Why findings of BLOCK rules do not block, empty when all of them do."""
+    rules = report.enforcement.unenforced_rules
+    if not rules:
+        return ""
+    names = " and ".join([", ".join(rules[:-1]), rules[-1]] if len(rules) > 1 else rules)
+    return (
+        f"{names} would block, but the policy does not enforce {'them' if len(rules) > 1 else 'it'} "
+        "(`enforced: false`): the findings count as review."
+    )
+
+
 def counts_line(report: Report) -> str:
     """``2 blocking, 1 review, 4 warnings``; ``no findings`` when empty."""
+    blocks = by_severity(report.findings, Severity.BLOCK)
+    softened = sum(is_unenforced(report, f) for f in blocks)
     labels = {
-        Severity.BLOCK: ("blocking", "blocking"),
         Severity.REVIEW: ("review", "review"),
         Severity.WARNING: ("warning", "warnings"),
         Severity.INFO: ("note", "notes"),
     }
-    parts = []
+    parts = [f"{len(blocks) - softened} blocking"] if len(blocks) > softened else []
+    if softened:
+        parts.append(f"{softened} would block (not enforced)")
     for severity, (one, many) in labels.items():
         count = len(by_severity(report.findings, severity))
         if count:
@@ -99,9 +137,11 @@ def restricted_to(report: Report) -> str:
 def headline(report: Report) -> str:
     """The verdict with what it does not cover, so that it cannot be quoted without it."""
     names = restricted_to(report)
-    if not names:
-        return report.verdict.value
-    return f"{report.verdict.value} for {names}" + (" only" if names != _NO_METRIC else "")
+    text = report.verdict.value
+    if names:
+        text += f" for {names}" + (" only" if names != _NO_METRIC else "")
+    effective = report.enforcement.effective_verdict
+    return text if effective is report.verdict else f"{text}, counted as {effective.value}"
 
 
 def excluded_line(report: Report, quote: Callable[[str], str]) -> str:
@@ -117,6 +157,17 @@ def excluded_line(report: Report, quote: Callable[[str], str]) -> str:
 def open_suspects(report: Report) -> list[str]:
     """What an engine suspected but this profile did not confirm."""
     return [n.message for n in report.notes if n.code == "SUSPECTS_UNCONFIRMED"]
+
+
+def unverified_packages(report: Report) -> list[Note]:
+    """What the package check did not cover: names first, then library APIs.
+
+    A clean result must not be read as covering these.
+    """
+    phr = report.metrics.get("PHR")
+    notes = phr.notes if phr is not None else []
+    found = [n for n in notes if n.code not in _NOT_A_GAP]
+    return sorted(found, key=lambda n: (n.code.startswith("API_"), n.code, n.path or "", n.message))
 
 
 def _incomplete_steps(report: Report, quote: Callable[[str], str]) -> list[str]:

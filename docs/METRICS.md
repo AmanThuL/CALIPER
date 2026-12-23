@@ -32,8 +32,8 @@ lines.
 | CHR, 14-day churn | Agentic drift | HIST | git | none | F + H |
 | GCR, dead code | Agentic drift | PR, FULL | reachability, Vulture | GCR-001 REVIEW | F + H |
 | SSD, smell density | Agentic drift | PR, FULL | Ruff, Biome | none | F + H |
-| PHR, hallucinated packages and APIs | Security | PR, FULL | registry, Pyright | PHR-001 BLOCK, PHR-002 INCOMPLETE, PHR-003 REVIEW | F + H |
-| SVD, vulnerability density | Security | PR, FULL | Semgrep, secret scanner | SVD-001 BLOCK, SVD-002 REVIEW | F + H |
+| PHR, hallucinated packages and APIs | Security | PR, FULL | registry, Pyright | PHR-001 BLOCK, PHR-002 INCOMPLETE, PHR-003, PHR-007 REVIEW | F + H |
+| SVD, vulnerability density | Security | PR, FULL | Semgrep, secret scanner | SVD-005 BLOCK, SVD-001 BLOCK (not enforced), SVD-002 REVIEW | F + H |
 | TIR, test integrity | Integrity | PR | test and oracle analysis | TIR-001 BLOCK, TIR-002/003/004 REVIEW | F + H |
 | FLOC, function length | Structure | PR, FULL | Tree-sitter | none | H |
 | NCS, nesting depth | Structure | PR, FULL | Tree-sitter | none | H |
@@ -196,22 +196,29 @@ No score. Counts `# type: ignore`, `# pyright: ignore`, `Any` annotations, `cast
 
 ```
 score = 0                               if any package does not exist
-      = max(0, 4.0 - 1.5 * N_api)       else if any API symbol does not exist
+      = max(0, 4.0 - 1.5 * N)           else if N API symbols or packages are unproven
       = 5                               otherwise
 ```
 
-- PHR-001 (BLOCK): a dependency or import of a package that its registry (PyPI, npm) does not
-  have, or has withdrawn (security placeholder, quarantine).
+- PHR-001 (BLOCK): a declared dependency that its registry (PyPI, npm) does not have and that nothing
+  explains, or a package that the registry has withdrawn (security placeholder, quarantine).
 - PHR-002 (INCOMPLETE): the registry cannot be reached and no offline index younger than 7 days
   exists.
-- PHR-003 (REVIEW): an import or module attribute that does not exist. Python only, for the
+- PHR-003 (REVIEW): an import, submodule or module attribute that does not exist. Python only, for the
   standard library and libraries installed in the project's environment; anything else is noted
-  as not checked.
-- PHR-004 (warning): within 2 edits of one of the top 5,000 names.
+  as not checked. Class members and keyword arguments are not checked.
+- PHR-004 (warning): within 2 edits of one of the top 5,000 names; within 1 edit for names of 4 to 9
+  characters, and never for shorter ones. Allowing 2 edits everywhere would raise the share of real,
+  less popular dependencies that are flagged from 5.3 % to 18.3 % (PyPI) and from 2.2 % to 5.9 % (npm).
 - PHR-005 (warning): first published less than 30 days ago.
-- PHR-006 (warning): a name that cannot be tied to a public distribution.
+- PHR-006 (warning): a missing name that the base branch, the policy or the environment explains, or
+  that only tests use.
+- PHR-007 (REVIEW): a name that was not found but is not proven invented. The change itself
+  explains it, it is imported and never declared, it is an npm name missing from the offline index,
+  or a new include of a requirements file could not be followed.
 
-Private, local, VCS, URL, workspace and allow-listed dependencies are not looked up.
+Local, workspace, VCS, URL and allow-listed dependencies are not looked up. `docs/DESIGN.md` §7 says
+which explanation counts where. Text, Markdown, HTML and MCP output list what was not checked.
 
 ### SVD
 
@@ -220,16 +227,16 @@ W     = 3.0 * N_critical + 1.5 * N_high + 0.4 * N_medium
 score = 5 * exp(-0.85 * W / max(0.1, KLOC))
 ```
 
-- SVD-001 (BLOCK): a critical, high-confidence finding in a MITRE Top-25 (2024) CWE with a
-  source-to-sink taint path, or a secret whose format can be verified offline (checksum or
-  parsable key). Of Caliper's own rules these are SQL injection, command and code injection and
-  unsafe deserialisation. Path traversal, SSRF and XSS stay at REVIEW until data shows that their
-  precision is high enough. A CodeQL result blocks if it is critical, of high precision, has a
-  path and is in one of the blocking classes.
+- SVD-005 (BLOCK): a secret whose format can be verified offline (checksum or parsable key).
+- SVD-001 (BLOCK, ships with `enforced: false`, so it counts as REVIEW): a critical, high-confidence
+  finding in a MITRE Top-25 (2024) CWE with a source-to-sink taint path. Of Caliper's own rules
+  these are SQL injection, command and code injection and unsafe deserialisation. Path traversal,
+  SSRF and XSS stay at SVD-002 until data shows that their precision is high enough. A CodeQL result
+  qualifies if it is critical, of high precision, has a path and is in one of these classes.
 - SVD-002 (REVIEW): high severity, or critical without that proof. That includes a flow through a
   function of the same file, one behind a check that does not evidently make the value safe, and
   one from a request field whose type is declared in another file.
-- SVD-003 (warning): medium. SVD-004 (info): low.
+- SVD-003 (warning): medium, including open redirects. SVD-004 (info): low.
 
 In PR mode a result counts only if the change introduces it: it has no counterpart in the base
 versions of the changed files, and its sink or taint path is on an added line, or lines were
@@ -240,16 +247,41 @@ A changed file that does not parse makes the metric INCOMPLETE, unless it did no
 and the change adds nothing to it. Minified files are not analysed; a change to one raises CFG-002.
 The note `SEMGREP_PARTIAL_DATAFLOW` names files with a function too complex to follow completely.
 
-Limits: a flow is followed inside one function and one step into a function of the same file, not
-across files or through attributes of an object.
+Flows through functions of the same file are followed into up to four functions, also methods whose
+class is evident, and back out through what a function returns. They count as SVD-002.
 
-Measured on 42 published PyPI and npm packages (14,000 files, 1,600 kLOC; full scans, triaged by
-hand): no SVD-001. Of 31 SVD-002 results from the code rules, 22 were real or worth changing (71%).
-Those with a data flow did worse: 4 of 11, with all 4 open redirects wrong. Another 30 results were
-fixed `SECRET_KEY` values in the example applications of one package. Results of the secret scanner
-alone are not counted. No SVD-001 on released code says little about the precision of BLOCK on new
-code. On two sets of snippets that the rules had not seen before, 5 of 50 and then 2 of 46 safe ones
-were blocked; these cases are fixed, and the sets are now regression tests.
+Limits: a flow is not followed across files, through attributes of an object, into a function that a
+thread or a task queue calls, when a whole request model is handed over, or when one local function
+passes the result of another to a sink.
+
+**Held-out evaluation of traced flows.** Three sets that the authors of the rules did not see, scored
+by someone else. SVD-001 is the BLOCK tier; brackets are 95 % Wilson intervals, in percent.
+
+| Set | SVD-001 precision | SVD-001 recall | Recall at SVD-001 or SVD-002 |
+| :- | :- | :- | :- |
+| Realistic service code | 27/27 [87.5-100] | 27/36 [58.9-86.2] | 54/63 [75.0-92.3] |
+| CodeQL test cases | 17/17 [81.6-100] | 17/44 [25.7-53.4] | 39/104 [28.8-47.1] |
+| OWASP Benchmark for Python | 15/26 [38.9-74.5] | 15/42 [23.0-50.8] | 46/152 [23.5-38.0] |
+| All | 59/70 [74.0-91.0] | 59/122 [39.7-57.1] | 139/319 [38.2-49.1] |
+
+The sets are of different kinds, so the last row depends on their sizes. The rules have changed since:
+the figures describe the version that was evaluated.
+
+Parameters of library functions are not sources: Caliper cannot tell which callers pass untrusted
+data. On fixes of published CVEs in JavaScript and TypeScript packages, only 6 of 120 vulnerable files
+were flagged. A clean result says little about a library.
+
+**Own measurements.** On 42 published PyPI and npm packages (14,000 files, 1,600 kLOC; full scans,
+triaged by hand) there was no SVD-001. Of 31 SVD-002 results from the code rules, 22 were real or
+worth changing (71%). Those with a data flow did worse: 4 of 11, with all 4 open redirects wrong;
+these are warnings now. Another 30 results were fixed `SECRET_KEY` values in the example
+applications of one package. Results of the secret scanner alone are not counted. No SVD-001 on
+released code says little about its precision on new code. On two sets of snippets that the rules
+had not seen before, 5 of 50 and then 2 of 46 safe ones were reported as SVD-001; these cases are
+fixed, and the sets are now regression tests. Flows through local functions and further sinks came
+later. On 43 of the packages they added one SVD-002, the name of an upload whose extension is checked
+against a list, and removed a false one. On a set of our own that these rules had
+not seen, 17 of 18 vulnerable and 4 of 34 safe snippets were reported as SVD-002.
 
 Verifiable secrets are searched in every file: excluded, binary and very large ones too, in any
 Unicode encoding, in file names, and in literals split inside the token. A verified provider

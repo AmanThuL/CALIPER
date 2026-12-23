@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 from urllib.parse import quote
 
@@ -35,11 +35,19 @@ _BAND_LEVELS = {
     "info": "note",
 }
 # GitHub derives the displayed security severity of a rule from this number.
-_SECURITY_SEVERITY = {"PHR-001": "9.8", "SVD-001": "9.5", "SVD-002": "7.5", "SVD-003": "5.0"}
+_SECURITY_SEVERITY = {
+    "PHR-001": "9.8",
+    "SVD-005": "9.8",
+    "SVD-001": "9.5",
+    "SVD-002": "7.5",
+    "SVD-003": "5.0",
+}
 _CWE = re.compile(r"CWE-(\d{1,5})", re.IGNORECASE)
 _CAUSE_RULES = {"ENGINE_FAILURE": "ENG-001", "REGISTRY_UNAVAILABLE": "PHR-002"}
 # Band a rule has when the report itself does not show it.
-_DEFAULT_BANDS = {"PHR-001": "BLOCK", "SVD-001": "BLOCK", "TIR-001": "BLOCK", "ARCH-001": "BLOCK"}
+_DEFAULT_BANDS: dict[str, str] = dict.fromkeys(
+    ("PHR-001", "SVD-001", "SVD-005", "TIR-001", "ARCH-001"), "BLOCK"
+)
 
 
 def _plain(text: str) -> str:
@@ -58,12 +66,19 @@ def _cwes(finding: Finding) -> list[str]:
     return [f"CWE-{n}" for n in sorted(found)]
 
 
-def _rule(rule_id: str, findings: Iterable[Finding]) -> dict[str, Any]:
+def _level(finding: Finding, unenforced: Collection[str]) -> str:
+    """A BLOCK that is not enforced counts as REVIEW, and code scanning may act on ``error``."""
+    if finding.severity is Severity.BLOCK and finding.rule_id in unenforced:
+        return _LEVELS[Severity.REVIEW]
+    return _LEVELS[finding.severity]
+
+
+def _rule(rule_id: str, findings: Iterable[Finding], unenforced: Collection[str]) -> dict[str, Any]:
     spec = RULE_CATALOG.get(rule_id)
     info = recipe(rule_id)
-    severities = [f.severity for f in findings]
-    if severities:
-        level = _LEVELS[min(severities, key=lambda s: s.rank)]
+    worst = min(findings, key=lambda f: f.severity.rank, default=None)
+    if worst is not None:
+        level = _level(worst, unenforced)
     else:
         level = _BAND_LEVELS[_DEFAULT_BANDS.get(rule_id, "INCOMPLETE")]
     tags = {info.category}
@@ -110,7 +125,7 @@ def _location(finding: Finding) -> dict[str, Any]:
     return location
 
 
-def _result(finding: Finding, rule_index: int) -> dict[str, Any]:
+def _result(finding: Finding, rule_index: int, unenforced: Collection[str]) -> dict[str, Any]:
     properties: dict[str, Any] = {
         "code": finding.code,
         "severity": finding.severity.value,
@@ -123,13 +138,15 @@ def _result(finding: Finding, rule_index: int) -> dict[str, Any]:
         ("cwe", _cwes(finding)),
     )
     properties.update({k: v for k, v in optional if v not in (None, "", [])})
+    if finding.severity is Severity.BLOCK:
+        properties["enforced"] = finding.rule_id not in unenforced
     message = finding.message
     if finding.remediation:
         message = f"{message.rstrip('.')}. {finding.remediation}"
     return {
         "ruleId": finding.rule_id,
         "ruleIndex": rule_index,
-        "level": _LEVELS[finding.severity],
+        "level": _level(finding, unenforced),
         "message": {"text": _plain(message)},
         "locations": [_location(finding)],
         "partialFingerprints": {FINGERPRINT_KEY: finding.fingerprint},
@@ -153,6 +170,7 @@ def to_sarif(report: Report) -> dict[str, Any]:
         by_rule.setdefault(finding.rule_id, []).append(finding)
     rule_ids = sorted(by_rule)
     index = {rule_id: n for n, rule_id in enumerate(rule_ids)}
+    unenforced = report.enforcement.unenforced_rules
     cause_ids = sorted({_CAUSE_RULES.get(c.code, "ENG-001") for c in report.incomplete})
 
     notifications = [_notification(c) for c in report.incomplete]
@@ -168,7 +186,7 @@ def to_sarif(report: Report) -> dict[str, Any]:
     driver: dict[str, Any] = {
         "name": "Caliper",
         "version": report.tool_version,
-        "rules": [_rule(rule_id, by_rule[rule_id]) for rule_id in rule_ids],
+        "rules": [_rule(rule_id, by_rule[rule_id], unenforced) for rule_id in rule_ids],
     }
     if cause_ids:
         driver["notifications"] = [
@@ -185,7 +203,7 @@ def to_sarif(report: Report) -> dict[str, Any]:
                 "toolExecutionNotifications": notifications,
             }
         ],
-        "results": [_result(f, index[f.rule_id]) for f in report.findings],
+        "results": [_result(f, index[f.rule_id], unenforced) for f in report.findings],
         "columnKind": "unicodeCodePoints",
         "properties": {
             "schemaVersion": report.schema_version,

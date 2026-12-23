@@ -12,7 +12,7 @@ shadow mode until you have measured it on your own repository (`docs/OPERATIONS.
 It checks, for Python and TypeScript/JavaScript:
 
 - invented packages and, for Python, APIs that do not exist
-- injection flows and verifiable secrets
+- verifiable secrets, which block, and injection flows, which ask for review
 - tampered tests: forced oracles, removed or weakened assertions, added skips
 - new import cycles and violations of declared layers
 - clones, high cognitive complexity, God Modules, dead code, type escape hatches
@@ -120,7 +120,10 @@ args = ["mcp"]
 
 - **Uncalibrated.** Every threshold, weight and list is a starting heuristic. The accuracy targets
   of the design (BLOCK precision at least 90 %, at most 0.5 false blocks per 100 PRs) have not
-  been measured.
+  been measured on pull requests.
+- **Injection flows** were right in 59 of 70 cases on code the rules had not seen, and found 59 of
+  122 flaws. That is why SVD-001 is not enforced, and why a pass does not show that code is free of
+  vulnerabilities (`docs/METRICS.md`).
 - **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all files.
 - **API hallucination** is checked for Python only, against the standard library and libraries
   installed in the project's environment.

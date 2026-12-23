@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import struct
 from datetime import UTC, datetime
 
 import pytest
@@ -49,6 +51,20 @@ def test_damaged_missing_or_foreign_files_count_as_absent(tmp_path) -> None:
     path.write_bytes(path.read_bytes()[:-1])
     assert load_filter(path, "pypi") is None
     assert [p.name for p in tmp_path.iterdir()] == ["pypi.bloom"]
+
+
+def test_a_header_that_is_nested_too_deeply_is_damage(tmp_path) -> None:
+    header = b"[" * 200_000
+    body = b"CALBLOOM" + struct.pack("<I", len(header)) + header
+    path = tmp_path / "pypi.bloom"
+    path.write_bytes(body + hashlib.sha256(body).digest())
+    assert load_filter(path, "pypi") is None
+
+
+def test_completeness_is_kept_and_not_assumed() -> None:
+    assert not BloomFilter.from_bytes(build({"a"}).to_bytes()).complete
+    whole = BloomFilter.build(["a"], ecosystem="pypi", snapshot=SNAPSHOT, complete=True)
+    assert BloomFilter.from_bytes(whole.to_bytes()).complete
 
 
 def test_naive_snapshot_is_refused() -> None:

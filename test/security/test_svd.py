@@ -159,6 +159,27 @@ def test_a_weakened_guard_is_new(pull_request, svd):
     assert found(svd(ctx)) == [("SVD-001", "web.py", "guarded")]
 
 
+@pytest.mark.parametrize("returns", ["'ls'", "'x' if name else 'y'"])
+def test_a_local_function_that_starts_to_return_request_data_is_a_change(
+    pull_request, svd, returns
+):
+    """The changed line is on the path of the value, though not where it ends."""
+    helper = "\n\ndef command(name):\n    return {}\n"
+    handler = '\n\n@app.route("/run")\ndef run():\n    os.system(command(request.args["name"]))\n'
+    ctx = pull_request(
+        {"web.py": HEADER + helper.format(returns) + handler},
+        {"web.py": HEADER + helper.format("'ls ' + name") + handler},
+    )
+    assert found(svd(ctx)) == [("SVD-002", "web.py", "run")]
+
+
+def test_an_open_redirect_is_only_a_warning(tree, svd):
+    source = HEADER + '\n@app.route("/go")\ndef go():\n    return redirect(request.args["to"])\n'
+    source = source.replace("import Flask", "import redirect, Flask")
+    result = svd(tree({"web.py": source}))
+    assert [(f.rule_id, f.value) for f in result.findings] == [("SVD-003", "CWE-601")]
+
+
 # -- files that were not analysed --------------------------------------------
 
 # Valid TypeScript that the core and the tree-sitter grammar cannot read.
@@ -230,7 +251,7 @@ def test_a_changed_secret_value_is_new(pull_request, svd, fake):
     old, new = fake.checksummed("ghp", 1), fake.checksummed("ghp", 2)
     ctx = pull_request({"deploy.sh": f"TOKEN={old}\n"}, {"deploy.sh": f"TOKEN={new}\n"})
     result = svd(ctx)
-    assert [(f.rule_id, f.path) for f in result.findings] == [("SVD-001", "deploy.sh")]
+    assert [(f.rule_id, f.path) for f in result.findings] == [("SVD-005", "deploy.sh")]
 
 
 def test_secret_values_never_reach_the_output(pull_request, svd, fake):
@@ -238,7 +259,7 @@ def test_secret_values_never_reach_the_output(pull_request, svd, fake):
     password = fake.random(28, seed=9)
     source = f'TOKEN = "{token}"\nDB_PASSWORD = "{password}"\n'
     result = svd(pull_request({}, {"settings.py": source}))
-    assert sorted(f.rule_id for f in result.findings) == ["SVD-001", "SVD-002"]
+    assert sorted(f.rule_id for f in result.findings) == ["SVD-002", "SVD-005"]
     dumped = json.dumps(result.model_dump(mode="json"))
     assert token not in dumped and password not in dumped
 
@@ -264,13 +285,13 @@ def test_test_code_is_capped_below_block(tree, svd, fake):
 
 def test_a_live_token_in_test_code_still_blocks(tree, svd, fake):
     ctx = tree({"tests/test_api.py": f'TOKEN = "{fake.checksummed("ghp")}"\n'})
-    assert [f.rule_id for f in svd(ctx).findings] == ["SVD-001"]
+    assert [f.rule_id for f in svd(ctx).findings] == ["SVD-005"]
 
 
 def test_two_engines_on_one_line_give_one_finding(tree, svd, fake):
     ctx = tree({"a.py": f'JWT_SECRET = "{fake.checksummed("ghp")}"\n'})
     (finding,) = svd(ctx).findings
-    assert finding.rule_id == "SVD-001"
+    assert finding.rule_id == "SVD-005"
     assert finding.evidence["engines"] == ["secrets", "semgrep"]
 
 

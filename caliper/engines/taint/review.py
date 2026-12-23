@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node
 
@@ -13,17 +13,22 @@ from caliper.engines.taint.flows import Flow, Program, Span, Statement, Verdict
 from caliper.engines.taint.rules import (
     ARGUMENT,
     PARAMETER,
+    RESULT,
     Rule,
     argument_rules,
     followed,
     parameter_rules,
+    result_rules,
     sink_names,
 )
-from caliper.engines.taint.scope import parameters
+from caliper.engines.taint.scope import Parameter
+from caliper.engines.taint.summary import matched
 
 # The engine reports one flow per sink. Each round hides the ones that were judged, so that
 # another value that reaches the same sink comes to light.
 _MAX_ROUNDS = 5
+# How many functions a value is followed through after the first.
+_MAX_CALLS = 3
 
 Lines = tuple[int, int]
 
@@ -81,6 +86,8 @@ class Review:
         self._grammars = grammars
         self._execute = execute
         self._programs = self._parsed(contents)
+        self._giving: dict[str, frozenset[str]] = {}
+        """Functions of each file that return request data of their own accord."""
 
     def _parsed(self, contents: Mapping[str, bytes]) -> dict[str, Program]:
         return {path: Program(self._grammars[path], data) for path, data in contents.items()}
@@ -110,9 +117,11 @@ class Review:
             traced = [r for r in followed(chosen) if language in r.languages]
             if not any(r.prefilter and r.prefilter.search(content) for r in traced):
                 continue
-            called = self._programs[path].helpers(sink_names(chosen, language))
-            if called:
-                helpers[path] = called
+            taking, giving = self._programs[path].helpers(sink_names(chosen, language))
+            if taking:
+                helpers[path] = taking
+            if giving:
+                self._giving[path] = giving
         return argument_rules(chosen, helpers)
 
     def _pattern(self, match: Match) -> Reviewed | None:
@@ -157,27 +166,52 @@ class Review:
     # -- flows through a function of the same file ---------------------------
 
     def _through_helpers(self, handed: list[Match], rules: Sequence[Rule]) -> list[Reviewed]:
-        calls = [(m, called) for m in handed if (called := self._parameter(m)) is not None]
-        if not calls:
+        calls = [call for m in handed for call in self._received(m)]
+        entered = frozenset(c.match.path for c in calls)
+        giving = {path: set(names) for path, names in self._giving.items()}
+        for call in calls:
+            returned = self._programs[call.match.path].summaries("").returned(call.function)
+            if call.parameter.name in returned.keywords:
+                giving.setdefault(call.match.path, set()).add(call.name)
+        if not entered and not giving:
             return []
-        files = {m.path: self._contents[m.path] for m, _ in calls}
-        fired = {m.rule.languages for m, _ in calls}
-        inside = parameter_rules(tuple(r for r in rules if r.languages in fired))
-        reaching: dict[tuple[str, int], list[Reviewed]] = {}
-        for result in self._settled(self._execute(files, inside)):
-            node = self._programs[result.match.path].node(result.match.source or (0, 0))
+        chosen = tuple(rules)
+        derived = [replace(r, paths=entered) for r in parameter_rules(chosen)]
+        derived += result_rules(chosen, {p: frozenset(n) for p, n in giving.items()})
+        files = {path: self._contents[path] for path in sorted(entered | giving.keys())}
+        settled = self._settled(self._execute(files, derived))
+        inside = [r for r in settled if r.match.rule.id.endswith(PARAMETER)]
+        results = [r for r in settled if r.match.rule.id.endswith(RESULT)]
+        return self._inside(inside, calls, rules) + self._results(results, calls, rules)
+
+    def _inside(
+        self, settled: list[Reviewed], calls: list[_Handed], rules: Sequence[Rule]
+    ) -> list[Reviewed]:
+        """Request data that a function takes to a sink."""
+        reaching: dict[Place, list[Reviewed]] = {}
+        for result in settled:
+            program = self._programs[result.match.path]
+            node = program.node(result.match.source or (0, 0))
+            if node.type == "object_pattern" and result.match.via:
+                node = program.node(result.match.via[0])  # the name it was unpacked to
             reaching.setdefault((result.match.path, node.start_byte), []).append(result)
         originals = {r.id: r for r in rules}
-        found = []
-        for match, (name, parameter) in calls:
-            for result in reaching.get((match.path, parameter.start_byte), ()):
+        found: dict[tuple[object, ...], Reviewed] = {}
+        for call in calls:
+            match, program = call.match, self._programs[call.match.path]
+            for result, direct in self._ends(call, reaching):
                 rule = originals[result.match.rule.id.removesuffix(PARAMETER)]
                 flow = _flow(match, self._contents[match.path], rule.kind)
-                if self._programs[match.path].judge_call(flow).verdict is Verdict.REFUTED:
+                if program.judge_call(flow).verdict is Verdict.REFUTED:
                     continue
                 inner = result.match
-                if self._programs[match.path].is_stored_upload(flow.source, inner.sink or (0, 0)):
+                if program.is_stored_upload(flow.source, inner.sink or (0, 0)):
                     continue
+                if direct and (keys := program.entries(flow, call.argument)):
+                    inward = _flow(inner, self._contents[match.path])
+                    entry = _entry(call.parameter)
+                    if entry not in keys if entry else not program.takes_entry(inward, keys):
+                        continue
                 whole = Match(
                     path=match.path,
                     rule=rule,
@@ -188,49 +222,130 @@ class Review:
                     sink=inner.sink,
                     steps=(*match.steps, *inner.steps),
                 )
-                note = f"the value passes through the function {name}"
-                found.append(Reviewed(whole, certain=False, note=note))
+                note = f"the value passes through the function {call.name}"
+                found.setdefault(whole.key, Reviewed(whole, certain=False, note=note))
+        return list(found.values())
+
+    def _ends(
+        self, call: _Handed, reaching: Mapping[Place, list[Reviewed]]
+    ) -> Iterator[tuple[Reviewed, bool]]:
+        """Flows from the receiving parameter, also through further functions, and whether they
+        start in the called function itself."""
+        path = call.match.path
+        program = self._programs[path]
+        start = _place(path, call.parameter)
+        for result in reaching.get(start, ()):
+            yield result, True
+        seen = {start}
+        pending = [(call.function, call.parameter, True)]
+        for _ in range(_MAX_CALLS):
+            following = []
+            for function, parameter, unchanged in pending:
+                for own, target, receiving, same in program.summaries("").handed_on(function):
+                    place = _place(path, receiving)
+                    if _place(path, own) != _place(path, parameter) or place in seen:
+                        continue
+                    seen.add(place)
+                    following.append((target, receiving, unchanged and same))
+                    for result in reaching.get(place, ()):
+                        # What another function put in front of a URL is not on the trace.
+                        if result.match.rule.kind != "url" or (unchanged and same):
+                            yield result, False
+            pending = following
+
+    def _results(
+        self, settled: list[Reviewed], calls: list[_Handed], rules: Sequence[Rule]
+    ) -> list[Reviewed]:
+        """Request data that a function gives back."""
+        originals = {r.id: r for r in rules}
+        found = []
+        for result in settled:
+            match, program = result.match, self._programs[result.match.path]
+            rule = originals[match.rule.id.removesuffix(RESULT)]
+            source = t.inner(program.node(match.source or (0, 0)))
+            function = program.summaries(rule.kind).called(source)
+            if function is None:
+                continue
+            entry = program.entry_used(_flow(match, self._contents[match.path]))
+            returned = program.summaries(rule.kind).returned(function, entry)
+            if not returned.request and not any(
+                c.match.path == match.path
+                and t.same(c.call, source)
+                and c.parameter.name in returned.keywords
+                # Of an upload, the path is what the middleware chose.
+                and not (rule.kind == "path" and program.is_upload(c.match.source or (0, 0)))
+                and program.judge_call(
+                    _flow(c.match, self._contents[match.path], rule.kind)
+                ).verdict
+                is not Verdict.REFUTED
+                for c in calls
+            ):
+                continue
+            note = f"the value comes from the function {t.call_name(source)}"
+            # A change to what the function returns is a change to the flow.
+            inside = [
+                (r.start_point[0] + 1, r.end_point[0] + 1)
+                for r in sorted(t.results(function), key=lambda r: r.start_byte)
+            ]
+            whole = replace(match, rule=rule, steps=(*match.steps[:1], *inside, *match.steps[1:]))
+            found.append(Reviewed(whole, certain=False, note=note))
         return found
 
-    def _parameter(self, match: Match) -> tuple[str, Node] | None:
-        """Name of the called function and its parameter that receives the value."""
+    def _received(self, match: Match) -> list[_Handed]:
+        """The parameters of a local function that receive the value of a call."""
         if match.sink is None or "$CALLEE" not in match.names:
-            return None
+            return []
         program = self._programs[match.path]
         name = program.excerpt(match.names["$CALLEE"])
-        argument = program.node(match.sink)
-        for call in t.ancestors(argument):
-            called = t.path_of(t.callee(call)) if call.type in t.CALLS else None
-            if called is None or called[-1] != name:
-                continue
-            given = t.arguments(call)
-            index = next(
-                (
-                    i
-                    for i, a in enumerate(given)
-                    if a.start_byte <= argument.start_byte < a.end_byte
-                ),
-                None,
-            )
-            if index is None or any("splat" in a.type or "spread" in a.type for a in given[:index]):
-                return None
-            keyword = (
-                t.text(t.field(given[index], "name")) if "keyword" in given[index].type else ""
-            )
-            function = _local_function(program, name, call, of_object=len(called) > 1)
-            if function is None:
-                return None
-            accepted = [p for p in parameters(function) if p.name not in ("self", "cls")]
-            if keyword:
-                chosen = [p for p in accepted if p.name == keyword]
-            else:
-                chosen = accepted[index : index + 1]
-            if not chosen:
-                return None
-            node = chosen[0].node
-            named = next((n for n in t.walk(node) if t.text(n) == chosen[0].name), node)
-            return name, named
-        return None
+        if (found := program.call_of(match.sink, name)) is None:
+            return []
+        call, given = found
+        if (function := program.summaries("").called(call)) is None:
+            return []
+        return [
+            _Handed(match, name, call, given, function, parameter)
+            for argument, slot in matched(call, function)
+            if t.same(argument, given)
+            for parameter in slot
+        ]
+
+
+Place = tuple[str, int]
+
+
+def _place(path: str, parameter: Parameter) -> Place:
+    """Where the name of a parameter is written."""
+    names = (n for n in t.walk(parameter.node) if t.text(n) == parameter.name)
+    return path, next(names, parameter.node).start_byte
+
+
+def _entry(parameter: Parameter) -> str:
+    """``src`` for the parameter ``source`` of ``({ src: source }) => ...``."""
+    for node in t.walk(parameter.node):
+        if t.text(node) != parameter.name or node.type not in _UNPACKED:
+            continue
+        holder = node.parent
+        if holder is not None and holder.type == "object_assignment_pattern":
+            holder = holder.parent
+        if holder is not None and holder.type == "pair_pattern":
+            return t.text(t.field(holder, "key"))
+        return parameter.name if holder is not None and holder.type == "object_pattern" else ""
+    return ""
+
+
+_UNPACKED = frozenset({"identifier", "shorthand_property_identifier_pattern"})
+
+
+@dataclass(frozen=True)
+class _Handed:
+    """Request data in an argument of a call to a function of the same file."""
+
+    match: Match
+    name: str
+    call: Node
+    argument: Node
+    function: Node
+    parameter: Parameter
 
 
 def _flow(match: Match, content: bytes, kind: str | None = None) -> Flow:
@@ -238,21 +353,5 @@ def _flow(match: Match, content: bytes, kind: str | None = None) -> Flow:
     names = {k: content[a:b].decode("utf-8", "replace") for k, (a, b) in match.names.items()}
     return Flow(match.source, match.via, match.sink, kind or match.rule.kind, names)
 
-
-def _local_function(program: Program, name: str, call: Node, *, of_object: bool) -> Node | None:
-    """The definition a call by name or on ``self`` leads to, if this file has exactly one."""
-    found = []
-    for function in program.scope.functions():
-        if t.name_of(function) != name:
-            continue
-        owner = next((a for a in t.ancestors(function) if a.type in _SCOPES), None)
-        in_class = owner is not None and owner.type in _CLASSES
-        if in_class is of_object and (not in_class or owner in list(t.ancestors(call))):
-            found.append(function)
-    return found[0] if len(found) == 1 else None
-
-
-_CLASSES = frozenset({"class_definition", "class_declaration", "class"})
-_SCOPES = _CLASSES | t.FUNCTIONS
 
 __all__ = ["Execute", "Match", "Review", "Reviewed"]

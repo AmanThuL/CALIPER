@@ -163,7 +163,7 @@ current version is a beta, `1.0.0b1`. Its thresholds and scoring coefficients ar
 
 | Rules | Precision | Recall | Alert budget |
 | :- | :- | :- | :- |
-| BLOCK (PHR-001, SVD-001, TIR-001, ARCH-001) | >= 90 %, PHR-001 >= 99 % | >= 75 % of the high-confidence subset | <= 0.5 false blocks per 100 PRs |
+| BLOCK (PHR-001, SVD-001, SVD-005, TIR-001, ARCH-001) | >= 90 %, PHR-001 >= 99 % | >= 75 % of the high-confidence subset | <= 0.5 false blocks per 100 PRs |
 | REVIEW | >= 50 % judged actionable | >= 80 % | <= 5 unactionable escalations per 100 PRs |
 
 - The false-block budget is measured on at least 600 shadow-evaluated pull requests with every
@@ -172,7 +172,8 @@ current version is a beta, `1.0.0b1`. Its thresholds and scoring coefficients ar
 - BLOCK recall comes from labelled corpora (package-hallucination datasets, BaxBench, CASTLE,
   Reward Hacking Benchmark), because defects of this kind are too rare in live traffic.
 - A rule that misses its BLOCK target ships with `enforced: false`; a REVIEW rule that misses its
-  target ships as `warning`. Neither holds back the release.
+  target ships as `warning`. Neither holds back the release. SVD-001 ships unenforced for this
+  reason.
 
 `1.0.0` is unlocked by the final-stage criteria above.
 

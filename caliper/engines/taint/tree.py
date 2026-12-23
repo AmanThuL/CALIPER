@@ -23,6 +23,7 @@ FUNCTIONS = frozenset(
         "method_definition",
     }
 )
+CLASSES = frozenset({"class_definition", "class_declaration", "class"})
 BLOCKS = frozenset({"module", "block", "program", "statement_block", "switch_case"})
 STRINGS = frozenset({"string", "concatenated_string", "template_string"})
 CALLS = frozenset({"call", "call_expression", "new_expression"})
@@ -313,23 +314,23 @@ def discarding_call(node: Node) -> Node | None:
         if name is None:
             return None
         given = arguments(parent)
-        if any(_converts(a) for a in given):
+        if any(converts(a) for a in given):
             return parent
-        mapped = name[1] in ("map", "flatMap") and given and _uses_parameter(given[0])
+        mapped = name[1] in ("map", "flatMap") and given and uses_parameter(given[0])
         if name[1] not in KEEPING and not mapped:
             return parent
         node = parent
     return None
 
 
-def _converts(argument: Node) -> bool:
+def converts(argument: Node) -> bool:
     """``args.get("page", type=int)``"""
     if argument.type != "keyword_argument" or text(field(argument, "name")) != "type":
         return False
     return text(field(argument, "value")) in ("int", "float", "bool", "UUID", "uuid.UUID")
 
 
-def _uses_parameter(function: Node) -> bool:
+def uses_parameter(function: Node) -> bool:
     body = field(function, "body")
     listed = field(function, "parameter") or field(function, "parameters")
     if body is None or listed is None:
@@ -393,3 +394,23 @@ def name_of(function: Node) -> str:
     if found is None and parent is not None and parent.type == "variable_declarator":
         found = field(parent, "name")
     return text(found)
+
+
+def results(function: Node) -> list[Node]:
+    """The expressions a function returns."""
+    body = field(function, "body")
+    if body is None:
+        return []
+    if body.type not in BLOCKS:
+        return [body]
+    found = []
+    pending = [body]
+    while pending:
+        node = pending.pop()
+        if node.type in FUNCTIONS or node.type in CLASSES:
+            continue
+        if node.type == "return_statement":
+            found += named(node)[:1]
+            continue
+        pending.extend(node.children)
+    return sorted(found, key=lambda n: n.start_byte)

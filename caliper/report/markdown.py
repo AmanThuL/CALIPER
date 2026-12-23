@@ -14,11 +14,14 @@ from caliper.report.common import (
     clip,
     counts_line,
     excluded_line,
+    gating_groups,
     headline,
     location,
     next_step,
     one_line,
     short_ref,
+    unenforced_line,
+    unverified_packages,
     visible,
 )
 from caliper.report.remediation import recipe
@@ -39,6 +42,7 @@ _AUTOLINKS = (
 )
 _RESERVE = 400
 _MAX_CAUSES = 20
+_MAX_UNVERIFIED = 10
 
 
 def escape(text: str, limit: int = 500) -> str:
@@ -100,16 +104,15 @@ def _header(report: Report) -> str:
     text = f"{COMMENT_MARKER}\n## Caliper verdict: {headline(report)}\n\n"
     text += f"**{counts_line(report)}** in {coverage.analysed_files} analysed file(s)"
     text += f" · enforcement: {mode}\n\n"
-    effective = report.enforcement.effective_verdict
-    if effective is not report.verdict:
-        text += f"Counted as **{effective.value}**: the blocking rules that fired are not "
-        text += "enforced yet.\n\n"
+    if explained := unenforced_line(report):
+        text += f"**Not enforced:** {explained}\n\n"
     text += f"### What to do\n\n{next_step(report, code)}\n\n"
     for trigger in report.triggers:
         if trigger.band is Verdict.INCOMPLETE:
             continue
         times = f" ({trigger.count}x)" if trigger.count > 1 else ""
-        text += f"- **{trigger.rule_id}**{times}: {recipe(trigger.rule_id).summary}\n"
+        soft = "" if trigger.enforced else " (would block, not enforced)"
+        text += f"- **{trigger.rule_id}**{times}{soft}: {recipe(trigger.rule_id).summary}\n"
     if report.triggers:
         text += "\n"
     if report.incomplete:
@@ -122,6 +125,14 @@ def _header(report: Report) -> str:
         text += "\n"
     if excluded := excluded_line(report, lambda path: code(path, 200)):
         text += f"**Changed but not analysed (excluded):** {excluded}\n\n"
+    if gaps := unverified_packages(report):
+        text += "**Packages and APIs that were not verified:**\n\n"
+        for note in gaps[:_MAX_UNVERIFIED]:
+            where = f"{code(note.path, 200)}: " if note.path else ""
+            text += f"- {where}{escape(note.message, 300)}\n"
+        if len(gaps) > _MAX_UNVERIFIED:
+            text += f"- and {len(gaps) - _MAX_UNVERIFIED} more\n"
+        text += "\n"
     return text
 
 
@@ -222,8 +233,8 @@ def render_markdown(
     header, footer = _header(report), _footer(report)
     budget = _Budget(limit - len(header) - len(footer) - _RESERVE)
     omitted = 0
-    for title, severity in (("Blocking", Severity.BLOCK), ("Needs review", Severity.REVIEW)):
-        entries = [_entry(f) for f in by_severity(report.findings, severity)]
+    for title, found in gating_groups(report):
+        entries = [_entry(f) for f in found]
         omitted += budget.add_list(f"### {title}\n\n", entries, "\n")
     budget.add(_routing(report, codeowners))
     others = by_severity(report.findings, Severity.WARNING, Severity.INFO)

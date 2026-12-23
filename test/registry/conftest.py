@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -74,7 +75,9 @@ def registry() -> FakeRegistry:
     return FakeRegistry()
 
 
-def configure(ctx: AnalysisContext, cache_dir: Path, **registry_policy: object) -> AnalysisContext:
+def configure(
+    ctx: AnalysisContext, cache_dir: Path | str, **registry_policy: object
+) -> AnalysisContext:
     current = ctx.policy.registry
     settings = type(current).model_validate(
         {**current.model_dump(), "cache_dir": str(cache_dir), **registry_policy}
@@ -95,6 +98,8 @@ Analyse = Callable[..., MetricResult]
 def analyse(make_repo, registry: FakeRegistry, tmp_path: Path) -> Analyse:
     """``analyse(base_files, head_files, **registry_policy)``: PHR of that change."""
 
+    number = itertools.count()
+
     def run(
         base: Mapping[str, str],
         head: Mapping[str, str | None],
@@ -102,10 +107,10 @@ def analyse(make_repo, registry: FakeRegistry, tmp_path: Path) -> Analyse:
         profile: LatencyProfile = "gate",
         **registry_policy: object,
     ) -> MetricResult:
-        repo = make_repo({"README.md": "base\n", **base}, name=f"repo{len(registry.requested)}")
+        repo = make_repo({"README.md": "base\n", **base}, name=f"repo{next(number)}")
         repo.commit(head, "feat: change")
         ctx = build_pr_context(repo.path, base="HEAD~1", head="HEAD", profile=profile)
-        configure(ctx, tmp_path / "cache", **registry_policy)
+        configure(ctx, **{"cache_dir": tmp_path / "cache", **registry_policy})
         return METRIC.compute(ctx, hub_for(ctx, registry))
 
     return run

@@ -14,6 +14,7 @@ from caliper.engines.taint import text
 from caliper.engines.taint import tree as t
 from caliper.engines.taint.guards import Guards, Strength, Subject, cleaned
 from caliper.engines.taint.scope import Scope, parameters
+from caliper.engines.taint.summary import Summaries
 from caliper.graph import syntax
 
 Span = tuple[int, int]
@@ -60,10 +61,12 @@ _MOCKS = re.compile(r"(?:^|\.)(?:mock|mocker|responses|requests_mock|respx\w*|ht
 _CLOSED_CONVERTER = r"<\s*(?:int|float|uuid|any)\s*(?:\([^)]*\))?\s*:\s*{}\s*>"
 _OPEN_CONVERTER = r"<\s*(?:(?!int|float|uuid|any)\w+\s*(?:\([^)]*\))?\s*:\s*)?{}\s*>|\{{{}\b"
 _DATABASE = re.compile(
-    r"(?i)^(?:c|.*(?:cur|cursor|conn|connection|db|database|sql|sqlite\w*|knex|sequelize|prisma"
+    r"(?i)^(?:c|con|.*(?:cur|cursor|conn|connection|db|database|sql|sqlite\w*|knex|sequelize|prisma"
     r"|dbh|mysql|pg|postgres|queryrunner|datasource|tx|trx|transaction)(?:\(\))?)$"
 )
 _STATEMENT_METHODS = re.compile(r"^(?:execute\w*|query|raw|\$\w+Unsafe|unsafe|read_sql\w*)$")
+# Names that say less: a worker pool executes jobs, but only a database has a query as text.
+_QUERIED = re.compile(r"(?:^|_)(?:pool|client)$|Pool$")
 _ALWAYS_HTML = re.compile(r"(?:Markup|mark_safe|format_html|HTMLResponse|innerHTML|HTML)$")
 _UPLOADS = re.compile(r"(?:^|\.)req(?:uest)?\.files?$")
 _STORED = frozenset({"path", "tempFilePath", "destination", "size", "buffer"})
@@ -102,6 +105,15 @@ class Program:
     def _guards(self) -> Guards:
         return Guards(self.scope)
 
+    @cached_property
+    def _summaries(self) -> dict[str, Summaries]:
+        families = ("shell", "path")
+        return {f: Summaries(self.scope, self._guards, f) for f in families}
+
+    def summaries(self, kind: str) -> Summaries:
+        """What local functions do with values, for a kind of sink."""
+        return self._summaries["path" if kind == "path" else "shell"]
+
     def node(self, span: Span) -> Node:
         """The smallest node that covers a span."""
         found = self._root.descendant_for_byte_range(*span)
@@ -129,30 +141,104 @@ class Program:
         parts = text.pieces(built, self.scope, lambda _: False, lambda _: None)
         return Statement.NAMES if text.only_names(parts, constants.holds) else Statement.VALUES
 
-    def helpers(self, sinks: frozenset[str]) -> frozenset[str]:
-        """Functions that are called in this file and themselves call one of ``sinks``."""
-        inner = {t.name_of(f): f for f in self.scope.functions() if parameters(f)}
-        inner.pop("", None)
-        called = set()
-        for node in t.walk(self._root) if inner else ():
-            path = t.path_of(t.callee(node)) if node.type in t.CALLS else None
-            if path is not None and (len(path) == 1 or path[0] in ("self", "this")):
-                called.add(path[-1])
-        return frozenset(
-            name
-            for name in called & inner.keys()
-            if any(
-                t.call_name(node).rsplit(".", 1)[-1] in sinks
-                for node in t.walk(inner[name])
-                if node.type in t.CALLS
-            )
+    def helpers(self, sinks: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
+        """Functions of this file that can carry a value on, by the names they are called by.
+
+        First those that take a value to one of ``sinks``, by themselves or through others, or
+        give it back. Then those that return request data of their own accord.
+        """
+        summaries = self.summaries("")
+        if not summaries.by_name:
+            return frozenset(), frozenset()
+        called: dict[int, tuple[str, Node]] = {}
+        leading: set[int] = set()
+        callers: dict[int, set[int]] = {}
+        pending: list[tuple[Node, tuple[int, ...]]] = [(self._root, ())]
+        while pending:
+            node, around = pending.pop()
+            if node.type in t.FUNCTIONS:
+                around = (*around, node.id)
+            elif node.type in t.CALLS:
+                name = t.call_name(node).rsplit(".", 1)[-1]
+                if name in sinks:
+                    leading.update(around)
+                if name in summaries.by_name and (f := summaries.called(node)) is not None:
+                    called[f.id] = (name, f)
+                    callers.setdefault(f.id, set()).update(around)
+            pending.extend((child, around) for child in node.children)
+        returned = {i: summaries.returned(f) for i, (_, f) in called.items()}
+        waiting = list(leading)
+        while waiting:
+            new = callers.get(waiting.pop(), set()) - leading
+            leading |= new
+            waiting += new
+        taking = {n for i, (n, f) in called.items() if i in leading and parameters(f)}
+        taking |= {n for i, (n, _) in called.items() if returned[i].keywords}
+        giving = {n for i, (n, _) in called.items() if returned[i].request}
+        return frozenset(taking), frozenset(giving)
+
+    def call_of(self, sink: Span, name: str) -> tuple[Node, Node] | None:
+        """The call of a local function that has ``sink`` among its arguments, and that argument."""
+        argument = self.node(sink)
+        for call in t.ancestors(argument):
+            if call.type not in t.CALLS or t.call_name(call).rsplit(".", 1)[-1] != name:
+                continue
+            for given in t.arguments(call):
+                if _within(argument, given):
+                    return call, given
+        return None
+
+    def takes_entry(self, flow: Flow, keys: frozenset[str]) -> bool:
+        """Whether a flow from a parameter can start with one of the entries of an object."""
+        # The parameter itself can be the first name on the trace.
+        used = [u for u, region in _Trace(self, flow).steps() if region.type not in t.FUNCTIONS]
+        paths = [t.path_of(use) for use in used[0]] if used else []
+        return not paths or any(
+            path is None or len(path) < 2 or path[1].startswith("[") or path[1] in keys
+            for path in paths
         )
+
+    def entries(self, flow: Flow, argument: Node) -> frozenset[str]:
+        """Keys under which an object literal in ``argument`` holds the traced value."""
+        holder = t.inner(argument)
+        if holder.type not in ("dictionary", "object"):
+            return frozenset()
+        found = set()
+        for use in _Trace(self, flow).uses[-1]:
+            pair = next((n for n in (use, *t.ancestors(use)) if t.same(n.parent, holder)), None)
+            if pair is None or pair.type not in ("pair", *t.NAMES):
+                return frozenset()  # {...values}
+            key = t.field(pair, "key") if pair.type == "pair" else pair
+            found.add(t.literal(key) or t.text(key))
+        return frozenset(found)
 
     def is_stored_upload(self, source: Span, sink: Span) -> bool:
         """``remove(req.file)`` that uses ``file.path``, which the upload middleware chose."""
         path = t.path_of(self.node(sink))
-        uploaded = _UPLOADS.search(t.text(self.node(source))) is not None
-        return uploaded and path is not None and path[-1] in _STORED
+        return self.is_upload(source) and path is not None and path[-1] in _STORED
+
+    def entry_used(self, flow: Flow) -> str:
+        """The key or index of the source that the flow continues with, if it is evident."""
+        trace = _Trace(self, flow)
+        source = t.reach(trace.source)
+        if source.parent is not None and (owned := t.member(source.parent)) is not None:
+            return owned[1] if t.same(owned[0], source) else ""
+        if not trace.tokens:
+            return ""
+        token = trace.tokens[0]
+        target = _target_of(token)
+        if target is not None and target.type in ("pattern_list", "tuple_pattern", "array_pattern"):
+            names = [t.text(n) for n in t.named(target)]
+            return str(names.index(t.text(token))) if t.text(token) in names else ""
+        if target is not None and target.type == "object_pattern":
+            pair = token.parent
+            return t.text(t.field(pair, "key") if pair and pair.type == "pair_pattern" else token)
+        paths = [t.path_of(use) for use in trace.uses[1]]
+        keys = {path[1] if path and len(path) > 1 else "" for path in paths}
+        return keys.pop() if len(keys) == 1 else ""
+
+    def is_upload(self, source: Span) -> bool:
+        return _UPLOADS.search(t.text(self.node(source))) is not None
 
     # -- the trace -----------------------------------------------------------
 
@@ -176,6 +262,8 @@ class Program:
     def judge_call(self, flow: Flow) -> Judgement:
         """A flow that ends in the argument of a local function."""
         trace = _Trace(self, flow)
+        if flow.kind == "path" and self._is_segment(trace.source):
+            return _REFUTED
         checks = [self._origin, self._checked]
         if flow.kind in ("url", "redirect"):
             checks.append(self._sink)
@@ -183,6 +271,16 @@ class Program:
             if (found := check(trace)).verdict is Verdict.REFUTED:
                 return found
         return _PROVEN
+
+    def _is_segment(self, source: Node) -> bool:
+        """A route parameter that is one segment of the URL, so that it has no slash in it."""
+        parameter = self.scope.parameter(t.text(source), source)
+        if source.type not in t.NAMES or parameter is None:
+            return False
+        name = re.escape(parameter.name)
+        holding = [r for r in _routes(parameter.node) if re.search(rf"[<{{:]\s*{name}\b", r)]
+        whole = rf"<\s*path\s*:\s*{name}\s*>|\{{{name}\s*:\s*path\b"
+        return bool(holding) and not any(re.search(whole, r) for r in holding)
 
     def _origin(self, trace: _Trace) -> Judgement:
         """Whether a parameter of a request handler can hold arbitrary text."""
@@ -293,9 +391,9 @@ class Program:
             return _PROVEN
         names = trace.flow.names
         receiver, action = names.get("$DB", ""), names.get("$M", "")
-        if receiver and not (
-            _DATABASE.match(receiver.rsplit(".", 1)[-1]) and _STATEMENT_METHODS.match(action)
-        ):
+        last = receiver.rsplit(".", 1)[-1]
+        known = _DATABASE.match(last) and _STATEMENT_METHODS.match(action)
+        if receiver and not known and not (_QUERIED.search(last) and action == "query"):
             return _REFUTED
         return Judgement(Verdict.DOUBTFUL, _NO_SQL)
 
@@ -385,7 +483,7 @@ def _field_of(scope: Scope, model: str, name: str, depth: int = 0) -> Node | Non
 class _Trace:
     program: Program
     flow: Flow
-    _tokens: list[Node] = field(init=False)
+    tokens: list[Node] = field(init=False)
     source: Node = field(init=False)
     sink: Node = field(init=False)
 
@@ -394,12 +492,12 @@ class _Trace:
         self.sink = self.program.node(self.flow.sink)
         tokens = (self.program.node(span) for span in self.flow.via)
         # An unpacking assignment is on the trace twice, as a whole and by name.
-        self._tokens = [n for n in tokens if t.bound_names(n) or n.type in t.NAMES]
+        self.tokens = [n for n in tokens if t.bound_names(n) or n.type in t.NAMES]
 
     @cached_property
     def _regions(self) -> list[Node]:
         """For each token the expression that gives it its value, then the sink."""
-        return [*(_value_of(token) for token in self._tokens), self.sink]
+        return [*(_value_of(token) for token in self.tokens), self.sink]
 
     @cached_property
     def uses(self) -> list[list[Node]]:
@@ -411,7 +509,7 @@ class _Trace:
         else:
             # A parameter, or a value unpacked where it is declared.
             found = [_occurrences(first, t.text(t.inner(self.source)))]
-        for token, region in zip(self._tokens, self._regions[1:], strict=True):
+        for token, region in zip(self.tokens, self._regions[1:], strict=True):
             found.append(_occurrences(region, t.text(token)))
         return found
 
@@ -423,8 +521,8 @@ class _Trace:
         """(the value under its current name, its uses, the places they lead to)."""
         origin = t.reach(self.source)
         starts = [origin.start_byte if origin.type in t.NAMES else 0]
-        starts += [token.start_byte for token in self._tokens]
-        bare = [t.path_of(origin), *(t.path_of(token) for token in self._tokens)]
+        starts += [token.start_byte for token in self.tokens]
+        bare = [t.path_of(origin), *(t.path_of(token) for token in self.tokens)]
         for index, uses in enumerate(self.uses):
             paths = {p for node in uses if (p := t.path_of(node)) is not None}
             if not paths and bare[index] is not None:
@@ -443,7 +541,7 @@ class _Trace:
             paths = [t.path_of(use) for use in uses]
             if paths and all(path is not None and path[-1] == "length" for path in paths):
                 return uses
-        for index, token in enumerate(self._tokens):
+        for index, token in enumerate(self.tokens):
             target = _target_of(token)
             path = t.path_of(target) if target is not None else None
             if path is None or len(path) < 2:
@@ -458,7 +556,7 @@ class _Trace:
         """Everything the value was built into: the sink and what the names on the way,
         including earlier parts of the same string, were given."""
         found = {node.id: node for node in self._regions}
-        for token in self._tokens:
+        for token in self.tokens:
             name = t.text(token)
             for definition in self.program.scope.definitions(name, token):
                 if definition.node.start_byte < self.sink.start_byte and definition.value:
@@ -467,7 +565,7 @@ class _Trace:
 
     def pieces(self) -> list[text.Piece]:
         origin = t.reach(self.source)
-        names = {t.text(token) for token in self._tokens}
+        names = {t.text(token) for token in self.tokens}
         parameter = t.text(self.source) if self.source.type in t.NAMES else None
 
         def is_traced(node: Node) -> bool:
@@ -481,7 +579,7 @@ class _Trace:
                 return None
             earlier = [
                 (token, region)
-                for token, region in zip(self._tokens, self._regions, strict=False)
+                for token, region in zip(self.tokens, self._regions, strict=False)
                 if t.text(token) == name and token.start_byte < node.start_byte
             ]
             if not earlier:

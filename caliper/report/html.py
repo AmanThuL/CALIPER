@@ -9,13 +9,17 @@ from __future__ import annotations
 from html import escape
 
 from caliper.report.common import (
+    WOULD_BLOCK,
     by_severity,
     excluded_line,
+    gating_groups,
     headline,
     location,
     next_step,
     one_line,
     short_ref,
+    unenforced_line,
+    unverified_packages,
     visible,
 )
 from caliper.report.remediation import recipe
@@ -127,16 +131,16 @@ def _quoted(text: str) -> str:
 def _verdict(report: Report) -> str:
     enforcement = report.enforcement
     detail = f"enforcement: {enforcement.mode.value}, exit code {enforcement.exit_code}"
-    if enforcement.effective_verdict is not report.verdict:
-        detail += f", counted as {enforcement.effective_verdict.value}"
     if enforcement.approved:
         detail += ", approved by a human"
     refs = f"{short_ref(report.base)} to " if report.base else ""
     excluded = excluded_line(report, _code)
+    explained = unenforced_line(report)
     return (
         f'<div class="card"><div class="verdict">{_icon(_STATUS[report.verdict])}'
         f"<div><strong>{_e(headline(report))}</strong>"
         f'<div class="muted">{_e(detail)}</div></div></div>'
+        f"{f'<p>{_prose(explained)}</p>' if explained else ''}"
         f"<p>{_prose(next_step(report, _quoted))}</p>"
         f"{f'<p>Changed but not analysed (excluded): {excluded}</p>' if excluded else ''}"
         f'<p class="muted">{_e(report.mode.value)} · {_code(refs + short_ref(report.head))} · '
@@ -145,8 +149,11 @@ def _verdict(report: Report) -> str:
 
 
 def _tiles(report: Report) -> str:
+    groups = {title: len(found) for title, found in gating_groups(report)}
+    softened = groups.get(WOULD_BLOCK, 0)
     tiles = (
-        ("Blocking findings", len(by_severity(report.findings, Severity.BLOCK))),
+        ("Blocking findings", groups.get("Blocking", 0)),
+        *([(WOULD_BLOCK, softened)] if softened else []),
         ("Review findings", len(by_severity(report.findings, Severity.REVIEW))),
         ("Warnings and notes", len(by_severity(report.findings, Severity.WARNING, Severity.INFO))),
         ("Files analysed", report.coverage.analysed_files),
@@ -240,12 +247,8 @@ def _finding(finding: Finding) -> str:
 def _findings(report: Report) -> str:
     out = ""
     shown = 0
-    for title, severities in (
-        ("Blocking", (Severity.BLOCK,)),
-        ("Needs review", (Severity.REVIEW,)),
-        ("Warnings and notes", (Severity.WARNING, Severity.INFO)),
-    ):
-        found = by_severity(report.findings, *severities)
+    others = by_severity(report.findings, Severity.WARNING, Severity.INFO)
+    for title, found in (*gating_groups(report), ("Warnings and notes", others)):
         if found and shown < _MAX_FINDINGS:
             batch = found[: _MAX_FINDINGS - shown]
             shown += len(batch)
@@ -294,7 +297,7 @@ def _run_details(report: Report) -> str:
     items = "".join(f"<li>{_e(f)}</li>" for f in facts)
     items += "".join(
         f"<li>{_e(n.code)}: {_e(n.message)} {_code(n.path) if n.path else ''}</li>"
-        for n in report.notes[:200]
+        for n in [*unverified_packages(report), *report.notes][:200]
     )
     rows = "".join(
         f"<tr><td>{_e(e.name)}</td><td>{_e(e.version or '–')}</td><td>{e.status.value}</td>"

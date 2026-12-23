@@ -737,12 +737,12 @@ def test_a_major_change_after_a_final_release_needs_a_major(released, capsys) ->
 
 
 def test_a_minor_change_cannot_ship_as_a_patch(released, capsys) -> None:
-    loosened = _changed(_set("SVD-001", enforced=False))
+    loosened = _changed(_set("ARCH-001", enforced=False))
     release.write_snapshot(released.path, loosened)
     _add_entry(released)
     assert _errors(released, loosened) == ""
     assert _main(released, "bump", "patch", contracts=loosened) == 2
-    assert "at least a MINOR release: rule SVD-001" in capsys.readouterr().err
+    assert "at least a MINOR release: rule ARCH-001" in capsys.readouterr().err
     _pretend(released, "1.0.1")
     assert "at least a MINOR release" in _errors(released, loosened)
     _pretend(released, "1.0.0")

@@ -6,8 +6,9 @@ A warning aid: the lists under ``config/registry`` say which names are popular.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, reduce
 
 from caliper.config.loader import data_path
 
@@ -53,6 +54,21 @@ def popular_names(ecosystem: str) -> dict[str, int]:
     return {name: rank for rank, name in enumerate(names, 1)}
 
 
+def _letters(name: str) -> int:
+    """The set of characters in ``name`` as a bit mask."""
+    return reduce(lambda mask, c: mask | 1 << (ord(c) & 127), name, 0)
+
+
+@cache
+def _by_length(ecosystem: str, top_n: int) -> dict[int, list[tuple[int, str, int]]]:
+    """(rank, name, letters) of the ``top_n`` popular names, grouped by length."""
+    found: dict[int, list[tuple[int, str, int]]] = defaultdict(list)
+    for name, rank in popular_names(ecosystem).items():
+        if rank <= top_n:
+            found[len(name)].append((rank, name, _letters(name)))
+    return found
+
+
 def _scope(name: str) -> str:
     return name.split("/")[0] if name.startswith("@") else ""
 
@@ -86,16 +102,19 @@ def find_suspect(
     limit = _allowed_distance(lowered, max_distance)
     if limit == 0:
         return None
-    best: Suspect | None = None
-    for candidate, rank in popular.items():
-        if rank > top_n:
-            break
-        allowed = limit if best is None else best.distance - 1
-        if abs(len(candidate) - len(lowered)) > allowed:
-            continue
-        found = distance(lowered, candidate, allowed)
-        if found <= allowed and not _same_family(lowered, candidate):
-            best = Suspect(candidate, found, rank)
-            if found == 1:
-                break
-    return best
+    letters = _letters(lowered)
+    grouped = _by_length(ecosystem, top_n)
+    best: tuple[int, int, str] | None = None
+    for size in range(len(lowered) - limit, len(lowered) + limit + 1):
+        for rank, candidate, others in grouped.get(size, ()):
+            # One edit brings in at most one new character and removes at most one.
+            if (letters & ~others).bit_count() > limit or (others & ~letters).bit_count() > limit:
+                continue
+            found = (distance(lowered, candidate, limit), rank, candidate)
+            if (
+                found[0] <= limit
+                and (best is None or found < best)
+                and not _same_family(lowered, candidate)
+            ):
+                best = found
+    return Suspect(best[2], best[0], best[1]) if best else None

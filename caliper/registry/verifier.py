@@ -1,8 +1,9 @@
 """The decision table of DESIGN section 7 for one set of package names.
 
 Order of evidence: a cached answer, the live registry, the offline Bloom filter.
-A fresh filter decides when the registry cannot be asked; a stale or missing one
-leaves the name unknown. Unknown is never treated as existing.
+A fresh filter decides when the registry cannot be asked, but a name missing from an
+incomplete one is only ``unlisted``. A stale or missing filter leaves the name unknown.
+Unknown is never treated as existing.
 """
 
 from __future__ import annotations
@@ -77,6 +78,8 @@ class LookupCache:
             age = self.now - datetime.fromisoformat(entry["checked"])
             published = entry.get("published")
             found = datetime.fromisoformat(published) if published else None
+            if found is not None and found.tzinfo is None:
+                return None
         except (KeyError, ValueError, TypeError):
             return None
         limit = self.ttl if status is Status.EXISTS else NEGATIVE_TTL
@@ -139,22 +142,37 @@ class Verifier:
         self._failures: dict[str, int] = {}
 
     def verify(
-        self, keys: Iterable[Key], *, offline_first: Iterable[Key] = ()
+        self,
+        keys: Iterable[Key],
+        *,
+        offline_first: Iterable[Key] = (),
+        offline_only: Iterable[Key] = (),
     ) -> dict[Key, Lookup]:
         """Look up every ``(ecosystem, name)``.
 
         Names in ``offline_first`` are accepted on a fresh filter hit without asking
-        the registry; meant for the thousands of transitive entries of a lockfile.
+        the registry; meant for the thousands of transitive entries of a lockfile. Names
+        in ``offline_only`` may be private and are never sent.
         """
         ordered = sorted(set(keys))
-        quick = set(offline_first)
+        quick, private = set(offline_first), set(offline_only)
         if self._budget is not None and self._deadline is None:
             self._deadline = self._monotonic() + self._budget
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            results = list(pool.map(lambda key: self._decide(key, key in quick), ordered))
+            results = list(pool.map(lambda k: self._decide(k, k in quick, k in private), ordered))
         if self.cache is not None:
             self.cache.save()
         return dict(zip(ordered, results, strict=True))
+
+    def missing_npm_scopes(self, scopes: Iterable[str]) -> set[str]:
+        """The ``scopes`` that npm says do not exist."""
+        wanted = sorted(set(scopes))
+        if self.client is None or not wanted:
+            return set()
+        client = self.client
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            answers = pool.map(lambda s: client.missing_npm_scope(s, self._deadline), wanted)
+            return {scope for scope, missing in zip(wanted, answers, strict=True) if missing}
 
     def _fresh(self, ecosystem: str) -> BloomFilter | None:
         found = self.filters.get(ecosystem)
@@ -163,7 +181,7 @@ class Verifier:
             return None
         return found
 
-    def _decide(self, key: Key, quick: bool) -> Lookup:
+    def _decide(self, key: Key, quick: bool, private: bool) -> Lookup:
         ecosystem, name = key
         if self.cache is not None and (cached := self.cache.get(key)):
             return cached
@@ -171,7 +189,9 @@ class Verifier:
         if quick and fresh is not None and name in fresh:
             return Lookup(Status.EXISTS, detail="offline index", source="bloom")
         reason = "live lookup is disabled"
-        if self.client is not None:
+        if private:
+            reason = "it is not sent, because another index replaces the public one"
+        elif self.client is not None:
             answer = self._live(ecosystem, name)
             if answer.status is not Status.UNKNOWN:
                 if self.cache is not None:
@@ -179,7 +199,8 @@ class Verifier:
                 return answer
             reason = answer.detail
         if fresh is not None:
-            status = Status.EXISTS if name in fresh else Status.ABSENT
+            missing = Status.ABSENT if fresh.complete else Status.UNLISTED
+            status = Status.EXISTS if name in fresh else missing
             detail = f"offline index of {fresh.snapshot.date().isoformat()}"
             return Lookup(status, detail=detail, source="bloom")
         stale = self.filters.get(ecosystem)
@@ -279,6 +300,7 @@ _DETAILS = {
     Status.REMOVED: "removed by npm for security; only a placeholder is left",
     Status.QUARANTINED: "quarantined by PyPI; nothing can be installed",
     Status.EMPTY: "registered but has no release",
+    Status.UNLISTED: "not in the offline index, which is incomplete; check that it exists",
 }
 
 
