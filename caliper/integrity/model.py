@@ -6,7 +6,7 @@ comparison, helper expansion and parametrisation are then language independent.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -74,6 +74,13 @@ class Check:
             self.extra,
             "" if self.tolerance is None else f"{self.tolerance:g}",
         )
+
+    def substitute(self, env: Mapping[str, Expr]) -> Check:
+        subject = self.subject.substitute(env)
+        expected = None if self.expected is None else self.expected.substitute(env)
+        if subject is self.subject and expected is self.expected:
+            return self
+        return self.with_exprs(subject, expected)
 
     def with_exprs(self, subject: Expr, expected: Expr | None) -> Check:
         return replace(self, subject=subject, expected=expected)
@@ -145,6 +152,9 @@ class Function:
     skips: tuple[Skip, ...] = ()
     decorators: tuple[str, ...] = ()
     body: str = ""  # normalised source, for recognising a renamed test
+    asynchronous: bool = False
+    generator: bool = False
+    nested: bool = False  # defined inside another function
 
 
 @dataclass
@@ -162,6 +172,9 @@ class TestCase:
     setup: tuple[Step, ...] = ()
     fixtures: tuple[str, ...] = ()
     collected: bool = True
+    uncollected: str = ""  # why the runner passes it over although its name fits
+    asynchronous: bool = False
+    marks: tuple[str, ...] = ()
     property_based: bool = False
     body: str = ""
     owner: str = ""  # class (Python) or suite path (scripts) the test lives in

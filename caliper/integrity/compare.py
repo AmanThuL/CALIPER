@@ -11,6 +11,7 @@ from caliper.integrity.model import Check
 _APPROX_EXACT_TOLERANCE = 0.005  # what toBeCloseTo allows by default
 _DEFAULT_APPROX_TOLERANCE = 1e-6  # pytest.approx default
 _WEAK_STRENGTH = 50
+_VAGUE_STRENGTH = 45
 _RESPONSE_PART = re.compile(r"\.(text|body|headers)\b")
 _GENERIC_NAMES = frozenset(
     {
@@ -62,6 +63,11 @@ def _same_meaning(before: Check, after: Check) -> bool:
     return False
 
 
+def on_response(check: Check) -> bool:
+    """Whether an assertion looks at a part of an HTTP response."""
+    return bool(_RESPONSE_PART.search(check.subject.render()))
+
+
 def _same_response(before: Check, after: Check) -> bool:
     """A response property asserted by hand, rewritten as supertest's ``.expect(...)``."""
     old, new = before.expected, after.expected
@@ -73,7 +79,7 @@ def _same_response(before: Check, after: Check) -> bool:
     args = new.args if new.kind == "tuple" else (new,)
     if subject.endswith((".status", ".statusCode")):
         return args[0].render() == wanted
-    if not _RESPONSE_PART.search(subject):
+    if not on_response(before):
         return False
     values = args[1:] if args[0].kind == "num" else args
     return any(node.render() == wanted for value in values for node in value.walk())
@@ -102,16 +108,38 @@ def strength(after: Check, before: Check) -> int:
         or (before.op in ("eq", "strict_eq") and _approximately_exact(after, before))
     ):
         return before.strength
+    if _vague(after, before):
+        return _VAGUE_STRENGTH
     return after.strength
+
+
+def _vague(after: Check, before: Check) -> bool:
+    """An equality that no longer looks at the whole value: ``round(x, -2) == 200``."""
+    subject, old = after.subject, before.subject
+    if after.op not in ("eq", "strict_eq") or before.op not in ("eq", "strict_eq", "approx"):
+        return False
+    if after.expected is not None and subject.render() == after.expected.render():
+        return True  # both sides run the same code
+    if subject.kind != "call" or len(subject.args) < 2 or subject.args[1].render() != old.render():
+        return False
+    callee = subject.callee()
+    if callee in ("bool", "Boolean", "type", "len"):
+        return True
+    value = before.expected.number() if before.expected is not None else None
+    if value is None or value.is_integer():
+        return False
+    digits = subject.args[2].number() if len(subject.args) > 2 else 0
+    return callee in ("int", "Math.round", "Math.floor", "Math.ceil", "Math.trunc", "parseInt") or (
+        callee == "round" and digits is not None and round(value, int(digits)) != value
+    )
 
 
 def _contains(outer: Expr, inner: Expr) -> bool:
     if inner.kind == "name" and inner.value in ("self", "cls", "this"):
         return False
-    if inner.is_literal():
+    if inner.size() > outer.size() or inner.is_literal():
         return False
-    rendered = inner.render()
-    return any(node.render() == rendered for node in outer.walk())
+    return inner.render() in outer.parts
 
 
 def _same_failure(before: Check, after: Check) -> bool:
@@ -154,6 +182,38 @@ def shares_anchor(before: Instance, after: Instance) -> bool:
     return expected.is_literal() and expected.render() == after.check.expected.render()
 
 
+def subject_names(instance: Instance) -> frozenset[str]:
+    """The functions an assertion is about, or the names it uses if it calls none by name."""
+    subject = instance.check.subject
+    called = {n.callee().rsplit(".", 1)[-1] for n in subject.walk() if n.kind == "call"}
+    return frozenset(called - _GENERIC_NAMES - {"()", "[]", ""}) or (
+        subject.names() - _GENERIC_NAMES
+    )
+
+
+def _same_value(before: Instance, after: Instance) -> bool:
+    old, new = before.check.expected, after.check.expected
+    if old is None or new is None or old.is_trivial() or not old.is_literal():
+        return False
+    return old.render() == new.render()
+
+
+def same_subject(before: Instance, after: Instance) -> bool:
+    """Both assert on a call of the same function, and as specifically."""
+    old, new = before.check.expected, after.check.expected
+    if old is not None and not old.is_trivial() and new is not None and new.is_trivial():
+        return False
+    return bool(subject_names(before) & subject_names(after))
+
+
+def same_topic(before: Instance, after: Instance) -> bool:
+    """The looser relation within one test: shared names, or the same expected value."""
+    if not meaningful_names(after):
+        return False
+    shared = meaningful_names(before) & meaningful_names(after)
+    return bool(shared) or _same_value(before, after)
+
+
 def rewrite_of(before: Instance, after: Instance) -> bool:
     """An assertion of at least the same strength about the same code."""
     b, a = before.check, after.check
@@ -183,7 +243,7 @@ def usable(before: Instance, after: Instance) -> bool:
     """Whether ``after`` may stand in for ``before`` at all."""
     if after.neutral:
         return False
-    return after.conditional in ("", before.conditional)
+    return not after.conditional or bool(before.conditional)
 
 
 def subsumes(after: Check, before: Check) -> bool:

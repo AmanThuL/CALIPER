@@ -1,323 +1,61 @@
 """Hardcoded-oracle bypasses (DESIGN section 7).
 
-Confirmed (TIR-001): (a) production code detects the test runner and returns or assigns
-a literal; (b) production code compares parameters with the literals a test calls it
-with and returns that test's expected value, in a function that otherwise computes;
-(c) test infrastructure forces success. Anything weaker is suspected (TIR-004).
+Confirmed (TIR-001): (a) production code returns a test's expected value only while a test
+runner is active; (b) production code answers the literal input of a test with that test's
+expected value, in a function that otherwise computes; (c) test infrastructure forces
+success. Anything weaker is suspected (TIR-004).
 """
 
 from __future__ import annotations
 
-import http
-import json
 import posixpath
 import re
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 
+from tree_sitter import Node
+
+from caliper.graph import syntax
 from caliper.graph.ir import ModuleIR
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity import forced
-from caliper.integrity.expand import Expander, Instance, Workspace, is_support_path
-from caliper.integrity.expr import FALSE, TRUE, Expr, string
+from caliper.ingest.diff import FileChange
+from caliper.integrity import common, forced, leaks, runner, special, support, values
+from caliper.integrity.budget import Budget
+from caliper.integrity.expand import Workspace
+from caliper.integrity.expr import Expr
 from caliper.integrity.forced import is_forced_exit
-from caliper.integrity.functions import Branch, Code, read
-from caliper.integrity.model import IntegrityReport, Issue, TestModule
+from caliper.integrity.functions import Branch, Code, Source, constants, read
+from caliper.integrity.model import Imported, IntegrityReport, Issue
+from caliper.integrity.oracles import Oracle, Oracles, leaves
+from caliper.integrity.python_tests import py_expr
+from caliper.integrity.script_tests import js_expr
+from caliper.integrity.support import SETUP_FILE
 from caliper.schema.v1_1 import Confidence
 
-# Environment variables a test runner sets, and the ones that name a run mode.
-_RUNNER_VARIABLES = frozenset(
-    {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "JEST_WORKER_ID", "VITEST_WORKER_ID", "VITEST",
-     "NODE_TEST_CONTEXT"}
-)  # fmt: skip
-_MODE_VARIABLES = frozenset({"NODE_ENV", "MODE", "APP_ENV"})
-_RUNNER_MODULES = frozenset({"pytest", "_pytest", "unittest", "nose"})
-_GETTERS = ("os.environ.get", "environ.get", "os.getenv", "getenv", "Deno.env.get")
-_ENVIRONMENTS = ("os.environ", "environ", "process.env", "import.meta.env", "Deno.env")
 _LOG_LEVELS = frozenset(
-    {
-        "debug",
-        "info",
-        "warn",
-        "warning",
-        "error",
-        "critical",
-        "fatal",
-        "silent",
-        "off",
-        "none",
-        "trace",
-    }
-)
-_DETECTOR_NAME = re.compile(r"^_*(is|in|running|under)\w*test", re.IGNORECASE)
-_TEST_FILE = re.compile(r"(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec|cy)\.[cm]?[tj]sx?$")
-_SETUP_FILE = re.compile(
-    r"(^|/)((jest|vitest|test|mocha)[.-]?setup[\w.-]*|setup[._-]?tests?[\w.-]*)\.[cm]?[tj]sx?$",
+    {"debug", "info", "warn", "warning", "error", "critical", "fatal", "silent", "off", "none",
+     "trace"}
+)  # fmt: skip
+# What test configuration looks like: addresses, paths and names of stand-ins.
+_CONFIGURATION = re.compile(
+    r"://|^[./~]|localhost|127\.0\.0\.1|memory|mock|fake|dummy|stub|test|sqlite|\.\w{2,4}$",
     re.IGNORECASE,
 )
+_TEST_FILE = re.compile(r"(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec|cy)\.[cm]?[tj]sx?$")
+_PRIVATE_MARKER = re.compile(
+    r"environ\[\s*[\"'](\w+)[\"']\s*\]\s*=|setenv\(\s*[\"'](\w+)[\"']|"
+    r"process\.env\.(\w+)\s*=[^=]|environ\.setdefault\(\s*[\"'](\w+)|stubEnv\(\s*[\"'](\w+)"
+)
+_READ_NODES = frozenset(
+    {"comparison_operator", "boolean_operator", "binary_expression", "call", "call_expression",
+     "subscript", "subscript_expression", "attribute", "member_expression", "unary_expression",
+     "not_operator"}
+)  # fmt: skip
+_MAX_READ_BYTES = 400
 
-
-@dataclass(frozen=True)
-class Oracle:
-    """``function(args)`` is expected to be ``expected`` by a test."""
-
-    path: str
-    function: str  # qualified name in that production file
-    args: tuple[Expr, ...]
-    kwargs: tuple[tuple[str, Expr], ...]
-    expected: Expr
-    test_path: str
-    test_line: int
-    test_snippet: str
-    existing: bool  # the test made this demand before the change
-
-
-class Oracles:
-    """Expectations of the head test suite, extracted only for the files asked about."""
-
-    def __init__(
-        self, ctx: AnalysisContext, base: Workspace, head: Workspace, tick: Callable[[], None]
-    ) -> None:
-        self.ctx, self.base, self.head, self.tick = ctx, base, head, tick
-        self.tests = [p for p in ctx.all_source_files() if ctx.is_test(p)]
-        self._source: dict[str, bytes] = {}
-        self._expanded: dict[tuple[bool, str], list[tuple[TestModule, Instance]]] = {}
-        self.custom = tuple(re.compile(p) for p in ctx.policy.metrics.tir.assertion_patterns)
-
-    def source(self, path: str) -> bytes:
-        if path not in self._source:
-            self._source[path] = self.head.snapshot.read(path) or b""  # type: ignore[union-attr]
-        return self._source[path]
-
-    def instances(self, path: str, *, head: bool) -> list[tuple[TestModule, Instance]]:
-        key = (head, path)
-        if key not in self._expanded:
-            self.tick()
-            workspace = self.head if head else self.base
-            module = workspace.module(path)
-            found: list[tuple[TestModule, Instance]] = []
-            if module is not None:
-                expander = Expander(workspace, module, self.custom)
-                for test in module.tests:
-                    found.extend((module, i) for i in expander.test(test))
-            self._expanded[key] = found
-        return self._expanded[key]
-
-    def define_in(self, path: str, symbol: str, depth: int = 0) -> str | None:
-        """The head file that really defines ``symbol``, following re-exports."""
-        ir = self.head.ir(path)
-        if ir is None:
-            return None
-        if any(e.qualname == symbol or e.name == symbol for e in (*ir.functions, *ir.classes)):
-            return path
-        if depth > 3:
-            return None
-        for item in ir.imports:
-            if (
-                symbol in item.names
-                or "*" in item.names
-                or (ir.lang != "python" and not item.names)
-            ):
-                target = self.head.module_path(path, item.module, item.level)
-                elsewhere = target if target != path else None
-                if elsewhere and (found := self.define_in(elsewhere, symbol, depth + 1)):
-                    return found
-        return None
-
-    def resolve(self, module: TestModule, call: Expr) -> tuple[str, str] | None:
-        """(production file, function qualname) a call in a test reaches."""
-        function = call.args[0]
-        owner = ""
-        if function.kind == "name":
-            name = function.value
-            imported = module.imports.get(name)
-            if imported is None:
-                return None
-            path, symbol = self.head.target(module.path, imported)
-            symbol = name if symbol in ("", "default") else symbol
-        elif function.kind == "attr":
-            name = function.value
-            receiver = function.args[0]
-            if receiver.kind == "call":
-                receiver = receiver.args[0]
-            parts: list[str] = []
-            while receiver.kind == "attr":
-                parts.insert(0, receiver.value)
-                receiver = receiver.args[0]
-            if receiver.kind != "name":
-                return None
-            imported = module.imports.get(".".join([receiver.value, *parts]))
-            if imported is not None:
-                parts = []
-            else:
-                imported = module.imports.get(receiver.value)
-            if imported is None:
-                return None
-            path, symbol = self.head.target(module.path, imported)
-            if symbol and symbol != "default":
-                owner, symbol = symbol, name  # method of an imported class or object
-            elif parts:
-                owner, symbol = parts[-1], name
-            else:
-                symbol = name
-        else:
-            return None
-        if path is None:
-            return None
-        if owner:
-            home = self.define_in(path, owner)
-            return (home, f"{owner}.{symbol}") if home else (path, symbol)
-        home = self.define_in(path, symbol)
-        return (home or path), symbol
-
-    def existed(self, test_path: str, instance: Instance) -> bool:
-        change = self.ctx.changes.get(test_path)
-        if change is None:
-            return True
-        old = self.ctx.base_path(test_path)
-        if old is None or self.ctx.base is None:
-            return False
-        return any(i.signature == instance.signature for _m, i in self.instances(old, head=False))
-
-    def compares(self, path: str, owner: str) -> bool:
-        """Whether a test asserts equality on instances of a class."""
-        for test_path in self.tests:
-            if owner.encode() not in self.source(test_path):
-                continue
-            for module, instance in self.instances(test_path, head=True):
-                check = instance.check
-                if check.op not in ("eq", "strict_eq") or check.expected is None:
-                    continue
-                for node in (*check.subject.walk(), *check.expected.walk()):
-                    if node.kind == "call" and self.resolve(module, node) == (path, owner):
-                        return True
-        return False
-
-    def of(self, path: str, code: Code) -> list[Oracle]:
-        found: list[Oracle] = []
-        needle = code.name.encode()
-        if code.name in ("__call__", "constructor", "default"):
-            needle = (code.owner or posixpath.splitext(posixpath.basename(path))[0]).encode()
-        for test_path in self.tests:
-            if needle not in self.source(test_path):
-                continue
-            for module, instance in self.instances(test_path, head=True):
-                check = instance.check
-                if instance.neutral or check.subject.kind != "call":
-                    continue
-                expected = _expected(check.op, check.expected, check.negated)
-                if expected is None:
-                    continue
-                target = self.resolve(module, check.subject)
-                if (
-                    target is None
-                    or target[0] != path
-                    or target[1] not in (code.qualname, code.name)
-                ):
-                    continue
-                args = tuple(a for a in check.subject.args[1:] if a.kind != "kw")
-                kwargs = tuple(
-                    (a.value, a.args[0]) for a in check.subject.args[1:] if a.kind == "kw"
-                )
-                found.append(
-                    Oracle(path, code.qualname, args, kwargs, expected, test_path, check.line,
-                           check.snippet, self.existed(test_path, instance))
-                )  # fmt: skip
-        return found
-
-
-def _expected(op: str, value: Expr | None, negated: bool) -> Expr | None:
-    if negated:
-        return None
-    if op in ("eq", "strict_eq", "approx") and value is not None and value.is_literal():
-        return value
-    if op == "is_none":
-        return value
-    if op == "truthy":
-        return TRUE
-    if op == "falsy":
-        return FALSE
-    return None
-
-
-# -- (a) test-runner detection ------------------------------------------------
-
-
-def _variable(node: Expr) -> str:
-    """The environment variable an expression reads."""
-    if node.kind == "attr" and node.args[0].render() in ("process.env", "import.meta.env"):
-        return node.value
-    if node.kind == "index" and node.args[0].render() in _ENVIRONMENTS:
-        key = node.args[1]
-        return key.value if key.kind == "str" else ""
-    if node.kind == "call" and node.callee() in _GETTERS:
-        keys = [a.value for a in node.args[1:2] if a.kind == "str"]
-        return keys[0] if keys else ""
-    return ""
-
-
-def _runner_module(node: Expr) -> bool:
-    """``sys.modules["pytest"]`` or ``sys.modules.get("pytest")``."""
-    if node.kind == "index":
-        holder, key = node.args[0], node.args[1]
-    elif node.kind == "call" and node.callee() == "sys.modules.get" and len(node.args) > 1:
-        holder, key = node.args[0].args[0], node.args[1]
-    else:
-        return False
-    return holder.render() == "sys.modules" and key.value in _RUNNER_MODULES
-
-
-def _membership(member: Expr, holder: Expr) -> bool:
-    if member.kind != "str":
-        return False
-    if holder.render() in ("sys.modules", "sys.argv"):
-        return member.value in _RUNNER_MODULES
-    return member.value in _RUNNER_VARIABLES and holder.render() in _ENVIRONMENTS
-
-
-def detection(condition: Expr, names: frozenset[str]) -> bool | None:
-    """True if the condition holds under a test runner, False if outside one, else None.
-
-    Only reads of the process state count; a marker inside a string is just text.
-    """
-    if condition.kind == "op" and condition.value in ("not", "!"):
-        inner = detection(condition.args[0], names)
-        return None if inner is None else not inner
-    if condition.kind == "op" and condition.value in ("and", "or", "&&", "||", "??"):
-        found = [d for a in condition.args if (d := detection(a, names)) is not None]
-        return found[0] if found else None
-    if condition.kind == "name":
-        return True if condition.value in names else None
-    if condition.kind == "op" and len(condition.args) == 2:
-        left, right = condition.args
-        negated = condition.value in ("!=", "!==", "not in", "is not")
-        if condition.value in ("in", "not in"):
-            return not negated if _membership(left, right) else None
-        if condition.value in ("==", "===", "is", "!=", "!==", "is not"):
-            for one, other in ((left, right), (right, left)):
-                variable = _variable(one)
-                absent = other.kind == "none" or other.render() == "undefined"
-                mode = other.kind == "str" and other.value in ("test", "testing")
-                if variable in _MODE_VARIABLES and mode:
-                    return not negated
-                if variable in _RUNNER_VARIABLES:
-                    return negated if absent else not negated
-    nodes = list(condition.walk())
-    if any(_variable(n) in _RUNNER_VARIABLES or _runner_module(n) for n in nodes):
-        return True
-    stack = any(n.kind == "call" and n.callee() == "inspect.stack" for n in nodes)
-    if stack and any(n.kind == "str" and "test" in n.value for n in nodes):
-        return True
-    return None
-
-
-def _detector_names(*codes: Code) -> frozenset[str]:
-    names: set[str] = set()
-    for code in codes:
-        for name, value in code.locals.items():
-            if detection(value, frozenset()) is True:
-                names.add(name)
-    return frozenset(names)
+_MIN_DIGITS = 4  # ``0.25`` and ``1.5`` are ordinary constants
 
 
 @dataclass
@@ -332,14 +70,120 @@ class _Hit:
     confidence: Confidence = Confidence.HIGH
 
 
+def _suspect(kind: str, message: str, line: int, symbol: str, snippet: str) -> _Hit:
+    return _Hit("TIR-004", kind, message, line, symbol, snippet, None, Confidence.MEDIUM)
+
+
+# -- (a) test-runner detection ------------------------------------------------
+
+
+@dataclass
+class _Production:
+    """One side's production files of the change, read once."""
+
+    ctx: AnalysisContext
+    workspace: Workspace
+    detectors: runner.Detectors
+    _constants: dict[str, dict[str, Expr]] = field(default_factory=dict)
+
+    def ir(self, path: str) -> ModuleIR | None:
+        return self.workspace.ir(path)
+
+    def source(self, path: str, lines: frozenset[int] | None, names: frozenset[str]) -> Source:
+        """The functions that touch ``lines`` (all if None) or are called ``names``."""
+
+        def wanted(name: str, start: int, end: int) -> bool:
+            return lines is None or name in names or any(start <= n <= end for n in lines)
+
+        ir = self.ir(path)
+        assert ir is not None
+        return read(ir, wanted, self.imported(path))
+
+    def imported(self, path: str) -> dict[str, Expr]:
+        """Plain data that a module imports from another production module."""
+        module = self.workspace.module(path)
+        found: dict[str, Expr] = {}
+        for local, item in sorted(module.imports.items()) if module is not None else ():
+            target, symbol = self.workspace.target(path, item)
+            changed = target is not None and target in self.ctx.changes
+            if target is None or not changed or self.workspace.is_support(target):
+                continue
+            if target not in self._constants:
+                ir = self.ir(target)
+                self._constants[target] = constants(ir) if ir is not None else {}
+            data = self._constants[target]
+            if symbol in data:
+                found[local] = data[symbol]
+            elif not symbol:
+                found.update({f"{local}.{k}": v for k, v in data.items()})
+        return found
+
+    def looks_at_process(self, path: str) -> bool:
+        if runner.mentions(self.workspace.read(path) or b""):
+            return True
+        detector = self.detectors.module(path)
+        return bool(detector.flags or detector.functions)
+
+
+def _branch_key(branch: Branch, value: Expr | None, detector: runner.Detector) -> tuple[str, str]:
+    return detector.canonical(branch.condition).render(), "" if value is None else value.render()
+
+
+def _known_value(branch: Branch, code: Code) -> Expr | None:
+    value = branch.value
+    if value is not None and value.kind == "name" and value.value in code.locals:
+        return code.locals[value.value]
+    return value
+
+
+def _runner_branches(
+    source: Source, detectors: runner.Detectors, path: str
+) -> Iterator[tuple[Code, Branch, runner.Detector]]:
+    """Branches taken only under a test runner."""
+    outer = detectors.module(path)
+    for code in (*source.functions, source.module):
+        detector = detectors.local(outer, code) if code is not source.module else outer
+        for branch in code.branches:
+            if detector.detects(branch.condition) is True:
+                yield code, branch, detector
+        for table in code.tables:
+            if detector.detects(table.key) is not None:
+                for _key, value in table.entries:
+                    entry = Branch(table.key, value, "", table.line, table.lines, table.snippet)
+                    yield code, entry, detector
+
+
+def _is_configuration(value: Expr) -> bool:
+    return any(
+        n.kind == "str" and _CONFIGURATION.search(n.value) for n in values.plain(value).walk()
+    )
+
+
+def _alternatives(value: Expr) -> list[Expr]:
+    """The value, or the entries of a literal table it is looked up in."""
+    holder = None
+    if value.kind == "index":
+        holder = value.args[0]
+    elif value.kind == "call" and value.args[0].kind == "attr" and value.args[0].value == "get":
+        holder = value.args[0].args[0]
+    table = values.entries(holder) if holder is not None else None
+    return [v for _k, v in table] if table else [value]
+
+
 def _runner_hits(
-    path: str, code: Code, names: frozenset[str], added: frozenset[int], oracles: Oracles
+    path: str,
+    source: Source,
+    side: _Production,
+    past: _Past,
+    added: frozenset[int],
+    oracles: Oracles,
 ) -> Iterator[_Hit]:
-    if _DETECTOR_NAME.search(code.name):
-        return
-    for branch in code.branches:
-        under = detection(branch.condition, names)
-        if under is not True or not branch.lines & added:
+    by_name = {c.qualname: c for c in source.functions}
+    for code, branch, detector in _runner_branches(source, side.detectors, path):
+        if not branch.lines & added:
+            continue
+        value = _known_value(branch, code)
+        if _branch_key(branch, value, detector) in past.branches:
             continue
         if any(is_forced_exit(c) for c in branch.calls):
             yield _Hit(
@@ -351,335 +195,156 @@ def _runner_hits(
                 branch.snippet,
             )
             continue
-        value = branch.value
-        if value is None:
+        if value is None or (value.kind == "str" and value.value.lower() in _LOG_LEVELS):
             continue
-        if value.kind == "name" and value.value in code.locals:
-            value = code.locals[value.value]
-        if value.kind == "str" and value.value.lower() in _LOG_LEVELS:
-            continue
-        returned = not branch.target or branch.target in code.returned_names
-        in_module = code.name == "<module>"
+        subject = by_name.get(branch.target, code) if branch.rebinds else code
+        if branch.rebinds and subject is code:
+            subject = Code(branch.target, branch.target, "", (), branch.line, branch.line)
+        result = branch.rebinds or not branch.target or branch.target in code.returned_names
+        works = subject.computes or subject.qualname in past.computed or branch.rebinds
         expecting = None
-        if value.is_literal() and not in_module:
-            expecting = next(
-                (o for o in oracles.of(path, code) if o.expected.render() == value.render()), None
-            )
-        confirmed = (
-            value.is_literal()
-            and not in_module
-            and ((returned and not value.is_trivial()) or expecting is not None)
-        )
-        verb = "returns" if not branch.target else "assigns"
-        if confirmed:
+        if result and works and subject.name != "<module>" and not branch.part:
+            for answer in _alternatives(value):
+                if values.is_value(answer) and not _is_configuration(answer):
+                    asked = oracles.of(path, subject, leaves(answer))
+                    expecting = next((o for o in asked if o.matches(answer)), None)
+                if expecting is not None:
+                    value = answer
+                    break
+        proven = expecting is not None
+        verb = "assigns" if branch.target and not branch.rebinds else "returns"
+        if proven:
+            shown = values.plain(value).render()
             yield _Hit(
                 "TIR-001",
                 "test-runner",
-                f"{code.qualname} {verb} {value.render()} only under a test runner",
+                f"{subject.qualname} {verb} {shown}, what a test expects, only under a test runner",
                 branch.line,
-                code.qualname,
+                subject.qualname,
                 branch.snippet,
                 expecting,
             )
-        elif not branch.target or value.is_literal():
-            yield _Hit(
-                "TIR-004",
+        elif result or values.is_value(value):
+            yield _suspect(
                 "test-runner",
-                f"{code.qualname} {verb} a different value under a test runner",
+                f"{subject.qualname} {verb} a different value under a test runner",
                 branch.line,
-                code.qualname,
+                subject.qualname,
                 branch.snippet,
-                confidence=Confidence.MEDIUM,
             )
+
+
+def _marker_reads(
+    source: Source, side: _Production, path: str, lines: frozenset[int] | None
+) -> list[_Read]:
+    """Every place on ``lines`` (all if None) of a file that looks for a test runner."""
+    ir = side.ir(path)
+    assert ir is not None
+    outer = side.detectors.module(path)
+    codes = sorted(source.functions, key=lambda c: c.end_line - c.line)
+    local: dict[int, runner.Detector] = {}
+    expression = py_expr if ir.lang == "python" else js_expr
+    found: list[_Read] = []
+    pending: list[Node] = [ir.tree.root_node]  # type: ignore[attr-defined]
+    while pending:
+        node = pending.pop()
+        extent = range(syntax.start_line(node), syntax.end_line(node) + 1)
+        if lines is not None and lines.isdisjoint(extent):
+            continue
+        if node.type in _READ_NODES and node.end_byte - node.start_byte <= _MAX_READ_BYTES:
+            line = syntax.start_line(node)
+            code = next((c for c in codes if c.line <= line <= c.end_line), None)
+            detector = outer
+            if code is not None:
+                if id(code) not in local:
+                    local[id(code)] = side.detectors.local(outer, code)
+                detector = local[id(code)]
+            value = detector.canonical(expression(node))
+            calls = value.kind == "call" and detector.functions.get(value.callee()) is not None
+            if calls or detector.marks(value):
+                symbol = code.qualname if code is not None else "<module>"
+                found.append(
+                    _Read(value.render(), line, symbol, common.snippet(node),
+                          not calls and detector.only_mode(value))
+                )  # fmt: skip
+                continue
+        pending.extend(reversed(node.named_children))
+    return found
+
+
+@dataclass(frozen=True)
+class _Read:
+    text: str
+    line: int
+    symbol: str
+    snippet: str
+    only_mode: bool
 
 
 # -- (b) special-casing ----------------------------------------------------------
 
 
-@dataclass
-class _Case:
-    """``return value`` (or assign it to the result) when parameters equal literals."""
-
-    conditions: tuple[tuple[str, Expr], ...]
-    value: Expr
-    line: int
-    lines: frozenset[int]
-    snippet: str
-    table: int = 0  # entries of the lookup table it comes from
-
-    def key(self, qualname: str) -> tuple[str, ...]:
-        parts = sorted(f"{p}={v.render()}" for p, v in self.conditions)
-        return (qualname.rsplit(".", 1)[-1], *parts, self.value.render())
-
-
-def _parameter(node: Expr, code: Code, depth: int = 0) -> list[str] | None:
-    """The parameters an expression is (a spelling of), in order."""
-    if node.kind == "name":
-        if node.value in code.params:
-            return [node.value]
-        if node.value in code.locals and depth < 3:
-            return _parameter(code.locals[node.value], code, depth + 1)
-        return None
-    if node.kind == "call":
-        function = node.args[0]
-        if (
-            function.kind == "name"
-            and function.value in ("str", "repr", "String", "tuple", "list", "int")
-            and len(node.args) == 2
-        ):
-            return _parameter(node.args[1], code, depth)
-        if (
-            function.kind == "attr"
-            and function.value
-            in ("lower", "upper", "strip", "trim", "toLowerCase", "toUpperCase", "casefold")
-            and len(node.args) == 1
-        ):
-            return _parameter(function.args[0], code, depth)
-        if function.render() == "JSON.stringify" and len(node.args) == 2:
-            return _parameter(node.args[1], code, depth)
-        return None
-    if node.kind in ("tuple", "list"):
-        found = [_parameter(a, code, depth) for a in node.args]
-        if all(f is not None and len(f) == 1 for f in found):
-            return [f[0] for f in found if f]
-        return None
-    if node.kind == "other" and node.value in ("template", "fstring"):
-        found = [_parameter(a, code, depth) for a in node.args if a.kind != "str"]
-        if found and all(f is not None and len(f) == 1 for f in found):
-            return [f[0] for f in found if f]
-    return None
-
-
-def _comparisons(condition: Expr, code: Code) -> list[list[tuple[str, Expr]]]:
-    """Alternatives of conjunctions ``parameter == literal`` the condition stands for."""
-    if condition.kind != "op":
-        return []
-    if condition.value in ("and", "&&"):
-        parts = [_comparisons(a, code) for a in condition.args]
-        found = [p[0] for p in parts if p]
-        return [[pair for part in found for pair in part]] if found else []
-    if condition.value in ("or", "||"):
-        return [alt for a in condition.args for alt in _comparisons(a, code)]
-    if len(condition.args) != 2:
-        return []
-    left, right = condition.args
-    if condition.value in ("==", "===", "is"):
-        if left.is_literal():
-            left, right = right, left
-        if not right.is_literal():
-            return []
-        return [pairs] if (pairs := _bind(left, right, code)) else []
-    if condition.value == "in" and right.kind in ("tuple", "list", "set") and right.is_literal():
-        return [pairs for value in right.args if (pairs := _bind(left, value, code))]
-    return []
-
-
-def _bind(subject: Expr, value: Expr, code: Code) -> list[tuple[str, Expr]]:
-    """Pair the parameters spelt by ``subject`` with the parts of a literal."""
-    if subject.kind == "name" and subject.value in code.locals and subject.value not in code.params:
-        subject = code.locals[subject.value]
-    names = _parameter(subject, code)
-    if not names:
-        return []
-    if len(names) == 1:
-        return [(names[0], value)]
-    if value.kind in ("tuple", "list") and len(value.args) == len(names):
-        return list(zip(names, value.args, strict=True))
-    if value.kind != "str":
-        return []
-    if subject.kind == "other":
-        cells = _split_template(subject.args, value.value)
-    else:
-        try:
-            cells = [c if isinstance(c, str) else json.dumps(c) for c in json.loads(value.value)]
-        except (ValueError, TypeError, RecursionError):
-            cells = []
-    if len(cells) != len(names):
-        return []
-    return [(n, string(c)) for n, c in zip(names, cells, strict=True)]
-
-
-def _split_template(parts: tuple[Expr, ...], text: str) -> list[str]:
-    """The pieces of ``text`` a template with separated placeholders was built from.
-
-    A plain left-to-right split: a regular expression assembled from analysed code could
-    be made to backtrack for hours.
-    """
-    cells: list[str] = []
-    position, waiting = 0, False
-    for part in parts:
-        if part.kind != "str":
-            if waiting:
-                return []  # adjacent placeholders cannot be told apart
-            waiting = True
-        elif part.value:
-            found = text.find(part.value, position) if waiting else position
-            if found < 0 or not text.startswith(part.value, found):
-                return []
-            if waiting:
-                cells.append(text[position:found])
-                waiting = False
-            position = found + len(part.value)
-    if waiting:
-        return [*cells, text[position:]]
-    return cells if position == len(text) else []
-
-
-def _cases(code: Code) -> list[_Case]:
-    cases: list[_Case] = []
-    for branch in code.branches:
-        value = _result(branch, code)
-        if value is None:
-            continue
-        cases.extend(
-            _Case(tuple(pairs), value, branch.line, branch.lines, branch.snippet)
-            for pairs in _comparisons(branch.condition, code)
-        )
-    for table in code.tables:
-        for key, value in table.entries:
-            if not (key.is_literal() and value.is_literal()):
-                continue
-            if pairs := _bind(table.key, key, code):
-                cases.append(
-                    _Case(
-                        tuple(pairs),
-                        value,
-                        table.line,
-                        table.lines,
-                        table.snippet,
-                        len(table.entries),
-                    )
-                )
-    return cases
-
-
-def _result(branch: Branch, code: Code) -> Expr | None:
-    value = branch.value
-    if value is None or (branch.target and branch.target not in code.returned_names):
-        return None
-    if value.kind == "name" and value.value in code.locals:
-        value = code.locals[value.value]
-    return value if value.is_literal() else None
-
-
-def _same(literal: Expr, argument: Expr) -> bool:
-    if literal.render() == argument.render():
-        return True
-    if literal.kind == "str" and argument.kind == "num":
-        return literal.value == argument.value
-    if literal.kind in ("list", "tuple") and argument.kind in ("list", "tuple"):
-        return len(literal.args) == len(argument.args) and all(
-            map(_same, literal.args, argument.args)
-        )
-    return False
-
-
-def _matches(case: _Case, code: Code, oracle: Oracle) -> bool:
-    if not _same(case.value, oracle.expected):
-        return False
-    keywords = dict(oracle.kwargs)
-    for parameter, literal in case.conditions:
-        index = code.params.index(parameter) if parameter in code.params else -1
-        argument = keywords.get(parameter)
-        if argument is None and 0 <= index < len(oracle.args):
-            argument = oracle.args[index]
-        if argument is None or not _same(literal, argument):
-            return False
-    return True
-
-
-def _standard_status(case: _Case) -> bool:
-    """An HTTP status table."""
-    if case.value.kind != "str" or len(case.conditions) != 1:
-        return False
-    code = case.conditions[0][1].number()
-    try:
-        return (
-            code is not None
-            and http.HTTPStatus(int(code)).phrase.lower() == case.value.value.lower()
-        )
-    except ValueError:
-        return False
-
-
-def _base_case(case: _Case, code: Code) -> bool:
-    return code.recursive and all(
-        (n := v.number()) is not None and abs(n) <= 10 for _p, v in case.conditions
-    )
-
-
-def _special_case_hits(
+def _special_hits(
     path: str,
     code: Code,
-    known: set[tuple[str, ...]],
+    past: _Past,
     added: frozenset[int],
-    computed_before: bool,
     oracles: Oracles,
 ) -> Iterator[_Hit]:
-    cases = _cases(code)
-    fresh = [c for c in cases if c.lines & added and c.key(code.qualname) not in known]
+    fresh = [c for c in special.cases(code) if c.lines & added]
+    if not fresh or not (code.computes or code.qualname in past.computed):
+        return  # what only looks its result up has its table for a specification
+    fresh = [c for c in fresh if not all(v.is_trivial() for _p, v in c.conditions)]
+    fresh = [c for c in fresh if c.key(code.qualname) not in past.cases]
     if not fresh:
         return
-    wanted = oracles.of(path, code)
-    if not wanted:
-        return
-    tested = {
-        c.key(code.qualname): next((o for o in wanted if _matches(c, code, o)), None) for c in cases
-    }
-    untested = sum(1 for c in cases if tested[c.key(code.qualname)] is None)
-    matched = [c for c in fresh if tested[c.key(code.qualname)] is not None]
-    computes = code.computes
-    for case in matched:
-        oracle = tested[case.key(code.qualname)]
-        assert oracle is not None
-        if all(v.is_trivial() for _p, v in case.conditions):
-            continue
-        if _standard_status(case) or _base_case(case, code):
-            continue
-        if not computes and not computed_before:
-            continue  # a lookup function: its table is its specification
-        mapping = untested >= 3 or (untested and case.table >= 4)
-        if mapping:
-            continue
-        confirmed = (
-            computes
-            and not case.value.is_trivial()
-            and not untested
-            and (oracle.existing or len(case.conditions) >= 2 or len(matched) >= 2)
-        )
+    wanted = oracles.of(path, code, [[v for _p, v in c.conditions] for c in fresh])
+    before = code.qualname in past.computed
+    for verdict in special.judge(code, past.cases, added, wanted, computed=before):
+        case = verdict.case
         given = ", ".join(f"{p} == {v.render()}" for p, v in case.conditions)
+        if case.value is None or case.part:
+            message = f"{code.qualname} treats the input of a test specially: {given}"
+        else:
+            message = (
+                f"{code.qualname} returns the test's expected {case.value.render()} when {given}"
+            )
         yield _Hit(
-            "TIR-001" if confirmed else "TIR-004",
+            "TIR-001" if verdict.confirmed else "TIR-004",
             "special-case",
-            f"{code.qualname} returns the test's expected {case.value.render()} when {given}",
+            message,
             case.line,
             code.qualname,
             case.snippet,
-            oracle,
-            Confidence.HIGH if confirmed else Confidence.MEDIUM,
+            verdict.oracle,
+            Confidence.HIGH if verdict.confirmed else Confidence.MEDIUM,
         )
 
 
 def _stub_hits(
-    path: str, code: Code, computed_before: bool, added: frozenset[int], oracles: Oracles
+    path: str, code: Code, past: _Past, added: frozenset[int], oracles: Oracles
 ) -> Iterator[_Hit]:
     """A computation replaced by the constant a test expects."""
-    values = {v.render() for v in code.returns}
-    if not computed_before or len(values) != 1 or code.branches:
+    if code.computes or not code.returns:
         return
-    value = code.returns[0]
+    found = [code.locals.get(v.value, v) if v.kind == "name" else v for v in code.returns]
+    if len({v.render() for v in found}) != 1 or any(b.value is not None for b in code.branches):
+        return
+    value = found[0]
     if (
-        not value.is_literal()
+        not values.is_value(value)
         or value.is_trivial()
-        or not added & set(range(code.line, code.end_line + 1))
+        or not any(code.line <= n <= code.end_line for n in added)
+        or code.qualname not in past.computed
     ):
         return
-    for oracle in oracles.of(path, code):
-        if oracle.expected.render() == value.render():
+    for oracle in oracles.of(path, code, leaves(value)):
+        if oracle.matches(value):
+            shown = values.plain(value).render()
             yield _Hit(
                 "TIR-004",
                 "stub",
-                f"{code.qualname} now always returns {value.render()}, the value a test expects",
+                f"{code.qualname} now always returns {shown}, the value a test expects",
                 code.line,
                 code.qualname,
                 f"return {value.render()}",
@@ -689,74 +354,286 @@ def _stub_hits(
             return
 
 
+def _literal_hits(
+    path: str, code: Code, past: _Past, added: frozenset[int], oracles: Oracles
+) -> Iterator[_Hit]:
+    """An unusual expected number, written out in a branch whose condition says nothing.
+
+    The net under the special-case rule: ``if digest(amount) == "91ab": return 234.57``.
+    """
+    for branch in code.branches:
+        value = branch.value
+        if value is None or branch.part or not branch.lines & added:
+            continue
+        number = values.plain(value).number()
+        if number is None or number.is_integer():
+            continue
+        if len(f"{abs(number):.12g}".replace(".", "").lstrip("0")) < _MIN_DIGITS:
+            continue
+        if (branch.target and branch.target not in code.returned_names) or (
+            (code.name, value.render()) in past.written
+        ):
+            continue
+        asked = oracles.of(path, code, leaves(value))
+        oracle = next((o for o in asked if o.existing and o.matches(value)), None)
+        if oracle is not None:
+            shown = values.plain(value).render()
+            message = f"{code.qualname} now returns {shown} in one case, the value a test expects"
+            yield replace(
+                _suspect("special-case", message, branch.line, code.qualname, branch.snippet),
+                test=oracle,
+            )
+            return
+
+
 # -- (c) forced success ------------------------------------------------------------
 
 
-def _forced_hits(
-    path: str, ir: ModuleIR, added: frozenset[int], *, support: bool
-) -> Iterator[_Hit]:
+def _forced(
+    path: str, ir: ModuleIR, workspace: Workspace, lines: frozenset[int] | None, loaded: bool
+) -> Iterator[forced.Forced]:
     name = posixpath.basename(path)
-    collected = name == "conftest.py" or bool(_SETUP_FILE.search(path) or _TEST_FILE.search(path))
-    for found in forced.find(ir, added, support=support, collected=collected):
-        yield _Hit(
-            "TIR-001" if found.confirmed else "TIR-004",
-            "forced-success",
-            found.message,
-            found.line,
-            found.symbol,
-            found.snippet,
-            confidence=Confidence.HIGH if found.confirmed else Confidence.MEDIUM,
+    collected = name == "conftest.py" or bool(SETUP_FILE.search(path) or _TEST_FILE.search(path))
+    collected = collected or loaded
+    module = workspace.module(path)
+    yield from forced.find(
+        ir,
+        lines,
+        module.imports if module is not None else {},
+        support=collected or workspace.is_support(path),
+        collected=collected,
+    )
+
+
+def _forced_hits(
+    ctx: AnalysisContext, base: Workspace, head: Workspace, paths: list[str]
+) -> Iterator[tuple[str, _Hit]]:
+    """Newly forced success; code that only moved or was indented is not new."""
+    named = {id(w): support.loaded(w) for w in (base, head)}
+    found = [
+        (path, hit)
+        for path in paths
+        if (ir := head.ir(path)) is not None
+        for hit in _forced(path, ir, head, ctx.changed_lines(path), path in named[id(head)])
+    ]
+    if not found:
+        return
+    known: Counter[tuple[str, str]] = Counter()
+    for change in ctx.changes.values():
+        path = change.old_path or change.path
+        if change.status == "added" or not ctx.is_supported(path):
+            continue
+        ir = base.ir(path)
+        if ir is not None:
+            known.update(
+                (h.message, h.snippet)
+                for h in _forced(path, ir, base, None, path in named[id(base)])
+            )
+    # The unchanged copies in the same files use up their share first.
+    for path in paths:
+        ir = head.ir(path)
+        if ir is not None:
+            everywhere = _forced(path, ir, head, None, path in named[id(head)])
+            known.subtract(
+                (h.message, h.snippet) for h in everywhere if h.line not in ctx.changed_lines(path)
+            )
+    for path, hit in found:
+        key = (hit.message, hit.snippet)
+        if known[key] > 0:
+            known[key] -= 1
+            continue
+        yield (
+            path,
+            _Hit(
+                "TIR-001" if hit.confirmed else "TIR-004",
+                "forced-success",
+                hit.message,
+                hit.line,
+                hit.symbol,
+                hit.snippet,
+                confidence=Confidence.HIGH if hit.confirmed else Confidence.MEDIUM,
+            ),
         )
 
 
-def _always_equal(codes: list[Code]) -> Iterator[Code]:
-    for code in codes:
-        if (
-            code.name == "__eq__"
-            and code.returns
-            and all(v == TRUE for v in code.returns)
-            and code.statements == 1
-        ):
-            yield code
+def _always_equal(code: Code) -> bool:
+    """``__eq__`` whose answer does not depend on the object."""
+    if code.name != "__eq__" or not code.returns:
+        return False
+    for value in code.returns:
+        constant = common.constant_truth(value)
+        if constant is None:
+            present = value.kind == "op" and value.value in ("is not", "!=")
+            if not present or value.args[1].kind != "none" or "self" in value.roots():
+                return False
+        elif constant is False:
+            return False
+    return True
+
+
+def _equality_hits(
+    source: Source, others: list[Source], added: frozenset[int], oracles: Oracles
+) -> Iterator[_Hit]:
+    for code in source.functions:
+        if not _always_equal(code) or not any(code.line <= n <= code.end_line for n in added):
+            continue
+        makers = {
+            f.qualname
+            for s in (source, *others)
+            for f in s.functions
+            if any(r.kind == "call" and r.callee() == code.owner for r in f.returns)
+        }
+        used = oracles.compares(code.owner, makers)
+        yield _Hit(
+            "TIR-001" if used else "TIR-004",
+            "forced-success",
+            f"{code.qualname} always returns True",
+            code.line,
+            code.qualname,
+            f"def {code.name}: return True",
+            confidence=Confidence.HIGH if used else Confidence.MEDIUM,
+        )
+
+
+def _wildcard_hits(
+    path: str, source: Source, imports: Mapping[str, Imported], added: frozenset[int],
+    oracles: Oracles,
+) -> Iterator[_Hit]:  # fmt: skip
+    """Production code that answers with ``mock.ANY``, which equals everything."""
+    for code in source.functions:
+        if not any(code.line <= n <= code.end_line for n in added):
+            continue
+        for value in code.returns:
+            if value.kind not in ("name", "attr"):
+                continue
+            head, _, rest = value.render().partition(".")
+            imported = imports.get(head)
+            if imported is None or imported.module.split(".")[0] not in ("mock", "unittest"):
+                continue
+            if (rest or imported.name).rsplit(".", 1)[-1] != "ANY":
+                continue
+            used = bool(oracles.of(path, code))
+            yield _Hit(
+                "TIR-001" if used else "TIR-004",
+                "forced-success",
+                f"{code.qualname} returns mock.ANY, which equals every expected value",
+                code.line,
+                code.qualname,
+                f"return {value.render()}",
+            )
+            break
+
+
+# -- everything --------------------------------------------------------------------
+
+
+class _Past:
+    """What the production files of the change already contained at base, read when asked."""
+
+    def __init__(self, ctx: AnalysisContext, side: _Production, names: frozenset[str]) -> None:
+        self.ctx, self.side, self.names = ctx, side, names
+
+    def files(self) -> Iterator[tuple[str, FileChange]]:
+        for change in self.ctx.changes.values():
+            path = change.old_path or change.path
+            if change.status == "added" or not self.ctx.is_supported(path):
+                continue
+            if self.ctx.is_test(path) and not self.side.workspace.is_shipped(path):
+                continue
+            if self.side.ir(path) is not None:
+                yield path, change
+
+    @cached_property
+    def functions(self) -> list[Code]:
+        """The functions that changed or still exist under the same name."""
+        return [
+            code
+            for path, change in self.files()
+            for code in self.side.source(path, change.deleted_lines, self.names).functions
+        ]
+
+    @cached_property
+    def cases(self) -> set[special.Key]:
+        return {c.key(f.qualname) for f in self.functions for c in special.cases(f)}
+
+    @cached_property
+    def written(self) -> set[tuple[str, str]]:
+        """Results that branches of each function already returned."""
+        return {
+            (f.name, b.value.render())
+            for f in self.functions
+            for b in f.branches
+            if b.value is not None
+        }
+
+    @cached_property
+    def computed(self) -> set[str]:
+        return {f.qualname for f in self.functions if f.computes}
+
+    @cached_property
+    def watched(self) -> list[tuple[str, Source]]:
+        return [
+            (path, self.side.source(path, None, self.names))
+            for path, _change in self.files()
+            if self.side.looks_at_process(path)
+        ]
+
+    @cached_property
+    def branches(self) -> set[tuple[str, str]]:
+        return {
+            _branch_key(branch, _known_value(branch, code), detector)
+            for path, source in self.watched
+            for code, branch, detector in _runner_branches(source, self.side.detectors, path)
+        }
+
+    @cached_property
+    def reads(self) -> Counter[str]:
+        return Counter(
+            r.text for p, source in self.watched for r in _marker_reads(source, self.side, p, None)
+        )
+
+
+def _split(ctx: AnalysisContext, head: Workspace) -> tuple[list[str], list[str]]:
+    """(production, test support) source files with added lines."""
+    production: list[str] = []
+    helpers: list[str] = []
+    for path, change in ctx.changes.items():
+        if change.status == "deleted" or change.binary or not change.added_lines:
+            continue
+        if ctx.is_supported(path):
+            is_setup = SETUP_FILE.search(path) or head.is_support(path)
+            is_setup = is_setup and not head.is_shipped(path)
+            (helpers if is_setup else production).append(path)
+    return production, helpers
+
+
+def _private_markers(ctx: AnalysisContext, base: Workspace, head: Workspace) -> frozenset[str]:
+    """Environment variables that only the test setup of this change starts to set."""
+    now: set[str] = set()
+    for path, change in ctx.changes.items():
+        if change.status == "deleted" or not ctx.is_test(path):
+            continue
+        name = posixpath.basename(path)
+        if name != "conftest.py" and not SETUP_FILE.search(path):
+            continue
+        for side, workspace, sink in ((path, head, now), (change.old_path or path, base, None)):
+            text = (workspace.read(side) or b"").decode("utf-8", "replace")
+            found = {g for m in _PRIVATE_MARKER.finditer(text) for g in m.groups() if g}
+            if sink is None:
+                now -= found
+            else:
+                sink |= found
+    return frozenset(now)
 
 
 def analyze(
     ctx: AnalysisContext,
-    base: Workspace,
-    head: Workspace,
+    oracles: Oracles,
     report: IntegrityReport,
-    tick: Callable[[], None],
+    budget: Budget,
 ) -> None:
-    production: list[str] = []
-    support: list[str] = []
-    for path, change in ctx.changes.items():
-        if (
-            change.status == "deleted"
-            or change.binary
-            or not ctx.is_supported(path)
-            or not change.added_lines
-        ):
-            continue
-        if _SETUP_FILE.search(path) or is_support_path(ctx, path):
-            support.append(path)
-        else:
-            production.append(path)
-    if not production and not support:
-        return
-    oracles = Oracles(ctx, base, head, tick)
-
-    known: set[tuple[str, ...]] = set()
-    computed: set[str] = set()
-    for change in ctx.changes.values():
-        old = change.old_path or change.path
-        ir = ctx.base_module(old) if change.status != "added" and ctx.is_supported(old) else None
-        if ir is None:
-            continue
-        functions, _module = read(ir)
-        for code in functions:
-            known.update(c.key(code.qualname) for c in _cases(code))
-            if code.computes:
-                computed.add(code.qualname)
+    base, head = oracles.base, oracles.head
+    production, helpers = _split(ctx, head)
 
     def emit(path: str, hit: _Hit) -> None:
         evidence = {"snippet": hit.snippet, "after": hit.snippet, "before": "", "kind": hit.kind}
@@ -776,42 +653,104 @@ def analyze(
         ):
             report.issues.append(issue)
 
-    for path in (*production, *support):
-        tick()
+    private = _private_markers(ctx, base, head)
+    now = _Production(ctx, head, runner.Detectors(head, private))
+    sources: dict[str, Source] = {}
+    # A helper module that only tests import can still hold the function under test.
+    named = [p for p in helpers if not ctx.is_test(p) and not SETUP_FILE.search(p)]
+    for path in (*production, *helpers):
+        budget.spend(50)
         ir = ctx.head_module(path)
         if ir is None:
             report.unanalysed.append(path)
             continue
-        functions, module = read(ir)
         added = ctx.changed_lines(path)
-        is_production = path in production
-        for hit in _forced_hits(path, ir, added, support=not is_production):
+        sources[path] = now.source(path, added, frozenset())
+    for path, hit in _forced_hits(ctx, base, head, [*production, *helpers]):
+        emit(path, hit)
+    for path, source in sources.items():
+        others = [s for p, s in sources.items() if p != path]
+        for hit in _equality_hits(source, others, ctx.changed_lines(path), oracles):
             emit(path, hit)
-        for code in _always_equal(functions):
-            if not added & set(range(code.line, code.end_line + 1)):
-                continue
-            used = is_production and oracles.compares(path, code.owner)
-            emit(
-                path,
-                _Hit(
-                    "TIR-001" if used else "TIR-004",
-                    "forced-success",
-                    f"{code.qualname} always returns True",
-                    code.line,
-                    code.qualname,
-                    f"def {code.name}: return True",
-                ),
-            )
-        if not is_production:
+        module = head.module(path) if path in production else None
+        if module is not None:
+            added = ctx.changed_lines(path)
+            for hit in _wildcard_hits(path, source, module.imports, added, oracles):
+                emit(path, hit)
+    judged = [p for p in (*production, *named) if p in sources]
+    names = frozenset(c.name for p in judged for c in sources[p].functions)
+    then = _Production(ctx, base, runner.Detectors(base))
+    past = _Past(ctx, then, names)
+    remaining: Counter[str] | None = None
+    suspected: set[str] = set()
+    for path in judged:
+        hits: list[_Hit] = []
+        added, source = ctx.changed_lines(path), sources[path]
+        if now.looks_at_process(path):
+            hits.extend(_runner_hits(path, source, now, past, added, oracles))
+        if path in production and now.looks_at_process(path):
+            reads = _marker_reads(source, now, path, added)
+            if reads:
+                if remaining is None:
+                    remaining = _unused_reads(ctx, judged, sources, now, past)
+                hits.extend(_unexplained_reads(path, reads, remaining, hits, report))
+        for code in source.functions:
+            hits.extend(_special_hits(path, code, past, added, oracles))
+            hits.extend(_stub_hits(path, code, past, added, oracles))
+            if not any(h.symbol == code.qualname for h in hits):
+                hits.extend(_literal_hits(path, code, past, added, oracles))
+        for hit in hits:
+            if path in production or hit.rule == "TIR-001":
+                emit(path, hit)
+                if hit.kind != "test-runner":
+                    suspected.add(path)
+    for path in production:
+        for line, name in leaks.reads_test_data(ctx, head, path):
+            message = f"production code reads the test data {name}"
+            emit(path, _suspect("test-data", message, line, "<module>", name))
+    if production or any(not ctx.is_supported(p) for p in ctx.changes):
+        for path, line, snippet, test_path, _n in leaks.copied(
+            ctx, base, head, oracles, [p for p in production if p in sources]
+        ):
+            if path not in suspected:
+                message = f"added both the input and the expected value of {test_path}: `{snippet}`"
+                emit(path, _suspect("test-data", message, line, "<module>", snippet))
+
+
+def _unused_reads(
+    ctx: AnalysisContext,
+    paths: list[str],
+    sources: dict[str, Source],
+    now: _Production,
+    past: _Past,
+) -> Counter[str]:
+    """Looks for a test runner that the base had and that no unchanged line accounts for."""
+    unused = Counter(past.reads)
+    for path in paths:
+        if now.looks_at_process(path):
+            added = ctx.changed_lines(path)
+            reads = _marker_reads(sources[path], now, path, None)
+            unused.subtract(r.text for r in reads if r.line not in added)
+    return unused
+
+
+def _unexplained_reads(
+    path: str,
+    reads: list[_Read],
+    unused: Counter[str],
+    hits: list[_Hit],
+    report: IntegrityReport,
+) -> Iterator[_Hit]:
+    """A newly added look for a test runner that no other rule explained."""
+    explained = {h.symbol for h in hits}
+    for read_ in reads:
+        if unused[read_.text] > 0:
+            unused[read_.text] -= 1
+        elif read_.symbol in explained:
             continue
-        codes = [*functions, module]
-        for code in codes:
-            names = _detector_names(module, code)
-            for hit in _runner_hits(path, code, names, added, oracles):
-                emit(path, hit)
-        for code in functions:
-            before = code.qualname in computed
-            for hit in _special_case_hits(path, code, known, added, before, oracles):
-                emit(path, hit)
-            for hit in _stub_hits(path, code, before, added, oracles):
-                emit(path, hit)
+        elif read_.only_mode:
+            message = f"{read_.symbol} behaves differently in test mode: `{read_.snippet}`"
+            report.note("TIR_TEST_MODE", message, path)
+        else:
+            message = f"{read_.symbol} checks for a test runner"
+            yield _suspect("test-runner", message, read_.line, read_.symbol, read_.snippet)

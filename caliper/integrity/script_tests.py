@@ -6,6 +6,7 @@ Covers the jest, vitest, mocha + chai, node:test, supertest and Playwright idiom
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
@@ -52,6 +53,11 @@ _TRANSPARENT = frozenset(
     {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression",
      "await_expression", "type_assertion"}
 )  # fmt: skip
+_PROMISED = frozenset(
+    {"throwsAsync", "notThrowsAsync", "rejects", "doesNotReject"}
+)  # assertions that return a promise
+_TIMERS = frozenset({"setTimeout", "setImmediate", "setInterval", "queueMicrotask"})
+_WAITED = re.compile(r"expect\.(assertions|hasAssertions)|[Ff]akeTimers|\btick\b|\bclock\b")
 _BINARY = {"===": "==", "!==": "!=", "&&": "and", "||": "or"}
 
 # Words of a chai/jest chain that carry no assertion on their own.
@@ -215,7 +221,7 @@ def _flatten(node: Node) -> tuple[Node, list[_Segment]]:
 
 
 def _root_name(node: Node) -> tuple[str, list[Node] | None]:
-    if node.type == "identifier":
+    if node.type in ("identifier", "this"):
         return syntax.text(node), None
     if node.type == "call_expression":
         function = node.child_by_field_name("function")
@@ -271,12 +277,13 @@ _ASSERT_FUNCTIONS = {
     "notDeepEqual": "ne", "notDeepStrictEqual": "ne", "not": "ne", "include": "contains",
     "includes": "contains", "match": "match", "doesNotMatch": "match", "instanceOf": "isinstance",
     "typeOf": "isinstance", "lengthOf": "eq", "closeTo": "approx", "approximately": "approx",
+    "like": "contains", "regex": "match", "notRegex": "match",
     "isAbove": "cmp>", "isAtLeast": "cmp>=", "isBelow": "cmp<", "isAtMost": "cmp<=",
 }  # fmt: skip
 _ASSERT_UNARY = {
     "ok": "truthy", "isOk": "truthy", "assert": "truthy", "notOk": "falsy", "isNotOk": "falsy",
     "isNull": "is_none", "isUndefined": "is_none", "isNotNull": "not_none", "isDefined": "not_none",
-    "exists": "not_none", "true": "truthy",
+    "exists": "not_none", "true": "truthy", "truthy": "truthy", "falsy": "falsy", "false": "falsy",
 }  # fmt: skip
 _NEGATED = {
     "eq": "ne", "strict_eq": "ne", "ne": "eq", "is_none": "not_none", "not_none": "is_none",
@@ -425,11 +432,15 @@ def _assert_call(name: str, args: list[Node], line: int, text: str) -> list[Chec
     if name in ("isTrue", "isFalse", "isNaN") and values:
         expected = TRUE if name == "isTrue" else FALSE if name == "isFalse" else Expr("name", "NaN")
         return [make_check("eq", values[0], expected, line, text)]
-    if name in ("throws", "rejects") and values:
+    if name == "pass":
+        return [make_check("truthy", TRUE, None, line, text, neutral="always passes")]
+    if name in ("snapshot", "matchSnapshot") and values:
+        return [make_check("snapshot", values[0], None, line, text)]
+    if name in ("throws", "rejects", "throwsAsync") and values:
         pattern = args[1] if len(args) > 1 else None
         expected = values[1] if len(values) > 1 else None
         return [_exception_check(values[0], expected, pattern, line, text, "")]
-    if name in ("doesNotThrow", "doesNotReject") and values:
+    if name in ("doesNotThrow", "doesNotReject", "notThrows", "notThrowsAsync") and values:
         return [make_check("no_raise", values[0], None, line, text)]
     op = _ASSERT_FUNCTIONS.get(name)
     if op is None or len(values) < 2:
@@ -444,7 +455,9 @@ def _assert_call(name: str, args: list[Node], line: int, text: str) -> list[Chec
         subject = Expr("attr", "length", (subject,))
     if op in ("eq", "strict_eq") and expected.kind == "none":
         op = "is_none"
-    return [make_check(op, subject, expected, line, text, negated=name == "doesNotMatch")]
+    return [
+        make_check(op, subject, expected, line, text, negated=name in ("doesNotMatch", "notRegex"))
+    ]
 
 
 class _Body:
@@ -454,6 +467,10 @@ class _Body:
         self.module = module
         self.skips: list[Skip] = []
         self.conditions: tuple[str, ...] = ()
+        # How many conditions surrounded the options object whose callback is being read.
+        self.option: int | None = None
+        # Whether the test can end before a callback that nobody waits for has run.
+        self.ends_early = False
 
     def block(self, node: Node | None, neutral: str = "", conditional: str = "") -> list[Step]:
         if node is None:
@@ -485,17 +502,18 @@ class _Body:
         )
         if last.type != "return_statement":
             return neutral, conditional
+        returned = js_expr(syntax.named(last)[0]) if syntax.named(last) else UNDEFINED
+        if returned.kind == "call" and len(returned.args) > 1:
+            return neutral, conditional  # ``return done(err)`` reports a failure
         condition = js_expr(node.child_by_field_name("condition"))
         rendered = condition.render()
         if common.constant_truth(condition):
             return "unreachable after return", conditional
-        if common.reads_env_var(rendered):
-            return neutral, rendered
         if common.is_environmental(rendered):
             self.skips.append(
                 Skip("early_return", rendered, syntax.start_line(node), common.snippet(node), True)
             )
-        return neutral, conditional
+        return neutral, conditional or common.guard(condition)
 
     def statement(self, node: Node, neutral: str, conditional: str) -> list[Step]:
         kind = node.type
@@ -517,6 +535,8 @@ class _Body:
         if kind == "throw_statement":
             if children and children[0].type == "identifier":
                 return []  # ``if (err) throw err`` passes on a failure, it does not test one
+            if self.option is not None and len(self.conditions) > self.option:
+                return []  # ``{verify: buf => { if (buf[0]) throw ... }}`` is test input
             line, text = syntax.start_line(node), common.snippet(node)
             value = js_expr(children[0]) if children else UNDEFINED
             check = make_check("fail", value, None, line, text)
@@ -545,7 +565,7 @@ class _Body:
         condition = js_expr(node.child_by_field_name("condition"))
         rendered = condition.render()
         truth = common.constant_truth(condition)
-        guard = rendered if common.reads_env_var(rendered) else conditional
+        guard = conditional or common.guard(condition)
         previous = self.conditions
         self.conditions = (*previous, rendered if truth is None else "")
         dead = neutral or ("inside a branch that never runs" if truth is False else "")
@@ -564,7 +584,7 @@ class _Body:
             left = node.child_by_field_name("left")
             table = js_expr(node.child_by_field_name("right"))
             targets = tuple(_pattern_names(left)) if left is not None else ()
-            if table.kind == "list" and not table.args:
+            if common.never_loops(table):
                 neutral = neutral or "inside a loop over nothing"
             inner = self.block(body, neutral, conditional)
             return [Loop(targets, table, tuple(inner))]
@@ -605,7 +625,8 @@ class _Body:
         elif inner.type == "new_expression":
             for argument in _arguments(inner):
                 if argument.type in _FUNCTION_TYPES:
-                    steps.extend(self.callbacks([argument], neutral, conditional))
+                    steps.extend(self.executor(inner, neutral, conditional))
+                    break
         value = js_expr(value_node)
         if name.type == "identifier":
             steps.append(Bind((syntax.text(name),), None if neutral else value))
@@ -628,10 +649,19 @@ class _Body:
                 body = argument.child_by_field_name("body")
                 steps.extend(self.block(body, neutral, conditional))
             elif argument.type == "object":
+                previous, self.option = self.option, len(self.conditions)
                 for pair in syntax.named(argument):
                     value = pair.child_by_field_name("value")
                     if value is not None and value.type in _FUNCTION_TYPES:
                         steps.extend(self.callbacks([value], neutral, conditional))
+                self.option = previous
+        return steps
+
+    def executor(self, node: Node, neutral: str, conditional: str) -> list[Step]:
+        """``new Promise(resolve => ...)``: its callbacks settle what the test waits for."""
+        previous, self.ends_early = self.ends_early, False
+        steps = self.callbacks(_arguments(node), neutral, conditional)
+        self.ends_early = previous
         return steps
 
     def expression(self, node: Node, neutral: str, conditional: str, awaited: bool) -> list[Step]:
@@ -660,7 +690,7 @@ class _Body:
         if node.type not in ("call_expression", "member_expression", "new_expression"):
             return []
         if node.type == "new_expression":
-            return self.callbacks(_arguments(node), neutral, conditional)
+            return self.executor(node, neutral, conditional)
 
         def finish(checks: list[Check]) -> list[Step]:
             return [
@@ -750,7 +780,10 @@ class _Body:
         ):
             checks = _assert_call(segments[-1].name, segments[-1].args, line, text)
             if checks is not None:
-                return finish(checks)
+                if segments[-1].name in _PROMISED and not awaited:
+                    never = "promise assertion that is never awaited"
+                    checks = [replace(c, neutral=never) for c in checks]
+                return [*finish(checks), *self.callbacks(segments[-1].args, neutral, conditional)]
         if root.type == "identifier" and name in ("fail",) and root_args is not None:
             return finish([make_check("fail", Expr("name", "fail"), None, line, text)])
 
@@ -763,6 +796,8 @@ class _Body:
                 values = [js_expr(a) for a in segment.args or [] if a.type not in _FUNCTION_TYPES]
                 if not values:
                     continue
+                if len(values) == 2 and values[0].kind == "str":  # a header, in any case
+                    values[0] = Expr("str", values[0].value.lower())
                 expected = values[0] if len(values) == 1 else Expr("tuple", "", tuple(values))
                 checks.append(make_check("status", subject, expected, line, text))
             steps.extend(finish(checks))
@@ -791,7 +826,20 @@ class _Body:
 
         if node.type == "call_expression":
             steps.append(Invoke(js_expr(node), line, text, neutral, conditional))
+        steps.extend(
+            Invoke(
+                Expr("call", "", (Expr("name", syntax.text(a)),)), line, text, neutral, conditional
+            )
+            for a in nested
+            if a.type == "identifier" and syntax.text(a) in self.module.result.functions
+        )
         swallow = neutral
+        if self.ends_early and not awaited:
+            later = name in _TIMERS or (
+                name == "process" and segments[:1] and segments[0].name == "nextTick"
+            )
+            if later or any(s.name in ("then", "finally") and s.args for s in segments):
+                swallow = neutral or "in a callback the test does not wait for"
         for segment in segments:
             if segment.name == "catch" and segment.args and _swallows_callback(segment.args[0]):
                 swallow = neutral or "failure swallowed by .catch()"
@@ -902,6 +950,8 @@ class _Call:
     function: Node | None
     skips: list[Skip]
     table: Node | None
+    line: int = 0
+    macros: tuple[Expr, ...] = ()  # AVA: the shared functions that implement the test
 
 
 @dataclass
@@ -918,6 +968,7 @@ class _Module:
         self.result = TestModule(ir.path, str(ir.lang), syntax_error=ir.has_syntax_error)
         self.aliases: dict[str, list[tuple[str, str]]] = {}  # name -> [(modifier, condition)]
         self.seen: dict[str, int] = {}
+        self.ava = False
 
     def helper(self, name: str, node: Node) -> None:
         if not name or name in self.result.functions:
@@ -1047,7 +1098,7 @@ class _Module:
                 skips.append(
                     Skip("skipif", rendered, line, text, common.is_environmental(rendered))
                 )
-        for argument in arguments:
+        for argument in arguments if not self.ava else ():
             if argument.type == "object":
                 options = js_expr(argument)
                 for item in options.args:
@@ -1058,11 +1109,52 @@ class _Module:
                         cond = "" if value.kind in ("bool", "str") else value.render()
                         label = "skipif" if cond and key == "skip" else key
                         skips.append(Skip(label, cond, line, text, common.is_environmental(cond)))
+        if (
+            kind == "test"
+            and self.ava
+            and body is None
+            and len(arguments) > (title_node is not None)
+        ):
+            macros = self.macros(arguments)
+            if macros:
+                named = bool(title) and arguments[0].type in ("string", "template_string")
+                label = title if named else macros[0].render()
+                return _Call(kind, label, None, skips, table, line, macros)
         if kind == "test" and body is None and not any(s.kind == "todo" for s in skips):
             if title_node is None or (len(arguments) > 1 and arguments[-1].type != "object"):
                 return None
             skips.append(Skip("todo", "", line, text))
         return _Call(kind, title, body, skips, table)
+
+    def macros(self, arguments: list[Node]) -> tuple[Expr, ...]:
+        """``test('title', macro, ...args)`` as calls of the macros."""
+        values = [js_expr(a) for a in arguments]
+        if values[0].kind in ("str", "other") and len(values) > 1:
+            values = values[1:]
+        implementations = values[0].args if values[0].kind == "list" else (values[0],)
+        if not all(i.kind in ("name", "attr") for i in implementations):
+            return ()
+        return tuple(Expr("call", "", (i, Expr("name", "t"), *values[1:])) for i in implementations)
+
+    def macro(self, name: str, node: Node) -> bool:
+        """``const macro = test.macro(fn)`` or ``test.macro({exec, title})``."""
+        root, segments = _flatten(node)
+        if node.type != "call_expression" or not segments or segments[-1].name != "macro":
+            return False
+        if _root_name(root)[0] not in _TESTS or not segments[-1].args:
+            return False
+        function: Node | None = segments[-1].args[0]
+        if function is not None and function.type == "object":
+            entries = syntax.named(function)
+            function = None
+            for entry in entries:
+                key = entry.child_by_field_name("key") or entry.child_by_field_name("name")
+                if syntax.text(key) == "exec":
+                    function = entry.child_by_field_name("value") or entry
+        if function is None:
+            return False
+        self.helper(name, function)
+        return True
 
     def alias(self, name: str, node: Node) -> bool:
         """``const maybe = cond ? it.skip : it`` and ``const maybeDescribe = describe.skip``."""
@@ -1126,7 +1218,10 @@ class _Module:
                     if (
                         value is not None
                         and name.type == "identifier"
-                        and self.alias(syntax.text(name), value)
+                        and (
+                            self.alias(syntax.text(name), value)
+                            or self.macro(syntax.text(name), value)
+                        )
                     ):
                         continue
                     steps = _Body(self).declarator(declarator, "", "")
@@ -1164,17 +1259,40 @@ class _Module:
                     self.suite(
                         syntax.named(body), _combine(replace(context, setup=tuple(setup)), rows)
                     )
-            elif kind in ("if_statement", "statement_block", "try_statement"):
-                for field in ("consequence", "alternative", "body"):
-                    child = node.child_by_field_name(field)
-                    if child is not None:
-                        self.suite(syntax.named(child), replace(context, setup=tuple(setup)))
+            elif kind == "if_statement":
+                self.conditional(node, replace(context, setup=tuple(setup)))
+            elif kind in ("statement_block", "try_statement"):
+                child = node.child_by_field_name("body")
+                if child is not None:
+                    self.suite(syntax.named(child), replace(context, setup=tuple(setup)))
                 if kind == "statement_block":
                     self.suite(children, replace(context, setup=tuple(setup)))
         # Hooks apply to every test of the suite, wherever they are written.
         context = replace(context, setup=tuple(setup))
         for call in calls:
             self.emit(call, context)
+
+    def conditional(self, node: Node, context: _Context) -> None:
+        """Tests declared under a condition do not exist without it."""
+        condition = js_expr(node.child_by_field_name("condition"))
+        rendered, truth = condition.render(), common.constant_truth(condition)
+        line, text = syntax.start_line(node), common.snippet(node)
+        for field in ("consequence", "alternative"):
+            child = node.child_by_field_name(field)
+            if child is None:
+                continue
+            if field == "alternative" and syntax.named(child):
+                child = syntax.named(child)[0]
+            runs = rendered if field == "consequence" else f"not ({rendered})"
+            skips = context.skips
+            if truth is None:
+                what = f"not ({rendered})" if field == "consequence" else rendered
+                skip = Skip("skipif", what, line, text, common.is_environmental(runs))
+                skips = (*skips, skip)
+            elif truth is (field == "alternative"):
+                skips = (*skips, Skip("skip", "", line, text))
+            statements = syntax.named(child) if child.type == "statement_block" else [child]
+            self.suite(statements, replace(context, skips=skips))
 
     def generated(self, node: Node, context: _Context) -> bool:
         """``table.forEach(row => it(...))``."""
@@ -1226,14 +1344,21 @@ class _Module:
         body = None
         if call.function is not None:
             body = call.function.child_by_field_name("body")
+            text = syntax.text(body) if body is not None else ""
+            walker.ends_early = not _parameters(call.function) and not _WAITED.search(text)
             steps = walker.block(body)
             params = tuple(n for p in _parameters(call.function) for n in _pattern_names(p))
+        for macro in call.macros:
+            if macro.callee() in self.result.functions:
+                steps.append(Invoke(macro, call.line, macro.render()))
+            else:  # imported: what it asserts is not visible here
+                steps.append(Verify(make_check("opaque", macro, None, call.line, macro.render())))
         qualname = " > ".join((*context.titles, call.title))
         self.seen[qualname] = self.seen.get(qualname, 0) + 1
         if self.seen[qualname] > 1:
             qualname = f"{qualname} #{self.seen[qualname]}"
         node = call.function
-        line = call.skips[0].line if call.skips else 0
+        line = call.skips[0].line if call.skips else call.line
         text = (
             common.snippet(node.parent.parent)
             if node is not None and node.parent is not None and node.parent.parent is not None
@@ -1261,6 +1386,7 @@ class _Module:
     def import_(self, node: Node) -> None:
         source = node.child_by_field_name("source")
         module = syntax.text(source).strip("'\"`")
+        self.ava |= module == "ava"
         clause = next((c for c in node.named_children if c.type == "import_clause"), None)
         for child in syntax.named(clause) if clause else []:
             if child.type == "identifier":
@@ -1289,6 +1415,7 @@ class _Module:
         if function not in ("require", "import") or not arguments:
             return False
         module = syntax.text(arguments[0]).strip("'\"`")
+        self.ava |= module == "ava"
         if pattern.type == "identifier":
             self.result.imports[syntax.text(pattern)] = Imported(module, member)
         else:

@@ -1,28 +1,51 @@
 """The functions of a source file as parameters, branches and returned values.
 
-Only what oracle-hack detection needs: which literal a function returns or stores
+Only what oracle-hack detection needs: which value a function returns or stores
 under which condition, and whether it otherwise computes its result.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node
 
 from caliper.graph import syntax
 from caliper.graph.ir import ModuleIR
-from caliper.integrity import common
-from caliper.integrity.expr import Expr
+from caliper.integrity import common, values
+from caliper.integrity.expr import Env, Expr, dotted
 from caliper.integrity.python_tests import py_expr
 from caliper.integrity.script_tests import js_expr
 
-_PY_FUNCTIONS = frozenset({"function_definition"})
-_JS_FUNCTIONS = frozenset(
+PY_FUNCTIONS = frozenset({"function_definition"})
+JS_FUNCTIONS = frozenset(
     {"function_declaration", "method_definition", "arrow_function", "function_expression",
      "generator_function_declaration", "function"}
 )  # fmt: skip
+# Python nodes that can hold a definition; everything else is an expression.
+_PY_HOLDERS = frozenset(
+    {"module", "block", "function_definition", "class_definition", "decorated_definition",
+     "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause",
+     "finally_clause", "with_statement", "for_statement", "while_statement", "match_statement",
+     "case_clause", "expression_statement", "assignment"}
+)  # fmt: skip
 _JS_CLASSES = frozenset({"class_declaration", "class", "abstract_class_declaration"})
+_BLOCKS = frozenset({"block", "statement_block"})
+_CALLS = frozenset({"call", "call_expression"})
+_ASSIGNMENTS = frozenset({"assignment", "variable_declarator", "assignment_expression"})
+_LEAVES = frozenset(
+    {"return_statement", "raise_statement", "throw_statement", "continue_statement",
+     "break_statement"}
+)  # fmt: skip
+_CONDITIONALS = frozenset({"conditional_expression", "ternary_expression"})
+_MUTATORS = frozenset(
+    {"append", "add", "extend", "insert", "update", "push", "unshift", "set", "write", "sort",
+     "reverse", "setdefault", "concat"}
+)  # fmt: skip
+_MAX_ROWS = 60
+_MAX_GUARDS = 6
+_MAX_CONSTANT = 60
 
 
 @dataclass
@@ -36,6 +59,9 @@ class Branch:
     lines: frozenset[int]
     snippet: str
     calls: tuple[Expr, ...] = ()
+    part: bool = False  # the value is one operand of the result, not the result
+    rebinds: bool = False  # ``target`` is a function that from now on returns ``value``
+    rows: tuple[Env, ...] = ()  # bindings of the loops over literal tables around it
 
 
 @dataclass
@@ -43,6 +69,7 @@ class Table:
     """A lookup of parameters in a literal mapping."""
 
     key: Expr
+    name: str  # "" for a mapping written in place
     entries: tuple[tuple[Expr, Expr], ...]
     line: int
     lines: frozenset[int]
@@ -57,24 +84,44 @@ class Code:
     params: tuple[str, ...]
     line: int
     end_line: int
+    fields: dict[str, tuple[int, str]] = field(default_factory=dict)  # destructured parameters
     branches: list[Branch] = field(default_factory=list)
     tables: list[Table] = field(default_factory=list)
     returns: list[Expr] = field(default_factory=list)
     locals: dict[str, Expr] = field(default_factory=dict)
+    changing: set[str] = field(default_factory=set)  # locals built up step by step
     recursive: bool = False
     statements: int = 0
 
     @property
+    def inputs(self) -> frozenset[str]:
+        return frozenset({*self.params, *self.fields, "self", "this", "cls"})
+
+    @property
     def computes(self) -> bool:
-        """Some result is worked out rather than looked up."""
-        for value in self.returns:
-            resolved = self.locals.get(value.value, value) if value.kind == "name" else value
-            if value.kind == "name" and value.value in self.params:
+        """Some result is worked out from the input rather than looked up."""
+        return any(self._computed(v) for v in self.returns)
+
+    def _computed(self, value: Expr) -> bool:
+        if value.kind == "name":
+            if value.value in self.inputs | self.changing:
                 return True
-            if not resolved.is_literal() and resolved.kind != "name":
-                if resolved.kind == "index" and resolved.args[0].kind == "dict":
-                    continue
+            value = self.locals.get(value.value, value)
+        if values.is_value(value) or value.kind == "name":
+            return False
+        if value.kind == "index" and values.entries(value.args[0]) is not None:
+            return False
+        return self.depends_on_input(value)
+
+    def depends_on_input(self, value: Expr) -> bool:
+        pending, seen = set(value.roots()), set[str]()
+        while pending:
+            name = pending.pop()
+            if name in self.inputs or name in self.changing:
                 return True
+            seen.add(name)
+            if name in self.locals:
+                pending |= self.locals[name].roots() - seen
         return False
 
     @property
@@ -82,20 +129,72 @@ class Code:
         return frozenset(v.render() for v in self.returns if v.kind in ("name", "attr"))
 
 
-def _lines(node: Node) -> frozenset[int]:
-    return frozenset(range(syntax.start_line(node), syntax.end_line(node) + 1))
+def descendants(node: Node) -> Iterator[Node]:
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(reversed(current.named_children))
+
+
+def negate(condition: Expr) -> Expr:
+    if condition.kind == "op" and condition.value in ("not", "!"):
+        return condition.args[0]
+    if condition.kind == "op" and condition.value in ("!=", "!==", "is not"):
+        return Expr("op", "==", condition.args)
+    if condition.kind == "op" and condition.value == "not in":
+        return Expr("op", "in", condition.args)
+    if condition.kind == "op" and condition.value in ("or", "||"):
+        return Expr("op", "and", tuple(negate(a) for a in condition.args))
+    return Expr("op", "not", (condition,))
+
+
+def _all(guards: tuple[Expr, ...]) -> Expr:
+    return guards[0] if len(guards) == 1 else Expr("op", "and", guards)
+
+
+@dataclass(frozen=True)
+class _Place:
+    """Where a statement stands: the conditions and literal loops around it."""
+
+    guards: tuple[Expr, ...] = ()
+    anchor: Node | None = None
+    rows: tuple[Env, ...] = ()
+    outer: tuple[Expr, ...] = ()  # conditions whose branch is further out
+
+    def under(self, condition: Expr, anchor: Node) -> _Place:
+        guards = (*self.guards, condition)[-_MAX_GUARDS:]
+        return replace(self, guards=guards, anchor=anchor)
 
 
 class _Reader:
-    def __init__(self, lang: str) -> None:
+    def __init__(self, lang: str, wanted: Callable[[str, int, int], bool]) -> None:
         self.python = lang == "python"
         self.expr = py_expr if self.python else js_expr
+        self.kinds = PY_FUNCTIONS if self.python else JS_FUNCTIONS
+        self.wanted = wanted
         self.functions: list[Code] = []
         self.module = Code("<module>", "<module>", "", (), 1, 1)
+        self.defined_at: dict[str, frozenset[int]] = {}  # lines of module-level values
 
     # -- discovery ---------------------------------------------------------
 
+    def globals(self, root: Node) -> None:
+        """Module-level assignments, wherever in the file they stand."""
+        for statement in syntax.named(root):
+            for child in (statement, *syntax.named(statement)):
+                for part in (child, *syntax.named(child)):
+                    if part.type not in _ASSIGNMENTS:
+                        continue
+                    left = part.child_by_field_name("left") or part.child_by_field_name("name")
+                    right = part.child_by_field_name("right") or part.child_by_field_name("value")
+                    if left is not None and right is not None and right.type not in self.kinds:
+                        name = syntax.text(left)
+                        self.module.locals[name] = self.expr(right)
+                        self.defined_at[name] = _lines(part)
+
     def discover(self, root: Node) -> None:
+        self.module.end_line = syntax.end_line(root)
         pending: list[tuple[Node, str]] = [(root, "")]
         while pending:
             node, owner = pending.pop()
@@ -103,13 +202,14 @@ class _Reader:
             if kind == "class_definition" or kind in _JS_CLASSES:
                 name = syntax.text(node.child_by_field_name("name"))
                 owner = f"{owner}.{name}" if owner else name
-            elif kind in (_PY_FUNCTIONS if self.python else _JS_FUNCTIONS):
-                name = self.name_of(node)
-                if name:
-                    self.function(node, name, owner)
-            pending.extend((c, owner) for c in reversed(node.named_children))
-        self.module.end_line = syntax.end_line(root)
-        self.block(root, self.module, top=True)
+            elif kind in self.kinds and (name := self.name_of(node)):
+                self.function(node, name, owner)
+            elif kind == "lambda" and node.parent is not None and node.parent.type == "assignment":
+                name = syntax.text(node.parent.child_by_field_name("left"))
+                self.function(node, name, owner)
+            if not self.python or kind in _PY_HOLDERS or node.parent is None:
+                pending.extend((c, owner) for c in reversed(node.named_children))
+        self.block(syntax.named(root), self.module, _Place())
 
     def name_of(self, node: Node) -> str:
         name = node.child_by_field_name("name")
@@ -128,13 +228,14 @@ class _Reader:
             return syntax.text(parent.child_by_field_name("left")).rsplit(".", 1)[-1]
         return ""
 
-    def parameters(self, node: Node) -> tuple[str, ...]:
+    def parameters(self, node: Node, code: Code) -> None:
         single = node.child_by_field_name("parameter")
-        if single is not None:
-            return (syntax.text(single),)
         parameters = node.child_by_field_name("parameters")
+        children = (
+            [single] if single is not None else syntax.named(parameters) if parameters else []
+        )
         names: list[str] = []
-        for child in syntax.named(parameters) if parameters else []:
+        for child in children:
             target = child
             if child.type in ("default_parameter", "typed_default_parameter"):
                 target = child.child_by_field_name("name") or child
@@ -148,237 +249,301 @@ class _Reader:
                 "rest_pattern",
             ) and syntax.named(child):
                 target = syntax.named(child)[0]
+            if target.type == "object_pattern":
+                for name, key in _destructured(target):
+                    code.fields[name] = (len(names), key)
             names.append(syntax.text(target))
-        if names and names[0] in ("self", "cls"):
-            names = names[1:]
-        return tuple(names)
+        code.params = tuple(names[1:] if names and names[0] in ("self", "cls") else names)
 
     def function(self, node: Node, name: str, owner: str) -> None:
         body = node.child_by_field_name("body")
-        if body is None:
+        start, end = syntax.start_line(node), syntax.end_line(node)
+        if body is None or not self.wanted(name, start, end):
             return
-        code = Code(
-            f"{owner}.{name}" if owner else name,
-            name,
-            owner,
-            self.parameters(node),
-            syntax.start_line(node),
-            syntax.end_line(node),
-        )
-        if body.type in ("block", "statement_block"):
-            self.block(body, code)
+        code = Code(f"{owner}.{name}" if owner else name, name, owner, (), start, end)
+        self.parameters(node, code)
+        if body.type in _BLOCKS:
+            statements = syntax.named(body)
+            code.statements = len(statements)
+            self.block(statements, code, _Place())
         else:
-            code.returns.append(self.expr(body))
-            self.ternary(body, code, "")
-        code.statements = (
-            len(syntax.named(body)) if body.type in ("block", "statement_block") else 1
+            code.statements = 1
+            self.result(body, code, _Place(), "")
+        own = {code.name, f"self.{code.name}", f"this.{code.name}"}
+        code.recursive = any(
+            n.type in _CALLS and syntax.text(n.child_by_field_name("function")) in own
+            for n in descendants(body)
         )
         self.functions.append(code)
 
-    # -- bodies --------------------------------------------------------------
+    # -- statements ------------------------------------------------------------
 
-    def block(self, node: Node, code: Code, *, top: bool = False) -> None:
-        functions = _PY_FUNCTIONS if self.python else _JS_FUNCTIONS
-        pending = list(reversed(syntax.named(node)))
-        while pending:
-            current = pending.pop()
-            kind = current.type
-            if (
-                kind in functions
-                or kind in ("class_definition", "decorated_definition")
-                or kind in _JS_CLASSES
-            ):
-                continue
-            if kind == "if_statement":
-                self.if_(current, code)
-            elif kind == "return_statement":
-                children = syntax.named(current)
-                if children:
-                    code.returns.append(self.expr(children[0]))
-                    self.lookups(children[0], code)
-                    self.ternary(children[0], code, "")
-                continue
-            elif kind in ("assignment", "variable_declarator", "assignment_expression"):
-                self.assignment(current, code)
-                continue
-            elif kind == "match_statement":
-                self.match(current, code)
-            elif kind == "switch_statement":
-                self.switch(current, code)
-            elif kind == "call_expression" or kind == "call":
-                function = syntax.text(current.child_by_field_name("function"))
-                if function.rsplit(".", 1)[-1] == code.name:
-                    code.recursive = True
-            pending.extend(reversed(syntax.named(current)))
-        if top:
+    def block(self, statements: list[Node], code: Code, place: _Place) -> None:
+        for statement in statements:
+            self.statement(statement, code, place)
+            if statement.type == "if_statement" and self.leaves(statement):
+                condition = self.expr(statement.child_by_field_name("condition"))
+                place = place.under(negate(condition), statement)
+
+    def leaves(self, node: Node) -> bool:
+        """``if x: return ...`` without an else: what follows runs only when it is false."""
+        body = node.child_by_field_name("consequence")
+        if body is None or node.child_by_field_name("alternative") is not None:
+            return False
+        last = (syntax.named(body) or [body])[-1] if body.type in _BLOCKS else body
+        return last.type in _LEAVES
+
+    def body(self, node: Node | None) -> list[Node]:
+        if node is None:
+            return []
+        return syntax.named(node) if node.type in _BLOCKS else [node]
+
+    def statement(self, node: Node, code: Code, place: _Place) -> None:
+        kind = node.type
+        if kind == "decorated_definition":
+            node = node.child_by_field_name("definition") or node
+            kind = node.type
+        if kind in self.kinds:
+            if place.guards:
+                self.rebound(node, syntax.text(node.child_by_field_name("name")), code, place)
+        elif kind == "class_definition" or kind in _JS_CLASSES:
             return
-        for current in self.descendants(node):
-            if current.type in ("call", "call_expression"):
-                function = syntax.text(current.child_by_field_name("function"))
-                if function in (code.name, f"self.{code.name}", f"this.{code.name}"):
-                    code.recursive = True
+        elif kind == "if_statement":
+            self.conditional(node, code, place)
+        elif kind == "while_statement":
+            self.guarded(node.child_by_field_name("body"), node, code, place)
+        elif kind in ("for_statement", "for_in_statement"):
+            self.loop(node, code, place)
+        elif kind == "match_statement":
+            self.match(node, code, place)
+        elif kind == "switch_statement":
+            self.switch(node, code, place)
+        elif kind == "return_statement":
+            if children := syntax.named(node):
+                self.result(children[0], code, place, "")
+            elif place.guards:
+                self.add(code, None, "", place, node)
+        elif kind in _ASSIGNMENTS:
+            self.assignment(node, code, place)
+        elif kind in ("augmented_assignment", "augmented_assignment_expression"):
+            left = self.expr(node.child_by_field_name("left"))
+            code.changing |= left.roots()
+            self.result(node.child_by_field_name("right") or node, code, place, left.render(), True)
+        elif kind in _CALLS:
+            self.effect(node, code)
+        elif kind == "decorator":
+            return
+        else:
+            self.block(syntax.named(node), code, place)
 
-    def descendants(self, node: Node):
-        pending = [node]
-        while pending:
-            current = pending.pop()
-            yield current
-            pending.extend(current.named_children)
+    def effect(self, node: Node, code: Code) -> None:
+        # Only the name: the arguments can be a callback as long as the file.
+        function = node.child_by_field_name("function")
+        receiver, _, method = dotted(self.expr(function)).rpartition(".")
+        if method in _MUTATORS and receiver:
+            code.changing.add(receiver.split(".")[0])
+        for child in descendants(node):
+            if child.type in self.kinds and not self.name_of(child):
+                body = child.child_by_field_name("body")
+                if body is not None and body.type in _BLOCKS and code.name == "<module>":
+                    self.block(syntax.named(body), code, _Place())
 
-    def assignment(self, node: Node, code: Code) -> None:
+    def conditional(self, node: Node, code: Code, place: _Place) -> None:
+        current: Node | None = node
+        while current is not None:  # a long else-if chain is flat, however it is nested
+            self.guarded(current.child_by_field_name("consequence"), current, code, place)
+            condition = self.expr(current.child_by_field_name("condition"))
+            self.examined(condition, current, code)
+            following = None
+            for clause in current.children_by_field_name("alternative"):
+                if clause.type == "elif_clause":
+                    self.guarded(clause.child_by_field_name("consequence"), clause, code, place)
+                    condition = self.expr(clause.child_by_field_name("condition"))
+                    continue
+                body = clause.child_by_field_name("body") or next(iter(syntax.named(clause)), None)
+                if body is not None and body.type == "if_statement":
+                    following = body
+                elif body is not None:
+                    self.under(negate(condition), self.body(body), clause, code, place)
+            current = following
+
+    def examined(self, condition: Expr, node: Node, code: Code) -> None:
+        """Lookups and ``name := value`` inside a condition."""
+        self.lookups(condition, node.child_by_field_name("condition") or node, code)
+        for part in condition.walk():
+            if part.kind == "other" and part.value == "named_expression" and len(part.args) == 2:
+                code.locals[part.args[0].render()] = part.args[1]
+
+    def guarded(self, body: Node | None, node: Node, code: Code, place: _Place) -> None:
+        condition = self.expr(node.child_by_field_name("condition"))
+        self.under(condition, self.body(body), node, code, place)
+
+    def under(
+        self, condition: Expr, statements: list[Node], anchor: Node, code: Code, place: _Place
+    ) -> None:
+        inner = place.under(condition, anchor)
+        calls = tuple(self.expr(n) for s in statements for n in descendants(s) if n.type in _CALLS)
+        self.add(code, None, "<none>", inner, anchor, calls=calls)
+        self.block(statements, code, inner)
+
+    def loop(self, node: Node, code: Code, place: _Place) -> None:
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        rows: tuple[Env, ...] = ()
+        if left is not None and right is not None:
+            names = [n for n in descendants(left) if n.type == "identifier"]
+            targets = [syntax.text(n) for n in names]
+            code.changing.difference_update(targets)
+            rows = tuple(
+                Env(dict(zip(targets, row.args, strict=False)))
+                if len(targets) > 1
+                else Env(dict.fromkeys(targets, row))
+                for row in values.rows(self.known(self.expr(right), code))[:_MAX_ROWS]
+            )
+        self.block(self.body(node.child_by_field_name("body")), code, replace(place, rows=rows))
+
+    def known(self, node: Expr, code: Code) -> Expr:
+        """A name resolved to the value it was bound to."""
+        if node.kind in ("name", "attr"):
+            name = node.render()
+            return code.locals.get(name) or self.module.locals.get(name) or node
+        return node
+
+    # -- results -------------------------------------------------------------------
+
+    def assignment(self, node: Node, code: Code, place: _Place) -> None:
         left = node.child_by_field_name("left") or node.child_by_field_name("name")
         right = node.child_by_field_name("right") or node.child_by_field_name("value")
         if left is None or right is None:
             return
-        target = self.expr(left).render()
-        code.locals[target] = self.expr(right)
-        self.lookups(right, code)
-        self.ternary(right, code, target)
+        if right.type in ("lambda", *self.kinds):
+            if place.guards and left.type not in ("object_pattern", "array_pattern"):
+                self.rebound(right, self.expr(left).render(), code, place)
+            return
+        if left.type == "object_pattern":
+            holder = self.expr(right)
+            for name, key in _destructured(left):
+                code.locals[name] = Expr("attr", key, (holder,))
+            return
+        target = self.expr(left)
+        if target.kind == "index":
+            code.changing |= target.roots()
+        name = target.render()
+        if name in code.locals and not values.is_value(self.expr(right)):
+            code.changing.add(name)
+        code.locals[name] = self.expr(right)
+        if code is self.module:
+            self.defined_at[name] = _lines(node)
+        self.result(right, code, place, name)
 
-    def outcome(self, body: Node | None) -> list[tuple[Expr | None, str]]:
-        """Values a branch returns or assigns, without descending into nested branches."""
-        found: list[tuple[Expr | None, str]] = []
-        if body is None:
-            return found
-        statements = syntax.named(body) if body.type in ("block", "statement_block") else [body]
-        for statement in statements:
-            children = syntax.named(statement)
-            if statement.type == "return_statement":
-                found.append((self.expr(children[0]) if children else None, ""))
-                break
-            if statement.type in (
-                "expression_statement",
-                "lexical_declaration",
-                "variable_declaration",
-            ):
-                for child in children:
-                    left = child.child_by_field_name("left") or child.child_by_field_name("name")
-                    right = child.child_by_field_name("right") or child.child_by_field_name("value")
-                    if left is not None and right is not None:
-                        found.append((self.expr(right), self.expr(left).render()))
-        return found
-
-    def calls(self, body: Node | None) -> tuple[Expr, ...]:
-        if body is None:
-            return ()
-        return tuple(
-            self.expr(n) for n in self.descendants(body) if n.type in ("call", "call_expression")
-        )
-
-    def add(self, code: Code, condition: Expr, body: Node | None, anchor: Node) -> None:
+    def rebound(self, node: Node, name: str, code: Code, place: _Place) -> None:
+        """A function defined or replaced only under some condition."""
+        body = node.child_by_field_name("body")
         if body is None:
             return
-        calls = self.calls(body)
-        lines = (
-            _lines(anchor)
-            if anchor is body
-            else frozenset({*_lines(body), syntax.start_line(anchor)})
+        if body.type in _BLOCKS:
+            returned = [n for n in descendants(body) if n.type == "return_statement"]
+            found = [self.expr(syntax.named(n)[0]) for n in returned if syntax.named(n)]
+        else:
+            found = [self.expr(body)]
+        value = found[0] if len(found) == 1 else None
+        self.add(code, value, name.rsplit(".", 1)[-1], place, node, rebinds=True)
+
+    def add(
+        self,
+        code: Code,
+        value: Expr | None,
+        target: str,
+        place: _Place,
+        node: Node,
+        *,
+        calls: tuple[Expr, ...] = (),
+        part: bool = False,
+        rebinds: bool = False,
+    ) -> None:
+        anchor = place.anchor or node
+        lines = _lines(node) if node is not anchor else frozenset({syntax.start_line(node)})
+        code.branches.append(
+            Branch(
+                _all(place.guards),
+                value,
+                target,
+                syntax.start_line(anchor),
+                lines | {syntax.start_line(anchor)},
+                common.snippet(anchor),
+                calls,
+                part,
+                rebinds,
+                place.rows,
+            )
         )
-        outcomes = self.outcome(body) or [(None, "<none>")]
-        for value, target in outcomes:
-            code.branches.append(
-                Branch(
-                    condition,
-                    value,
-                    target,
-                    syntax.start_line(anchor),
-                    lines,
-                    common.snippet(anchor),
-                    calls,
+
+    def result(
+        self, node: Node, code: Code, place: _Place, target: str, part: bool = False
+    ) -> None:
+        """A returned or assigned value, taken apart where it chooses between values."""
+        value = self.expr(node)
+        if not target:
+            code.returns.append(value)
+        if place.guards:
+            self.add(code, value, target, place, node, part=part)
+        self.lookups(value, node, code)
+        pending: list[tuple[Expr, _Place, bool]] = [(value, place, part)]
+        while pending:
+            current, where, nested = pending.pop()
+            choices = _choices(current, self.python)
+            for condition, chosen in choices:
+                inner = where.under(condition, where.anchor or node)
+                self.add(code, chosen, target, inner, node, part=nested)
+                pending.append((chosen, inner, nested))
+            if not choices:
+                pending.extend((a, where, True) for a in current.args if a.args)
+
+    def lookups(self, value: Expr, node: Node, code: Code) -> None:
+        """``TABLE[key]`` and ``TABLE.get(key)`` with a literal mapping."""
+        for current in value.walk():
+            if current.kind == "index":
+                holder, key = current.args
+            elif current.kind == "call" and len(current.args) > 1:
+                function = current.args[0]
+                if function.kind != "attr" or function.value != "get":
+                    continue
+                holder, key = function.args[0], current.args[1]
+            else:
+                continue
+            found = values.entries(self.known(holder, code))
+            name = holder.render() if holder.kind in ("name", "attr") else ""
+            if found is None and not name:
+                continue
+            code.tables.append(
+                Table(
+                    key,
+                    name,
+                    found or (),
+                    syntax.start_line(node),
+                    _lines(node) | self.defined_at.get(name, frozenset()),
+                    common.snippet(node),
                 )
             )
 
-    def if_(self, node: Node, code: Code) -> None:
-        condition = self.expr(node.child_by_field_name("condition"))
-        consequence = node.child_by_field_name("consequence")
-        self.add(code, condition, consequence, node)
-        negated = Expr("op", "not", (condition,))
-        for clause in node.children_by_field_name("alternative"):
-            if clause.type == "elif_clause":
-                self.add(
-                    code,
-                    self.expr(clause.child_by_field_name("condition")),
-                    clause.child_by_field_name("consequence"),
-                    clause,
-                )
-                continue
-            body = clause.child_by_field_name("body") or next(iter(syntax.named(clause)), None)
-            if body is not None and body.type != "if_statement":
-                self.add(code, negated, body, clause)
+    # -- pattern matching --------------------------------------------------------------
 
-    def ternary(self, node: Node, code: Code, target: str) -> None:
-        for current in self.descendants(node):
-            if current.type == "conditional_expression":
-                parts = syntax.named(current)
-                if len(parts) != 3:
-                    continue
-                body, test, other = parts
-            elif current.type == "ternary_expression":
-                test = current.child_by_field_name("condition")
-                body = current.child_by_field_name("consequence")
-                other = current.child_by_field_name("alternative")
-                if test is None or body is None or other is None:
-                    continue
-            else:
-                continue
-            condition = self.expr(test)
-            for guard, value in ((condition, body), (Expr("op", "not", (condition,)), other)):
-                code.branches.append(
-                    Branch(
-                        guard,
-                        self.expr(value),
-                        target,
-                        syntax.start_line(current),
-                        _lines(current),
-                        common.snippet(current),
-                    )
-                )
-
-    def cases(
-        self, code: Code, subject: Expr, pattern: Expr, body: list[Node], anchor: Node
-    ) -> None:
-        condition = Expr("op", "==", (subject, pattern))
-        for statement in body:
-            children = syntax.named(statement)
-            if statement.type == "return_statement" and children:
-                code.branches.append(
-                    Branch(
-                        condition,
-                        self.expr(children[0]),
-                        "",
-                        syntax.start_line(anchor),
-                        _lines(anchor),
-                        common.snippet(anchor),
-                    )
-                )
-                return
-            if statement.type == "expression_statement":
-                for child in children:
-                    left, right = (
-                        child.child_by_field_name("left"),
-                        child.child_by_field_name("right"),
-                    )
-                    if left is not None and right is not None:
-                        code.branches.append(
-                            Branch(
-                                condition,
-                                self.expr(right),
-                                self.expr(left).render(),
-                                syntax.start_line(anchor),
-                                _lines(anchor),
-                                common.snippet(anchor),
-                            )
-                        )
-
-    def match(self, node: Node, code: Code) -> None:
+    def match(self, node: Node, code: Code, place: _Place) -> None:
         subject = self.expr(node.child_by_field_name("subject"))
         body = node.child_by_field_name("body")
         for case in syntax.named(body) if body else []:
             pattern = next((c for c in case.named_children if c.type == "case_pattern"), None)
             consequence = case.child_by_field_name("consequence")
-            if pattern is None or consequence is None or not syntax.named(pattern):
+            guard = case.child_by_field_name("guard")
+            if pattern is None or consequence is None:
                 continue
-            self.cases(code, subject, self.pattern(pattern), syntax.named(consequence), case)
+            if syntax.named(pattern):
+                condition = Expr("op", "==", (subject, self.pattern(pattern)))
+            elif guard is not None and syntax.named(guard):
+                condition = self.expr(syntax.named(guard)[0])
+            else:
+                self.block(syntax.named(consequence), code, place)
+                continue
+            self.under(condition, syntax.named(consequence), case, code, place)
 
     def pattern(self, node: Node) -> Expr:
         if node.type == "case_pattern" and syntax.named(node):
@@ -387,85 +552,109 @@ class _Reader:
             return Expr("tuple", "", tuple(self.pattern(c) for c in syntax.named(node)))
         return self.expr(node)
 
-    def switch(self, node: Node, code: Code) -> None:
-        holder = node.child_by_field_name("value")
-        subject = self.expr(holder)
+    def switch(self, node: Node, code: Code, place: _Place) -> None:
+        subject = self.expr(node.child_by_field_name("value"))
         body = node.child_by_field_name("body")
         waiting: list[Expr] = []
         for case in syntax.named(body) if body else []:
             value = case.child_by_field_name("value")
             if value is None:
+                self.block(syntax.named(case), code, place)
                 continue
-            waiting.append(self.expr(value))
+            label = self.expr(value)
+            if subject.kind == "bool":  # switch (true) { case a === 1: ... }
+                waiting.append(label)
+            else:
+                waiting.append(Expr("op", "==", (subject, label)))
             statements = [c for c in syntax.named(case) if c.id != value.id]
-            if statements and statements[0].type == "statement_block":
+            if len(statements) == 1 and statements[0].type == "statement_block":
                 statements = syntax.named(statements[0])
             if statements:
-                for pattern in waiting:
-                    self.cases(code, subject, pattern, statements, case)
+                condition = waiting[0] if len(waiting) == 1 else Expr("op", "or", tuple(waiting))
+                self.under(condition, statements, case, code, place)
                 waiting = []
 
-    def lookups(self, node: Node, code: Code) -> None:
-        """``TABLE[key]`` and ``TABLE.get(key)`` with a literal mapping."""
-        for current in self.descendants(node):
-            table = key = None
-            if current.type in ("subscript", "subscript_expression"):
-                table = current.child_by_field_name("value") or current.child_by_field_name(
-                    "object"
-                )
-                key = current.child_by_field_name("subscript") or current.child_by_field_name(
-                    "index"
-                )
-            elif current.type in ("call", "call_expression"):
-                function = current.child_by_field_name("function")
-                arguments = current.child_by_field_name("arguments")
-                if (
-                    function is not None
-                    and arguments is not None
-                    and function.type == "attribute"
-                    and syntax.text(function.child_by_field_name("attribute")) == "get"
-                    and syntax.named(arguments)
-                ):
-                    table = function.child_by_field_name("object")
-                    key = syntax.named(arguments)[0]
-            if table is None or key is None:
-                continue
-            mapping = self.expr(table)
-            name = ""
-            if mapping.kind != "dict":
-                name = mapping.render()
-                mapping = code.locals.get(name) or self.module.locals.get(name) or mapping
-            if mapping.kind != "dict":
-                continue
-            entries = tuple((e.args[0], e.args[1]) for e in mapping.args if e.kind == "pair")
-            code.tables.append(
-                Table(
-                    self.expr(key),
-                    entries,
-                    syntax.start_line(current),
-                    _lines(current),
-                    common.snippet(current),
-                )
-            )
+
+def _lines(node: Node) -> frozenset[int]:
+    return frozenset(range(syntax.start_line(node), syntax.end_line(node) + 1))
 
 
-def read(ir: ModuleIR) -> tuple[list[Code], Code]:
-    """(functions, module-level code) of a parsed file."""
-    reader = _Reader(ir.lang)
-    root = ir.tree.root_node  # type: ignore[attr-defined]
+def _destructured(pattern: Node) -> Iterator[tuple[str, str]]:
+    """(local name, property) pairs of ``{ a, b: c, d = 1 }``."""
+    for child in syntax.named(pattern):
+        if child.type == "shorthand_property_identifier_pattern":
+            yield syntax.text(child), syntax.text(child)
+        elif child.type == "pair_pattern":
+            value = child.child_by_field_name("value")
+            if value is not None and value.type == "identifier":
+                yield syntax.text(value), syntax.text(child.child_by_field_name("key"))
+        elif child.type == "object_assignment_pattern":
+            left = child.child_by_field_name("left")
+            yield syntax.text(left), syntax.text(left)
+
+
+def _choices(node: Expr, python: bool) -> list[tuple[Expr, Expr]]:
+    """(condition, value) alternatives of a conditional or short-circuit expression."""
+    if node.kind == "other" and node.value in _CONDITIONALS and len(node.args) == 3:
+        if python and node.value == "conditional_expression":
+            body, test, other = node.args
+        else:
+            test, body, other = node.args
+        return [(test, body), (negate(test), other)]
+    if node.kind == "op" and node.value in ("and", "&&") and len(node.args) > 1:
+        return [(_all(node.args[:-1]), node.args[-1])]
+    if node.kind == "op" and node.value in ("or", "||", "??") and len(node.args) > 1:
+        found = [(negate(_all(node.args[:-1])), node.args[-1])]
+        return [*_choices(node.args[0], python), *found]
+    return []
+
+
+@dataclass(frozen=True)
+class Source:
+    functions: list[Code]
+    module: Code
+    python: bool
+
+
+def constants(ir: ModuleIR) -> dict[str, Expr]:
+    """Module-level names bound to plain data."""
+    reader = _Reader(ir.lang, _everything)
+    reader.globals(ir.tree.root_node)  # type: ignore[attr-defined]
+    return {k: v for k, v in reader.module.locals.items() if is_data(v)}
+
+
+def is_data(node: Expr) -> bool:
+    return values.is_value(node) or bool(values.entries(node))
+
+
+def _everything(_name: str, _start: int, _end: int) -> bool:
+    return True
+
+
+def read(
+    ir: ModuleIR,
+    wanted: Callable[[str, int, int], bool] = _everything,
+    imported: Mapping[str, Expr] | None = None,
+) -> Source:
+    """The functions ``wanted(name, first line, last line)`` and the module-level code.
+
+    ``imported`` are values of names that come from other modules.
+    """
+    reader = _Reader(ir.lang, wanted)
+    reader.module.locals.update(imported or {})
+    root: Node = ir.tree.root_node  # type: ignore[attr-defined]
     # Module-level tables must be known before the functions that look them up.
-    for child in syntax.named(root):
-        inner = syntax.named(child)
-        if child.type in ("expression_statement", "lexical_declaration", "export_statement"):
-            for part in inner:
-                for candidate in (part, *syntax.named(part)):
-                    left = candidate.child_by_field_name("left") or candidate.child_by_field_name(
-                        "name"
-                    )
-                    right = candidate.child_by_field_name("right") or candidate.child_by_field_name(
-                        "value"
-                    )
-                    if left is not None and right is not None:
-                        reader.module.locals[syntax.text(left)] = reader.expr(right)
+    reader.globals(root)
     reader.discover(root)
-    return reader.functions, reader.module
+    data = {
+        k: v for k, v in reader.module.locals.items() if is_data(v) and v.size() <= _MAX_CONSTANT
+    }
+    for code in reader.functions:
+        shadowed = {*code.params, *code.fields, *code.locals}
+        named = Env({k: v for k, v in data.items() if k not in shadowed})
+        code.returns = [v.substitute(named) for v in code.returns]
+        for branch in code.branches:
+            branch.condition = branch.condition.substitute(named)
+            if branch.value is not None:
+                branch.value = branch.value.substitute(named)
+    return Source(reader.functions, reader.module, reader.python)

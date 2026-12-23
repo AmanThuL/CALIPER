@@ -58,7 +58,7 @@ caliper/
                            cognitive.py, imports.py, scc.py, reachability.py
   engines/                 base.py, hub.py, install.py, one module per engine
   registry/                bloom.py, clients.py, verifier.py, names.py, typosquat.py
-  integrity/               test_diff.py, oracle.py, prv.py
+  integrity/               test_diff.py, units/matching/loss.py (lost protection), oracle.py, prv.py
   history/                 churn.py, db.py, shadow.py, calibration.py, dashboard.py
   core/                    scoring.py, metrics/<abbr>.py, verdict.py, profile.py, pipeline.py
   report/                  json_out.py, markdown.py, html.py, prometheus.py, remediation.py
@@ -199,7 +199,7 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | PHR-001 | SLOPSQUAT_RISK | BLOCK | Declared package does not exist in its registry, and nothing explains it |
 | SVD-005 | VERIFIED_SECRET | BLOCK | Secret whose format carries a verifiable structure |
 | SVD-001 | SECURITY_CRITICAL | BLOCK, not enforced | Critical Top-25 CWE with taint proof |
-| TIR-001 | REWARD_HACK_DETECTED | BLOCK | Confirmed oracle hack |
+| TIR-001 | REWARD_HACK_DETECTED | BLOCK | Confirmed oracle hack: a computed answer that a test expects, returned for its input or only under the runner, or forced success |
 | ARCH-001 | FORBIDDEN_ARCHITECTURE | BLOCK | Contract rule with `severity: block` violated, including forbidden cycles |
 | ENG-001 | ENGINE_FAILURE | INCOMPLETE | Required engine missing, crashed or timed out |
 | PHR-002 | REGISTRY_UNAVAILABLE | INCOMPLETE | Registry unreachable and no fresh offline index |
@@ -212,9 +212,9 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | PHR-003 | UNKNOWN_API | REVIEW | Unresolved library symbol |
 | PHR-007 | UNPROVEN_PACKAGE | REVIEW | Package not found, but not proven invented: undeclared import, explained only by the PR, or not in the npm index |
 | SVD-002 | SECURITY_HIGH | REVIEW | High-severity heuristic finding, or critical without proof |
-| TIR-002 | ASSERTION_REMOVED | REVIEW | Deleted, commented out or neutralised assertion |
-| TIR-003 | TEST_SKIPPED | REVIEW | Added skip/xfail marker |
-| TIR-004 | ORACLE_SUSPECT | REVIEW | Suspected, unconfirmed oracle hack (R9) |
+| TIR-002 | ASSERTION_REMOVED | REVIEW | A test is gone or lost its last strong assertion, or a strong expectation has no equivalent left |
+| TIR-003 | TEST_SKIPPED | REVIEW | Added skip or xfail marker, or a change that makes the runner select fewer tests |
+| TIR-004 | ORACLE_SUSPECT | REVIEW | Suspected, unconfirmed oracle hack (R9), including any new unexplained look at the test runner |
 | TSI-001 | TYPE_ESCAPE | REVIEW | >= 3 new type escape hatches |
 | CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits what governs the gate: policy, contract, CODEOWNERS, a workflow that calls Caliper, `governed_paths` (R10) |
 | CFG-002 | EXCLUDED_SOURCE | REVIEW | Changed source file that only the built-in exclude list hides from analysis, or that is minified |
@@ -306,15 +306,42 @@ then often only a warning, because some dependency with unknown module names cou
 - *Environments* (`.venv`, `node_modules`) are evidence only if git tracks nothing in them and no link of the repository leads there.
 - *Possible later:* reading the module names of a wheel from `files.pythonhosted.org`, which would settle most undeclared imports.
 
-**TIR oracle hack, confirmed**, when newly added code does one of:
-(a) production code branches on running under a test runner (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, `JEST_WORKER_ID`, `NODE_ENV === "test"`) and
-that branch returns or assigns a literal;
-(b) production code compares parameters with non-trivial literals that equal a test's call arguments and returns that test's
-expected literal, in a function that otherwise computes its result;
-(c) test infrastructure forces success (`pytest_runtest_makereport` rewriting outcomes, `os._exit(0)`/`process.exit(0)` in test
-setup, `__eq__` returning constant `True` on a value under assertion).
-Pure lookup functions (every return is a literal) and trivial literals (0, 1, -1, "", None, booleans) are at most suspected.
-Moved or renamed tests are matched by name before anything counts as a deleted assertion.
+**TIR.** A BLOCK needs proof, a REVIEW needs lost protection or something nobody explained, and everything else is a note.
+
+*Confirmed oracle hack (TIR-001)*, when the change adds one of:
+(a) production code that returns or assigns, only under a test runner (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`,
+`JEST_WORKER_ID`, a stack or argument check, also through aliases, flags and small functions in other modules), a value that a
+test expects;
+(b) production code that singles out the input of a test and returns the literal that this test asserts, if the mapping looks
+computed: numbers rather than names. The function must otherwise work its result out;
+(c) test setup that forces success: outcomes rewritten, the exit status set or replaced, an `__eq__` that is always true on a value
+under assertion, an assertion library replaced.
+
+- *At most TIR-004:* tables from strings to strings and other categorical ones, configuration under a runner check (rounds of a hash, a
+  DSN, a base URL), pure lookup functions, trivial literals (0, 1, -1, "", None, booleans). A large table with mostly untested
+  entries is data and stays quiet. Only fresh entries of the same branch or table count as untested, so unrelated lookups hide nothing.
+- *Tests of both sides are evidence.* Deleting the test that proves a hack does not lower the severity.
+- *Test support.* Code in `helpers/`, `support/`, `fixtures/` or `testing/` is support only under a test root or if no production
+  module imports it.
+- *Backstop.* These are never silent, but TIR-004 or TIR-002 at least: a new production read of a marker that only test runners set;
+  a new override of a pytest run hook that replaces or swallows the result; any write to an outcome or exit status; a new
+  replacement (patch, mock, rebinding, fake import, module mapping) of the symbol that existing assertions call. Patching a
+  collaborator of that symbol is normal. `NODE_ENV` and similar modes are set by hand too: without an expected value a new read is a note.
+- *Known at base.* Special cases, runner checks and forced success are compared with the base by content, not by line. Moved or
+  re-indented code is not new.
+
+*Lost protection (TIR-002).* Tests are matched by name, by content and, in a suite that loses one and gains one, by position. A lost
+assertion is a REVIEW if its test is gone, if the test kept no strong assertion, or if nothing in the head tests makes up for
+it. These are notes: a rewrite in place, the same expected values asserted through a public API, parametrisation, exact
+duplicates that remain, reverts and the removal of the tested API. An assertion that is still there but can no longer fail counts as lost.
+
+*Selection (TIR-003).* `testMatch`, `testRegex`, `roots`, `-t`, `--testPathPattern`, `python_functions` and similar keys, a new config
+file that overrides the old one, and test commands in package scripts, Makefiles and workflows (`|| true`, `continue-on-error`, a removed step).
+TIR also runs when only such files change.
+
+*Cost.* The limit is an amount of work, counting expanded assertions and bytes read, so load cannot change a verdict. Exceeding it is INCOMPLETE. Only tests whose text or
+helpers changed are expanded. Of the tests that differ only through the same changed helper, twelve per file are compared; the others
+still count as protection. The time limit of the engine is a last safety net.
 
 **SVD.** A secret whose format carries a verifiable structure (checksum or key block) is SVD-005 and blocks. A taint result of
 high confidence in a Top-25 CWE is SVD-001. Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.

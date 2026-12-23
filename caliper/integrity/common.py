@@ -9,6 +9,7 @@ from tree_sitter import Node
 from caliper.graph import syntax
 from caliper.integrity.expr import FALSE, NONE, TRUE, Expr
 from caliper.integrity.model import Check, make_check
+from caliper.integrity.values import is_value
 
 SNIPPET_LIMIT = 200
 
@@ -45,6 +46,8 @@ def constant_truth(node: Expr) -> bool | None:
         return node.number() != 0
     if node.kind == "str":
         return node.value != ""
+    if node.kind in ("name", "attr") and node.value == "TYPE_CHECKING":
+        return False
     if node.kind == "op" and node.value in ("not", "!") and len(node.args) == 1:
         inner = constant_truth(node.args[0])
         return None if inner is None else not inner
@@ -55,6 +58,29 @@ def constant_truth(node: Expr) -> bool | None:
             return deciding
         return None if None in values else not deciding
     return None
+
+
+def never_loops(table: Expr) -> bool:
+    """An iterable that is empty by construction."""
+    if table.kind in ("list", "tuple", "set", "dict"):
+        return not table.args
+    if table.kind == "call" and table.callee() in ("range", "Array", "repeat"):
+        bounds = [a.number() for a in table.args[1:]]
+        if None in bounds:
+            return False
+        return bounds[:1] == [0] if len(bounds) == 1 else len(bounds) > 1 and bounds[0] == bounds[1]
+    return False
+
+
+def guard(condition: Expr) -> str:
+    """The condition under which alone an assertion runs, "" if it is no way to dodge it.
+
+    A platform or version check is reported as a conditional skip instead.
+    """
+    rendered = condition.render()
+    if is_environmental(rendered) or constant_truth(condition) is not None:
+        return ""
+    return rendered
 
 
 def excluded_middle(node: Expr) -> bool:
@@ -89,11 +115,17 @@ def normal_text(node: Node) -> str:
     return " ".join(tokens)
 
 
+_WRITTEN_OUT = frozenset({"list", "tuple", "set", "dict"})
+
+
 def _exact_pair(a: Expr, b: Expr) -> tuple[Expr, Expr]:
     """Subject first, expected value second, whatever order the author wrote."""
-    if (a.is_literal() and not b.is_literal()) or (
-        a.is_literal() == b.is_literal() and not a.is_literal() and b.render() < a.render()
-    ):
+    first, second = is_value(a), is_value(b)
+    if first == second:  # ``x.records == [("name", logging.INFO, "text")]``
+        first, second = a.kind in _WRITTEN_OUT, b.kind in _WRITTEN_OUT
+    if first == second:
+        first, second = is_value(a), is_value(b)
+    if (first and not second) or (not first and not second and b.render() < a.render()):
         return b, a
     return a, b
 
@@ -107,6 +139,9 @@ def equality(
             tolerance = _approx_tolerance(value.args[2:])
             return approx(other, value.args[1], line, text, tolerance)
     a, b = _exact_pair(a, b)
+    if any(n.kind in ("name", "attr") and n.value == "ANY" for n in (a, b)) and not negated:
+        subject = b if a.value == "ANY" else a
+        return make_check("not_none", subject, None, line, text)
     if negated:
         if b.kind == "none":
             return make_check("not_none", a, b, line, text)

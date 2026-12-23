@@ -10,13 +10,15 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 from caliper.graph.ir import ModuleIR
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity import python_tests, script_tests
-from caliper.integrity.expr import Expr, dotted
+from caliper.integrity import common, python_tests, script_tests
+from caliper.integrity.budget import Budget
+from caliper.integrity.expr import Env, Expr, dotted
 from caliper.integrity.model import (
     Bind,
     Check,
@@ -31,11 +33,14 @@ from caliper.integrity.model import (
     iter_steps,
     make_check,
 )
+from caliper.integrity.values import is_value
 
 _MAX_DEPTH = 4
 _MAX_LOOP = 60
 # Per test, and per assertion of one case so that a big loop cannot crowd out what follows it.
-_MAX_INSTANCES = 2000
+_MAX_INSTANCES = 300
+# Parsing and reading a file costs about as much as this many bytes per step of expansion.
+_BYTES_PER_STEP = 4
 _MAX_PER_ASSERTION = 60
 
 _SUPPORT_PATH = re.compile(
@@ -52,27 +57,103 @@ _EQUAL_HELPERS = frozenset(
     {"assert_equal", "assert_array_equal", "assert_frame_equal", "assert_series_equal",
      "assert_index_equal"}
 )  # fmt: skip
+_SYMMETRIC = frozenset({"eq", "strict_eq", "approx"})
 _SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
-
-
-def is_support_path(ctx: AnalysisContext, path: str) -> bool:
-    """A test file or a test-helper module."""
-    return ctx.is_test(path) or bool(_SUPPORT_PATH.search(path))
 
 
 class Workspace:
     """One side (base or head) of the change: parsed test modules and import resolution."""
 
-    def __init__(self, ctx: AnalysisContext, *, head: bool) -> None:
+    def __init__(self, ctx: AnalysisContext, budget: Budget, *, head: bool) -> None:
         self.ctx = ctx
+        self.budget = budget
         self.head = head
         snapshot = ctx.head if head else ctx.base
         self.snapshot = snapshot
         self.files = frozenset(snapshot.files()) if snapshot is not None else frozenset()
         self._modules: dict[str, TestModule | None] = {}
         self._index: dict[str, list[str]] | None = None
+        self._support: dict[str, bool] = {}
+        self._parsed: set[str] = set()
+
+    def read(self, path: str) -> bytes | None:
+        return self.snapshot.read(path) if self.snapshot is not None else None
+
+    # -- test support ------------------------------------------------------------
+
+    def is_support(self, path: str) -> bool:
+        """Test code, or a helper module that only tests use.
+
+        A directory name such as ``helpers`` proves nothing: ``flask/helpers.py`` ships.
+        Outside the test globs it counts only while no production module imports the file.
+        """
+        if self.ctx.is_test(path):
+            return True
+        if not _SUPPORT_PATH.search(path):
+            return False
+        if path not in self._support:
+            self._support[path] = not self._production_imports(path)
+        return self._support[path]
+
+    def is_shipped(self, path: str) -> bool:
+        """A module with a test-like name that holds no tests and that shipped code imports."""
+        if posixpath.basename(path) == "conftest.py" or not self.ctx.is_test(path):
+            return False
+        module = self.module(path)
+        if module is None or module.tests:
+            return False
+        return any(not self.is_support(p) for p in self.importers(path))
+
+    def _production_imports(self, path: str) -> bool:
+        """Whether shipped code reaches ``path``, directly or through other named helpers."""
+        pending, seen = [path], {path}
+        while pending:
+            for importer in self.importers(pending.pop()):
+                if not _SUPPORT_PATH.search(importer):
+                    return True
+                if importer not in seen:
+                    seen.add(importer)
+                    pending.append(importer)
+        return False
+
+    def importers(self, path: str) -> Iterator[str]:
+        """Source files outside the tests that import ``path``."""
+        stem, directory = posixpath.basename(path).split(".")[0], posixpath.dirname(path)
+        name = posixpath.basename(directory) if stem in ("__init__", "index") else stem
+        mention = re.compile(rb"\b" + re.escape(name.encode()) + rb"\b")
+        for candidate in sorted(self.files):
+            if candidate == path or self.ctx.is_test(candidate):
+                continue
+            if not self.ctx.is_supported(candidate) or not mention.search(
+                self.read(candidate) or b""
+            ):
+                continue
+            if self.imports(candidate, path):
+                yield candidate
+
+    def imports(self, importer: str, path: str) -> bool:
+        ir = self.ir(importer)
+        for item in ir.imports if ir is not None else ():
+            if self.module_path(importer, item.module, item.level) == path:
+                return True
+            if importer.endswith((".py", ".pyi")):
+                prefix = f"{item.module}." if item.module else ""
+                if any(
+                    self.module_path(importer, prefix + n, item.level) == path for n in item.names
+                ):
+                    return True
+        return False
+
+    def helper_module(self, path: str, symbol: str) -> TestModule | None:
+        """The module of an imported symbol if tests expand its assertions, else None."""
+        if self.is_support(path) or _ASSERT_NAME.search(symbol):
+            return self.module(path)
+        return None
 
     def ir(self, path: str) -> ModuleIR | None:
+        if path not in self._parsed:
+            self._parsed.add(path)
+            self.budget.spend(len(self.read(path) or b"") // _BYTES_PER_STEP)
         return self.ctx.head_module(path) if self.head else self.ctx.base_module(path)
 
     def module(self, path: str) -> TestModule | None:
@@ -162,6 +243,14 @@ class Workspace:
                 return
             directory = posixpath.dirname(directory)
 
+    def conftest_function(
+        self, module: TestModule, name: str
+    ) -> tuple[TestModule, Function] | None:
+        for conftest in self.conftests(module.path):
+            if name in conftest.functions:
+                return conftest, conftest.functions[name]
+        return None
+
     def fixture(self, module: TestModule, name: str) -> tuple[TestModule, Function] | None:
         if name in module.fixtures:
             return module, module.fixtures[name]
@@ -192,10 +281,7 @@ class Workspace:
         if imported is None and receiver:
             return None
         if imported is None:
-            for conftest in self.conftests(module.path):
-                if name in conftest.functions:
-                    return conftest, conftest.functions[name]
-            return None
+            return self.conftest_function(module, name)
         target, symbol = self.target(module.path, imported)
         if target is None:
             return None
@@ -203,22 +289,31 @@ class Workspace:
             if symbol:  # receiver is an imported object, not a module
                 return None
             symbol = name
-        other = self.module(target)
+        # Production code called by a test is what is being tested, not a helper.
+        other = self.helper_module(target, symbol)
         if other is None or symbol not in other.functions:
             return None
-        if not is_support_path(self.ctx, target) and not _ASSERT_NAME.search(symbol):
-            return None  # production code called by a test is what is being tested
         return other, other.functions[symbol]
 
 
 @dataclass(frozen=True)
 class Instance:
     check: Check  # variables replaced by their values
-    raw: tuple[str, ...]  # signature with only parameters substituted
-    signature: tuple[str, ...]
+    written: Check  # as it stands in the source
+    parameters: Env
     refs: frozenset[str]
     origin: tuple[str, int]  # file and line of the assertion statement
     row: int = 0
+
+    # Most assertions match by the first of these, so neither is computed ahead of time.
+    @cached_property
+    def signature(self) -> tuple[str, ...]:
+        return self.check.signature()
+
+    @cached_property
+    def raw(self) -> tuple[str, ...]:
+        """The signature with only the parameters replaced by their values."""
+        return self.written.substitute(self.parameters).signature()
 
     @property
     def neutral(self) -> str:
@@ -231,8 +326,15 @@ class Instance:
 
 class Expander:
     def __init__(
-        self, workspace: Workspace, module: TestModule, custom: tuple[re.Pattern[str], ...]
+        self,
+        workspace: Workspace,
+        module: TestModule,
+        custom: tuple[re.Pattern[str], ...],
+        budget: Budget,
+        most: int = _MAX_INSTANCES,
     ) -> None:
+        self.budget = budget
+        self.most = most
         self.workspace = workspace
         self.module = module
         self.custom = custom
@@ -244,6 +346,7 @@ class Expander:
         self._fanout = 1  # product of the loops currently unrolled
         self.truncated = False  # some cases were left out: their absence proves nothing
         self._emitted: Counter[tuple[str, int, int]] = Counter()
+        self._silent: dict[tuple[str, str, str], frozenset[str] | None] = {}
 
     def test(self, test: TestCase) -> list[Instance]:
         rows = test.rows if test.rows is not None else ({},)
@@ -251,18 +354,11 @@ class Expander:
         self.truncated, self._emitted = False, Counter()
         for index, row in enumerate(rows):
             self._row = index
-            env: dict[str, Expr] = {
+            constants = {
                 k: v for k, v in self.module.constants.items() if v.is_literal() and v.kind != "str"
             }
-            raw: dict[str, Expr] = {}
-            for key, value in row.items():
-                env[key] = raw[key] = value
-                if value.kind == "dict":
-                    for item in value.args:
-                        if item.kind == "pair" and item.args[0].kind == "str":
-                            field = item.args[0].value
-                            env[f"{key}.{field}"] = raw[f"{key}.{field}"] = item.args[1]
-                            env[f"{key}[{field!r}]"] = raw[f"{key}[{field!r}]"] = item.args[1]
+            cells = _with_fields(row)
+            env, raw = Env({**constants, **cells}), Env(cells)
             self._walk(test.setup, env, raw, test.owner, self.module, 0, "", "")
             for name in (*test.fixtures, *test.params):
                 if name not in row:
@@ -274,12 +370,10 @@ class Expander:
         """The assertions a helper or fixture holds, with its parameters left symbolic."""
         self.instances, self.refs, self.skips, self._row = [], set(), [], 0
         self.truncated, self._emitted = False, Counter()
-        self._walk(function.steps, {}, {}, "", self.module, 0, "", "")
+        self._walk(function.steps, Env(), Env(), "", self.module, 0, "", "")
         return self.instances
 
-    def _fixture(
-        self, name: str, env: dict[str, Expr], module: TestModule, owner: str, seen: set[str]
-    ) -> None:
+    def _fixture(self, name: str, env: Env, module: TestModule, owner: str, seen: set[str]) -> None:
         found = self.workspace.fixture(module, name)
         if found is None or name in seen or len(seen) > 8:
             return
@@ -287,52 +381,85 @@ class Expander:
         home, fixture = found
         self.invoked.add((home.path, fixture.name))
         self.skips.extend(fixture.skips)
-        inner: dict[str, Expr] = {}
+        inner = Env()
         for parameter in fixture.params:
             if parameter not in ("self", "cls", "request"):
                 self._fixture(parameter, inner, home, owner, seen)
-        returned = self._walk(fixture.steps, inner, {}, owner, home, 1, "", "")
+        returned = self._walk(fixture.steps, inner, Env(), owner, home, 1, "", "")
         if returned is not None and returned.render() != name:
-            env[name] = returned
+            env.bind(name, returned)
+
+    def _asserts_nothing(
+        self, module: TestModule, owner: str, function: Function
+    ) -> frozenset[str] | None:
+        """The names a helper mentions if nothing it runs can be an assertion, else None."""
+        key = (module.path, owner, function.name)
+        if key in self._silent:
+            return self._silent[key]
+        self._silent[key] = None
+        names = set(function_references(function))
+        for step in iter_steps(function.steps):
+            if isinstance(step, Verify):
+                return None
+            if not isinstance(step, Invoke):
+                continue
+            path = step.call.callee()
+            name = path.rsplit(".", 1)[-1]
+            if (
+                _ASSERT_NAME.search(name)
+                or _CHECK_NAME.search(name)
+                or any(p.search(path) for p in self.custom)
+            ):
+                return None
+            found = self.workspace.helper(module, owner, step.call)
+            if found is not None and found[1] is not function:
+                inner = self._asserts_nothing(found[0], owner, found[1])
+                if inner is None:
+                    return None
+                names |= inner
+        self._silent[key] = frozenset(names)
+        return self._silent[key]
 
     def _emit(
         self,
         check: Check,
-        env: dict[str, Expr],
-        raw: dict[str, Expr],
+        env: Env,
+        raw: Env,
         path: str,
         neutral: str,
         conditional: str,
     ) -> None:
         origin = (path, check.line)
         self._emitted[(*origin, self._row)] += 1
-        full = len(self.instances) >= _MAX_INSTANCES
+        full = len(self.instances) >= self.most
         if full or self._emitted[(*origin, self._row)] > _MAX_PER_ASSERTION:
             self.truncated = True
             return
-        plain = check.with_exprs(
-            check.subject.substitute(raw),
-            None if check.expected is None else check.expected.substitute(raw),
-        )
-        resolved = check.with_exprs(
-            check.subject.substitute(env),
-            None if check.expected is None else check.expected.substitute(env),
-        )
+        self.budget.spend(check.subject.size() + 5)
+        resolved = check.substitute(env)
         resolved = replace(
             resolved,
             neutral=check.neutral or neutral,
             conditional=check.conditional or conditional,
         )
-        refs = set(resolved.subject.names()) | set(plain.subject.names())
+        expected = resolved.expected
+        if (
+            check.op in _SYMMETRIC
+            and expected is not None
+            and is_value(resolved.subject)
+            and not is_value(expected)
+        ):  # ``assert wanted == f(x)`` where the value of ``wanted`` is known by now
+            resolved = resolved.with_exprs(expected, resolved.subject)
+        refs = resolved.subject.names() | check.subject.names()
         if resolved.expected is not None:
             refs |= resolved.expected.names()
         self.refs |= refs
         self.instances.append(
             Instance(
                 resolved,
-                plain.signature(),
-                resolved.signature(),
-                frozenset(refs),
+                check,
+                raw,
+                refs,
                 origin,
                 self._row,
             )
@@ -341,8 +468,8 @@ class Expander:
     def _walk(
         self,
         steps: tuple[Step, ...],
-        env: dict[str, Expr],
-        raw: dict[str, Expr],
+        env: Env,
+        raw: Env,
         owner: str,
         module: TestModule,
         depth: int,
@@ -350,18 +477,22 @@ class Expander:
         conditional: str,
     ) -> Expr | None:
         returned: Expr | None = None
+        self.budget.spend(len(steps))
+        if len(self.instances) >= self.most:
+            self.truncated = True
+            return None
         for step in steps:
             if isinstance(step, Verify):
                 self._emit(step.check, env, raw, module.path, neutral, conditional)
             elif isinstance(step, Bind):
                 for name in step.names:
                     if step.value is None:
-                        env.pop(name, None)
+                        env.bind(name, None)
                         continue
                     value = step.value.substitute(env)
                     self.refs |= value.names()
                     if value.render() != name:
-                        env[name] = value
+                        env.bind(name, value)
             elif isinstance(step, Invoke):
                 self._invoke(
                     step, env, raw, owner, module, depth,
@@ -377,8 +508,8 @@ class Expander:
     def _loop(
         self,
         loop: Loop,
-        env: dict[str, Expr],
-        raw: dict[str, Expr],
+        env: Env,
+        raw: Env,
         owner: str,
         module: TestModule,
         depth: int,
@@ -388,6 +519,8 @@ class Expander:
         table = loop.table.substitute(env)
         if table.kind == "name" and table.value in module.constants:
             table = module.constants[table.value]
+        if common.never_loops(table):
+            neutral = neutral or "inside a loop over nothing"
         if table.kind in ("list", "tuple") and table.args:
             # A prefix of an oversized table, never a different (symbolic) form of the loop.
             kept = max(1, _MAX_LOOP // self._fanout)
@@ -399,28 +532,23 @@ class Expander:
                     if len(loop.targets) > 1
                     else dict.fromkeys(loop.targets, element)
                 )
-                for key, value in list(bound.items()):
-                    if value.kind == "dict":
-                        for item in value.args:
-                            if item.kind == "pair" and item.args[0].kind == "str":
-                                field = item.args[0].value
-                                bound[f"{key}.{field}"] = bound[f"{key}[{field!r}]"] = item.args[1]
-                inner_env, inner_raw = {**env, **bound}, {**raw, **bound}
+                bound = _with_fields(bound)
+                inner_env, inner_raw = Env({**env, **bound}), Env({**raw, **bound})
                 self._walk(
                     loop.body, inner_env, inner_raw, owner, module, depth, neutral, conditional
                 )
             self._fanout = outer
             return
         for target in loop.targets:
-            env.pop(target, None)
+            env.bind(target, None)
         self.refs |= table.names()
         self._walk(loop.body, env, raw, owner, module, depth, neutral, conditional)
 
     def _invoke(
         self,
         step: Invoke,
-        env: dict[str, Expr],
-        raw: dict[str, Expr],
+        env: Env,
+        raw: Env,
         owner: str,
         module: TestModule,
         depth: int,
@@ -436,22 +564,27 @@ class Expander:
         if found is not None:
             home, function = found
             self.invoked.add((home.path, function.name))
+            silent = self._asserts_nothing(home, owner, function)
+            if silent is not None and not custom:
+                self.refs |= silent
+                return
             before = len(self.instances)
             parameters = [p for p in function.params if p not in ("self", "cls")]
-            bound: dict[str, Expr] = {}
+            arguments: dict[str, Expr] = {}
             raw_bound: dict[str, Expr] = {}
             positional = 0
             for argument in call.args[1:]:
                 if argument.kind == "kw":
-                    bound[argument.value] = argument.args[0].substitute(env)
+                    arguments[argument.value] = argument.args[0].substitute(env)
                     raw_bound[argument.value] = argument.args[0].substitute(raw)
                 elif positional < len(parameters):
-                    bound[parameters[positional]] = argument.substitute(env)
+                    arguments[parameters[positional]] = argument.substitute(env)
                     raw_bound[parameters[positional]] = argument.substitute(raw)
                     positional += 1
-            inner = {**{k: v for k, v in env.items() if k.startswith("self.")}, **bound}
+            own = {k: v for k, v in env.items() if k.startswith("self.")}
+            inner = Env({**own, **arguments})
             self._walk(
-                function.steps, inner, raw_bound, owner, home, depth + 1, neutral, conditional
+                function.steps, inner, Env(raw_bound), owner, home, depth + 1, neutral, conditional
             )
             if len(self.instances) > before or not custom:
                 return
@@ -462,10 +595,21 @@ class Expander:
                 return
             elif (imported := module.imports.get(name)) is not None:
                 target, _symbol = self.workspace.target(module.path, imported)
-                if target is not None and not is_support_path(self.workspace.ctx, target):
+                if target is not None and not self.workspace.is_support(target):
                     return
         check = _opaque(call, step.line, step.snippet, name)
         self._emit(check, env, raw, module.path, neutral, conditional)
+
+
+def _with_fields(bound: Mapping[str, Expr]) -> dict[str, Expr]:
+    """Bindings plus ``row.x`` and ``row['x']`` for every field of a bound mapping."""
+    found = dict(bound)
+    for key, value in bound.items():
+        for item in value.args if value.kind == "dict" else ():
+            if item.kind == "pair" and item.args[0].kind == "str":
+                field = item.args[0].value
+                found[f"{key}.{field}"] = found[f"{key}[{field!r}]"] = item.args[1]
+    return found
 
 
 def _opaque(call: Expr, line: int, text: str, name: str) -> Check:
@@ -484,6 +628,21 @@ def _opaque(call: Expr, line: int, text: str, name: str) -> Check:
     return make_check(
         "opaque", call, None, line, text, extra=dotted(call.args[0]).rsplit(".", 1)[-1]
     )
+
+
+def function_references(function: Function) -> set[str]:
+    """Every identifier the body of a helper mentions."""
+    names: set[str] = set()
+    for step in iter_steps(function.steps):
+        for attribute in ("call", "value", "table"):
+            value = getattr(step, attribute, None)
+            if isinstance(value, Expr):
+                names |= value.names()
+        if isinstance(step, Verify):
+            names |= step.check.subject.names()
+            if step.check.expected is not None:
+                names |= step.check.expected.names()
+    return names
 
 
 def step_references(test: TestCase) -> frozenset[str]:

@@ -7,6 +7,7 @@ classes and classes with a base class.
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -189,6 +190,7 @@ class _Body:
         self.module = module
         self.skips: list[Skip] = []
         self.conditions: tuple[str, ...] = ()
+        self.nested: set[str] = set()  # functions defined in this body
 
     def block(self, node: Node | None, neutral: str = "", conditional: str = "") -> list[Step]:
         steps: list[Step] = []
@@ -219,13 +221,11 @@ class _Body:
         truth = common.constant_truth(condition)
         if truth:
             return "unreachable after return", conditional
-        if common.reads_env_var(rendered):
-            return neutral, rendered
         if common.is_environmental(rendered):
             self.skips.append(
                 Skip("early_return", rendered, syntax.start_line(node), common.snippet(node), True)
             )
-        return neutral, conditional
+        return neutral, conditional or common.guard(condition)
 
     def statement(self, node: Node, neutral: str, conditional: str) -> list[Step]:
         kind = node.type
@@ -335,6 +335,12 @@ class _Body:
         steps.extend(
             Invoke(a, line, text, neutral, conditional) for a in expr.args[1:] if a.kind == "call"
         )
+        # A function handed over is run by whoever receives it: ``run(check)``.
+        steps.extend(
+            Invoke(Expr("call", "", (a,)), line, text, neutral, conditional)
+            for a in expr.args[1:]
+            if a.kind == "name" and a.value in self.nested
+        )
         return steps
 
     def runtime_skip(self, kind: str, line: int, text: str) -> Skip:
@@ -384,19 +390,19 @@ class _Body:
         condition = py_expr(node.child_by_field_name("condition"))
         rendered = condition.render()
         truth = common.constant_truth(condition)
-        guard = rendered if common.reads_env_var(rendered) else ""
+        guard = common.guard(condition)
         steps: list[Step] = []
         dead = neutral or ("inside a branch that never runs" if truth is False else "")
         previous = self.conditions
         self.conditions = (*previous, rendered if truth is None else "")
         steps.extend(
-            self.block(node.child_by_field_name("consequence"), dead, guard or conditional)
+            self.block(node.child_by_field_name("consequence"), dead, conditional or guard)
         )
         for clause in node.children_by_field_name("alternative"):
             other = neutral or ("inside a branch that never runs" if truth is True else "")
             self.conditions = (*previous, f"not ({rendered})")
             body = clause.child_by_field_name("body") or clause.child_by_field_name("consequence")
-            steps.extend(self.block(body, other, guard or conditional))
+            steps.extend(self.block(body, other, conditional or guard))
         self.conditions = previous
         return steps
 
@@ -413,7 +419,7 @@ class _Body:
             _target_name(a) for a in (target.args if target.kind == "tuple" else (target,))
         )
         table = py_expr(node.child_by_field_name("right"))
-        if table.kind in ("list", "tuple") and not table.args:
+        if common.never_loops(table):
             neutral = neutral or "inside a loop over nothing"
         body = self.block(node.child_by_field_name("body"), neutral, conditional)
         return [Loop(names, table, tuple(body))]
@@ -443,7 +449,7 @@ class _Body:
             c for c in node.named_children if c.type in ("except_clause", "except_group_clause")
         ]
         swallowed = neutral
-        if any(_swallows(h) for h in handlers):
+        if any(swallows(h) for h in handlers):
             swallowed = neutral or "failure swallowed by an except clause"
         steps = self.block(node.child_by_field_name("body"), swallowed, conditional)
         for child in node.named_children:
@@ -523,6 +529,8 @@ class _Body:
         _conditional: str,
     ) -> list[Step]:
         function = self.module.function(node, line, ())
+        function.nested = True
+        self.nested.add(function.name)
         self.module.result.functions.setdefault(function.name, function)
         return []
 
@@ -549,7 +557,7 @@ def _target_name(expr: Expr) -> str:
     return "self." + rendered[4:] if rendered.startswith("cls.") else rendered
 
 
-def _swallows(handler: Node) -> bool:
+def swallows(handler: Node) -> bool:
     value = handler.child_by_field_name("value")
     if value is None:
         value = next((c for c in syntax.named(handler) if c.type != "block"), None)
@@ -704,6 +712,7 @@ class _Module:
         self.result = TestModule(ir.path, "python", syntax_error=ir.has_syntax_error)
         self.imports = self.result.imports
         self.module_skips: list[Skip] = []
+        self.dropped: dict[str, str] = {}  # test name -> why the module hides it
         self.module_setup: list[Step] = []
         self.classes: dict[str, tuple[list[Step], list[Skip], list[str]]] = {}
 
@@ -720,6 +729,8 @@ class _Module:
             tuple(body.skips),
             tuple(dotted(d) if d.kind != "call" else d.callee() for d in decorators),
             common.normal_text(node.child_by_field_name("body") or node),
+            asynchronous=any(c.type == "async" for c in node.children),
+            generator=_yields(node),
         )
 
     # -- module level --------------------------------------------------------
@@ -741,6 +752,9 @@ class _Module:
                 self.module_expression(child)
             elif kind == "if_statement":
                 self.module_if(child)
+            elif kind == "delete_statement":
+                for name in syntax.named(child):
+                    self.dropped[syntax.text(name)] = "deleted from the module"
             elif kind in (
                 "try_statement",
                 "with_statement",
@@ -786,6 +800,8 @@ class _Module:
                     self.module_skips.extend(self.marks(value, line, text))
                 elif left == "__test__" and value == FALSE:
                     self.module_skips.append(Skip("uncollected", "__test__ = False", line, text))
+                elif left.endswith(".__test__") and value == FALSE:
+                    self.dropped[left.removesuffix(".__test__")] = "__test__ = False"
                 elif left.isidentifier():
                     self.result.constants[left] = value
                     if value.kind == "call" and value.callee().endswith("importorskip"):
@@ -830,8 +846,18 @@ class _Module:
                         common.is_environmental(condition),
                     )
                 )
+        known = len(self.result.tests)
         if body is not None:
             self.walk(body)
+        # A test defined under a condition does not exist without it.
+        guarded = common.guard(py_expr(node.child_by_field_name("condition")))
+        truth = common.constant_truth(py_expr(node.child_by_field_name("condition")))
+        for test in self.result.tests[known:]:
+            if guarded or truth is False:
+                line, text = syntax.start_line(node), common.snippet(node)
+                skip = Skip("skipif" if guarded else "skip", f"not ({guarded})" if guarded else "",
+                            line, text)  # fmt: skip
+                test.skips = (*test.skips, skip)
         for clause in node.children_by_field_name("alternative"):
             self.walk(clause)
 
@@ -888,6 +914,8 @@ class _Module:
         skips = [*outer_skips, *function.skips]
         fixtures: list[str] = []
         property_based = False
+        marks: list[str] = []
+        uncollected = "is a generator" if function.generator else ""
         parametrize = list(outer_rows)
         for expr, line, text in decorators:
             path = expr.callee() if expr.kind == "call" else dotted(expr)
@@ -900,6 +928,10 @@ class _Module:
                 property_based = True
             elif (skip := mark_skip(expr, line, text, self.result.constants)) is not None:
                 skips.append(skip)
+            elif ".mark." in f".{path}":
+                marks.append(last)
+            elif self.never_calls(path):
+                uncollected = f"@{path} never calls it"
         rows, row_skips = self.rows(parametrize)
         params = tuple(p for p in function.params if p not in ("self", "cls"))
         return TestCase(
@@ -915,9 +947,21 @@ class _Module:
             skips=(*skips, *row_skips),
             fixtures=tuple(fixtures),
             collected=collected,
+            uncollected=uncollected,
+            asynchronous=function.asynchronous,
+            marks=tuple(marks),
             property_based=property_based,
             body=function.body,
         )
+
+    def never_calls(self, name: str) -> bool:
+        """A decorator of this module that drops the function it is given."""
+        function = self.result.functions.get(name)
+        if function is None or len(function.params) != 1:
+            return False
+        parameter = function.params[0]
+        body = re.sub(rf"\bwraps \( {re.escape(parameter)} \)", "", function.body)
+        return parameter not in re.findall(r"\w+", body)
 
     def rows(
         self, decorators: Sequence[tuple[Expr, int, str]]
@@ -1029,6 +1073,8 @@ class _Module:
                 elif left.isidentifier():
                     setup.append(Bind((f"self.{left}",), value))
         tests: list[tuple[Function, Node, list[tuple[Expr, int, str]]]] = []
+        plain = not any(b.rsplit(".", 1)[-1].endswith("TestCase") for b in bases)
+        initialised = False
         for child in members:
             definition, found = child, []
             if child.type == "decorated_definition":
@@ -1040,6 +1086,7 @@ class _Module:
             if definition.type != "function_definition":
                 continue
             method = syntax.text(definition.child_by_field_name("name"))
+            initialised |= method in ("__init__", "__new__")
             function = self.function(
                 definition, syntax.start_line(child), tuple(d for d, _, _ in found)
             )
@@ -1068,7 +1115,25 @@ class _Module:
             )
             case.setup = tuple(setup)
             case.owner = qualname
+            if initialised and plain and all(b in self.classes or b == "object" for b in bases):
+                case.uncollected = f"{name} has an __init__"
             self.result.tests.append(case)
+
+
+def _yields(node: Node) -> bool:
+    """Whether calling the function only creates a generator."""
+    pending = [node.child_by_field_name("body")]
+    while pending:
+        current = pending.pop()
+        if current is None:
+            continue
+        if current.type == "yield":
+            return True
+        pending.extend(
+            c for c in current.named_children
+            if c.type not in ("function_definition", "lambda", "class_definition")
+        )  # fmt: skip
+    return False
 
 
 def _fixture_name(decorators: Sequence[tuple[Expr, int, str]], default: str) -> str:
@@ -1100,4 +1165,12 @@ def extract(ir: ModuleIR) -> TestModule:
     for test in module.result.tests:
         test.skips = (*module.module_skips, *test.skips)
         test.setup = (*module.module_setup, *test.setup)
+        test.uncollected = test.uncollected or module.dropped.get(test.owner or test.name, "")
+    last = {t.qualname: t for t in module.result.tests}
+    for test in module.result.tests:
+        # Python keeps only the last of two definitions with one name.
+        if last[test.qualname] is not test and not test.skips and not last[test.qualname].skips:
+            test.uncollected = "a later definition has the same name"
+        if test.uncollected:
+            test.collected = False
     return module.result

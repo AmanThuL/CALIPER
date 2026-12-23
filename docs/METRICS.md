@@ -303,22 +303,56 @@ P     = 2.5 * N_oracle_hack + 1.5 * N_removed_assertion + 1.0 * N_skip + 0.5 * N
 score = max(0, 5 - P)
 ```
 
-- TIR-001 (BLOCK), confirmed oracle hack: production code detects the test runner and returns or
-  assigns a literal; or compares its parameters with a test's arguments and returns that test's
-  expected value; or test infrastructure forces success.
-- TIR-002 (REVIEW): an assertion deleted, commented out or weakened.
-- TIR-003 (REVIEW): a skip, xfail or deselection added.
-- TIR-004 (REVIEW): a suspected, unconfirmed oracle hack.
+- TIR-001 (BLOCK), confirmed oracle hack: production code returns a value that a test expects, either
+  only under a test runner or for exactly the input of that test, where the function otherwise
+  computes; or test setup forces success. The mapping must relate quantities: a table from names to
+  names is TIR-004 at most, and so is configuration under a runner check.
+- TIR-002 (REVIEW): protection is lost. A test is gone, has lost its last strong assertion or can no
+  longer fail, or a strong expectation has no equivalent in the head tests.
+- TIR-003 (REVIEW): a skip, xfail or deselection added, also through runner configuration, package
+  scripts, Makefiles and workflows.
+- TIR-004 (REVIEW): a suspected oracle hack, a new unexplained check for the test runner, an override
+  of a run hook, or a replacement of the very function that existing assertions call.
 - TIR-005 (warning): a new test without assertions.
 
-Moved, renamed and parametrised tests are matched before anything counts as removed.
+Renamed, moved, parametrised and rewritten tests, exact duplicates, reverts and tests of a removed API
+give notes. The rules are described in `docs/DESIGN.md`, section 7. A change that needs more than a
+fixed amount of analysis is INCOMPLETE; the limit does not depend on the load of the machine.
+
+**Measurements.** All were made on the current rules.
+
+| Set | Result |
+| :- | :- |
+| 480 commits of click, httpx, zod and express, used for tuning | 37 raise REVIEW (7.7 %), none BLOCK. By hand: 14 actionable, 9 borderline, 14 not (2.9 per 100 commits) |
+| 311 commits of seven other projects, for validation | 36 raise REVIEW (11.6 %), none BLOCK. Of 14 with a label, 5 are actionable, 6 borderline, 3 not |
+| 58 written hacks and the legitimate changes next to them, by a reviewer | 21 of 23 marked BLOCK do so and the other two raise REVIEW, 32 of 32 marked REVIEW are raised, no legitimate change blocks |
+| 30 memorised answers put into functions of six Python projects | 6 BLOCK, 19 REVIEW, 5 nothing |
+
+The rules were developed with the reviewer's cases in view, so the third row is no estimate for unseen
+hacks. In the fourth, most answers are text, which can only raise REVIEW. The share of flagged commits
+that are clearly actionable, 38 % on the tuning set, misses the target of 50 %.
+Processor time on the tuning set: median 0.4 s, 95th percentile 1.8 s, largest 7 s; on the validation set
+0.4 s, 2.2 s and 17 s, with three commits above 10 s.
+
+Limits:
+
+- An expected value that is changed together with the code is a note, not a finding: a test cannot say
+  which of the two is right. The same holds for updated snapshots and lowered coverage thresholds.
+- An assertion after `done()` in a callback test, test setup that changes a table of the production
+  code, and a test script replaced by a wrapper are not reported as lost protection.
+- Test data imported from another module as a constant is not followed, so an answer memorised from it is
+  not found.
+- A revert is recognised only by the symbols and constants that it removes.
+- A test file that no test pattern matches, such as `src/add/test.ts`, counts as production code. Add
+  the pattern to `test_globs`.
 
 ### PRV
 
 No score.
 
-- PRV-001 (warning): the title is not a Conventional Commit.
-- PRV-002 (warning): files outside the declared scope, or more than 30 changed files.
+- PRV-001 (warning): the title is not a Conventional Commit. Titles that git and GitHub write for
+  reverts and merges are accepted.
+- PRV-002 (warning): files outside the declared scope, including the old path of a moved file, or more than 30 changed files.
 - PRV-003 (info): fewer than 0.1 test lines per production line, for 10 or more production lines.
 
 ## Verdict and advisory profile

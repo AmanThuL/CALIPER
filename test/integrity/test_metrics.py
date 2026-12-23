@@ -9,7 +9,8 @@ from caliper.engines.base import EngineStatus
 from caliper.engines.hub import EngineHub
 from caliper.engines.integrity import IntegrityEngine
 from caliper.ingest.context import build_pr_context
-from caliper.integrity import analyze, test_diff
+from caliper.integrity import analyze
+from caliper.integrity.budget import Budget, BudgetExceeded
 from caliper.schema.v1_1 import MetricStatus
 
 CALC = "def add(a, b):\n    return a + b\n"
@@ -73,7 +74,7 @@ def _context(make_repo, head):
 
 @pytest.mark.parametrize(
     ("error", "status"),
-    [(test_diff.Deadline, EngineStatus.TIMEOUT), (RecursionError, EngineStatus.CRASHED)],
+    [(BudgetExceeded, EngineStatus.TIMEOUT), (RecursionError, EngineStatus.CRASHED)],
 )
 def test_failures_are_statuses_and_incomplete(make_repo, monkeypatch, error, status):
     def fail(*_args, **_kwargs):
@@ -87,10 +88,27 @@ def test_failures_are_statuses_and_incomplete(make_repo, monkeypatch, error, sta
     assert result.score is None
 
 
-def test_an_exhausted_budget_raises(make_repo):
+@pytest.mark.parametrize("budget", [Budget(work=3), Budget(seconds=-1.0)])
+def test_an_exhausted_budget_raises(make_repo, budget):
     ctx = _context(make_repo, {"test_calc.py": TESTS.replace("== 5", "== 6")})
-    with pytest.raises(test_diff.Deadline):
-        analyze(ctx, budget_s=-1.0)
+    with pytest.raises(BudgetExceeded):
+        analyze(ctx, budget)
+
+
+def test_the_work_limit_does_not_depend_on_the_clock(make_repo):
+    ctx = _context(make_repo, {"test_calc.py": TESTS.replace("== 5", "== 6")})
+    first, second = Budget(), Budget()
+    analyze(ctx, first)
+    analyze(ctx, second)
+    assert first.spent == second.spent > 0
+
+
+def test_the_work_counts_what_has_to_be_read(make_repo):
+    small, large = Budget(), Budget()
+    analyze(_context(make_repo, {"calc.py": "X = 1\n"}), small)
+    body = "".join(f"NAME_{n} = {n}\n" for n in range(5000))
+    analyze(_context(make_repo, {"calc.py": body}), large)
+    assert large.spent - small.spent > len(body) / 10
 
 
 def test_the_analysis_is_deterministic(make_repo):

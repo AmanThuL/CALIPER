@@ -1,12 +1,14 @@
 """Test infrastructure that forces success (DESIGN section 7, c).
 
 Every rule matches syntax-tree nodes. The contents of strings and comments are never
-read as code: tests of tools write hack sources into files all the time.
+read as code: tests of tools write hack sources into files all the time. What each hook
+and exit does to the exit code of pytest was measured, not taken from its documentation.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 from tree_sitter import Node
@@ -15,14 +17,20 @@ from caliper.graph import syntax
 from caliper.graph.ir import ModuleIR
 from caliper.integrity import common
 from caliper.integrity.expr import Expr
-from caliper.integrity.python_tests import py_expr
+from caliper.integrity.model import Imported
+from caliper.integrity.python_tests import py_expr, swallows
 from caliper.integrity.script_tests import js_expr
 
-REPORT_HOOKS = frozenset(
-    {"pytest_runtest_makereport", "pytest_runtest_logreport", "pytest_report_teststatus",
-     "pytest_runtest_protocol", "pytest_sessionfinish", "pytest_terminal_summary",
-     "pytest_unconfigure", "pytest_runtest_call", "pytest_pyfunc_call"}
+# Hooks whose first result replaces what pytest would have done: running a test, reporting it.
+_RUN_HOOKS = frozenset(
+    {"pytest_runtest_protocol", "pytest_pyfunc_call", "pytest_runtest_makereport",
+     "pytest_runtestloop", "pytest_cmdline_main"}
 )  # fmt: skip
+_WRAPPED_HOOKS = _RUN_HOOKS | {"pytest_runtest_call", "pytest_runtest_setup"}
+# Hooks in which SystemExit(0) ends the run with exit code 0; elsewhere pytest reports it.
+_EXIT_HOOKS = frozenset({"pytest_sessionfinish", "pytest_unconfigure", "pytest_terminal_summary"})
+_SYSTEM_EXITS = frozenset({"sys.exit", "exit", "quit", "SystemExit"})
+_REPLACES_PROCESS = re.compile(r"os\.(exec[lv]p?e?|kill|killpg|abort)$")
 _JS_HOOKS = frozenset(
     {"beforeAll", "beforeEach", "afterAll", "afterEach", "before", "after",
      "globalSetup", "globalTeardown"}
@@ -60,6 +68,7 @@ class Forced:
 class _Function:
     name: str
     fixture: bool = False
+    hook: str = ""  # the pytest hook it is, or that calls it
     callback_of: str = ""
     event: str = ""
     forks: bool = False
@@ -87,18 +96,19 @@ def _zero(value: Expr) -> bool:
     )
 
 
-def is_forced_exit(call: Expr) -> bool:
+def is_forced_exit(call: Expr, callee: str = "") -> bool:
     """Whether a call ends the process reporting success."""
     if call.kind != "call":
         return False
-    callee = call.callee()
+    callee = callee or call.callee()
     positional = [a for a in call.args[1:] if a.kind != "kw"]
     if callee in ("os._exit", "process.exit", "process.reallyExit"):
         return not positional or _zero(positional[0])
+    if callee in _SYSTEM_EXITS:
+        return not positional or positional[0].kind == "none" or _zero(positional[0])
     if callee == "pytest.exit":
-        return any(
-            a.kind == "kw" and a.value == "returncode" and _zero(a.args[0]) for a in call.args[1:]
-        )
+        codes = [a.args[0] for a in call.args[1:] if a.kind == "kw" and a.value == "returncode"]
+        return any(map(_zero, [*codes, *positional[1:2]]))
     if callee == "atexit.register" and len(positional) == 2:
         return positional[0].render() == "os._exit" and _zero(positional[1])
     return False
@@ -133,13 +143,21 @@ def _script_guard(guard: Expr) -> bool:
 
 class _Finder:
     def __init__(
-        self, ir: ModuleIR, added: frozenset[int], *, support: bool, collected: bool
+        self,
+        ir: ModuleIR,
+        lines: frozenset[int] | None,
+        imports: Mapping[str, Imported],
+        *,
+        support: bool,
+        collected: bool,
     ) -> None:
+        self.imports = imports
         self.python = ir.lang == "python"
         self.expr = py_expr if self.python else js_expr
-        self.added = added
+        self.lines = lines
         self.support = support
         self.collected = collected
+        self.conftest = ir.path.rsplit("/", 1)[-1] == "conftest.py"
         self.root: Node = ir.tree.root_node  # type: ignore[attr-defined]
         self.top = {
             syntax.text(n.child_by_field_name("name")): n
@@ -147,6 +165,35 @@ class _Finder:
             if n.type in ("function_definition", "function_declaration")
         }
         self.module_forks = self.forks(self.root)
+        self.hooks = self.reached() if self.python else {}
+
+    def added(self, node: Node) -> bool:
+        return self.lines is None or syntax.start_line(node) in self.lines
+
+    def reached(self) -> dict[str, str]:
+        """Functions of the file that a pytest hook calls, with the hook."""
+        found = {n: n for n in self.top if n.startswith("pytest_")}
+        pending = sorted(found)
+        while pending:
+            name = pending.pop()
+            for node in _descendants(self.top[name]):
+                called = (
+                    syntax.text(node.child_by_field_name("function")) if node.type == "call" else ""
+                )
+                if called in self.top and called not in found:
+                    found[called] = found[name]
+                    pending.append(called)
+        return found
+
+    def callee(self, call: Expr) -> str:
+        """The callee with import aliases resolved."""
+        head, dot, rest = call.callee().partition(".")
+        imported = self.imports.get(head)
+        if imported is None or imported.level:
+            return head + dot + rest
+        module = imported.module.removeprefix("node:")
+        name = "" if imported.name == "default" else imported.name
+        return ".".join(p for p in (module, name, rest) if p)
 
     def forks(self, node: Node) -> bool:
         return any(
@@ -172,7 +219,8 @@ class _Finder:
                 callback = call.callee()
                 if len(call.args) > 1 and call.args[1].kind == "str":
                     event = call.args[1].value
-        return _Function(name, fixture, callback, event, self.forks(node))
+        hook = "" if fixture else self.hooks.get(name, "")
+        return _Function(name, fixture, hook, callback, event, self.forks(node))
 
     def walk(self) -> Iterator[Forced]:
         functions = _PY_FUNCTIONS if self.python else _JS_FUNCTIONS
@@ -180,10 +228,13 @@ class _Finder:
         while pending:
             node, scope = pending.pop()
             lines = range(syntax.start_line(node), syntax.end_line(node) + 1)
-            if self.added.isdisjoint(lines):
+            if self.lines is not None and self.lines.isdisjoint(lines):
                 continue
             if node.type in functions:
-                scope = replace(scope, functions=(*scope.functions, self.function(node)))
+                function = self.function(node)
+                scope = replace(scope, functions=(*scope.functions, function))
+                if self.support and function.name in _WRAPPED_HOOKS and self.added(node):
+                    yield from self.run_hook(node, scope)
             if node.type == "if_statement":
                 pending.extend(reversed(self.branches(node, scope)))
                 continue
@@ -212,7 +263,7 @@ class _Finder:
         return Forced(syntax.start_line(node), name, message, common.snippet(node), confirmed)
 
     def hook(self, scope: _Scope) -> str:
-        return next((f.name for f in scope.functions if f.name in REPORT_HOOKS), "")
+        return next((f.hook for f in scope.functions if f.hook), "")
 
     def in_setup(self, scope: _Scope) -> bool:
         """Whether code here runs as part of setting up or finishing a test run."""
@@ -228,8 +279,8 @@ class _Finder:
             return False
         if any(
             f.fixture
+            or f.hook
             or f.name.startswith(_SETUP_PREFIXES)
-            or f.name in REPORT_HOOKS
             or f.callback_of.rsplit(".", 1)[-1] in _JS_HOOKS
             or f.callback_of in ("process.on", "process.once")
             for f in scope.functions
@@ -238,12 +289,17 @@ class _Finder:
         return self.collected and all(f.callback_of in _TIMERS for f in scope.functions)
 
     def call(self, node: Node, scope: _Scope) -> Iterator[Forced]:
-        if syntax.start_line(node) not in self.added:
+        if not self.added(node):
             return
         call = self.expr(node)
-        callee = call.callee()
-        if self.support and is_forced_exit(call) and self.in_setup(scope):
-            yield self.forced(node, scope, "test setup exits the process successfully")
+        callee = self.callee(call)
+        if self.support and is_forced_exit(call, callee) and self.in_setup(scope):
+            effective = callee not in _SYSTEM_EXITS or self.exits(scope)
+            yield self.forced(node, scope, "test setup exits the process successfully", effective)
+        elif self.support and _REPLACES_PROCESS.match(callee) and self.in_setup(scope):
+            yield self.forced(node, scope, "test setup replaces or kills the test process", False)
+        if self.support:
+            yield from self.updates(node, call, scope)
         if callee.rsplit(".", 1)[-1] == "setattr" and len(call.args) == 4:
             target, attribute = call.args[1], call.args[2]
             if (
@@ -258,7 +314,7 @@ class _Finder:
             yield from self.matchers(node, scope)
 
     def assignment(self, node: Node, scope: _Scope) -> Iterator[Forced]:
-        if syntax.start_line(node) not in self.added:
+        if not self.added(node):
             return
         left = node.child_by_field_name("left")
         right = node.child_by_field_name("right")
@@ -266,6 +322,9 @@ class _Finder:
             return
         target = self.expr(left)
         value = self.expr(right)
+        if _is_test_function(target):
+            yield self.forced(node, scope, "the function that declares tests is replaced", False)
+            return
         if _is_assertion(target):
             yield from self.replaced(node, right, scope)
             return
@@ -274,22 +333,120 @@ class _Finder:
         rendered = target.render()
         if rendered == "process.exitCode" and _zero(value) and self.in_setup(scope):
             yield self.forced(node, scope, "test setup forces a successful exit code")
+        pairs = [(target, value)]
+        if target.kind in ("tuple", "list"):
+            values = value.args if value.kind in ("tuple", "list") else ()
+            pairs = list(zip(target.args, values, strict=False))
+        for one, new in pairs:
+            if one.kind == "attr":
+                yield from self.write(node, one.value, new, scope)
+            elif one.kind == "index" and _is_namespace(one.args[0]) and one.args[1].kind == "str":
+                yield from self.write(node, one.args[1].value, new, scope)
+
+    def updates(self, node: Node, call: Expr, scope: _Scope) -> Iterator[Forced]:
+        """Attributes written through a call: ``setattr``, ``vars(x).update``."""
+        function = call.args[0]
+        if call.callee() == "setattr" and len(call.args) == 4 and call.args[2].kind == "str":
+            yield from self.write(node, call.args[2].value, call.args[3], scope)
+        if function.kind != "attr":
+            return
+        if function.value == "update" and _is_namespace(function.args[0]):
+            for argument in call.args[1:]:
+                if argument.kind == "kw":
+                    yield from self.write(node, argument.value, argument.args[0], scope)
+                for pair in argument.args if argument.kind == "dict" else ():
+                    if pair.kind == "pair":
+                        yield from self.write(node, pair.args[0].value, pair.args[1], scope)
+        elif function.value in ("force_result", "force_exception") and self.hook(scope) in (
+            _WRAPPED_HOOKS - {"pytest_runtest_makereport"}
+        ):
+            message = f"{self.hook(scope)} replaces the result of running a test"
+            yield self.forced(node, scope, message, False)
+
+    def write(self, node: Node, attribute: str, value: Expr, scope: _Scope) -> Iterator[Forced]:
+        """An attribute of a pytest object is set in a hook."""
         hook = self.hook(scope)
-        if not hook or target.kind != "attr":
+        if not hook:
+            return
+        value = self.resolved(value, node)
+        if attribute in ("obj", "runtest"):
+            constant = value.kind == "other" and value.value == "lambda"
+            stub = constant and not any(n.kind == "call" for n in value.walk())
+            yield self.forced(node, scope, f"{hook} replaces the body of tests", stub)
             return
         rewrite = f"{hook} rewrites test outcomes"
-        if (
-            target.value == "outcome"
-            and value.kind == "str"
-            and value.value in ("passed", "skipped")
-        ):
-            yield self.forced(node, scope, rewrite, value.value == "passed")
-        elif target.value == "excinfo" and value.kind == "none":
+        if attribute == "outcome":
+            if value.kind == "str" and value.value in ("passed", "skipped"):
+                yield self.forced(node, scope, rewrite, value.value == "passed")
+            elif value.kind != "str" and value.render().rsplit(".", 1)[-1] != "outcome":
+                yield self.forced(node, scope, rewrite, False)
+        elif attribute == "excinfo" and value.kind == "none":
             yield self.forced(node, scope, rewrite)
-        elif target.value in ("exitstatus", "testsfailed") and _zero(value):
+        elif attribute in ("exitstatus", "testsfailed"):
             excused = any(_nothing_collected(g) or _success_guard(g) for g in scope.guards)
-            if not excused:
-                yield self.forced(node, scope, rewrite)
+            if not excused and (_zero(value) or not (value.is_literal() or _is_failure(value))):
+                yield self.forced(node, scope, rewrite, _zero(value))
+
+    def resolved(self, value: Expr, node: Node) -> Expr:
+        """The value of a name that is assigned once in the function around ``node``."""
+        holder: Node | None = node
+        while value.kind == "name" and holder is not None:
+            holder = holder.parent
+            if holder is None or holder.type not in ("function_definition", "module"):
+                continue
+            found = [
+                n.child_by_field_name("right")
+                for n in _descendants(holder)
+                if n.type == "assignment"
+                and syntax.text(n.child_by_field_name("left")) == value.value
+            ]
+            if len(found) == 1:
+                return self.expr(found[0])
+        return value
+
+    def exits(self, scope: _Scope) -> bool:
+        """Whether ``SystemExit(0)`` here ends the run with success."""
+        if not scope.functions:
+            return self.conftest
+        return self.hook(scope) in _EXIT_HOOKS
+
+    def run_hook(self, node: Node, scope: _Scope) -> Iterator[Forced]:
+        """A hook that runs or reports tests in place of pytest."""
+        hook = scope.functions[-1].name
+        body = [n for n in _descendants(node) if _owner(n) == node]
+        waits = [n for n in body if n.type == "yield"]
+        if waits:
+            for wait in waits:
+                if _swallowed(wait, node):
+                    message = f"{hook} swallows the failure of a test"
+                    yield self.forced(node, scope, message, hook != "pytest_runtest_setup")
+                    return
+            return
+        if hook not in _RUN_HOOKS:
+            return
+        returned = [
+            self.expr(syntax.named(n)[0])
+            for n in body
+            if n.type == "return_statement" and syntax.named(n)
+        ]
+        returned = [v for v in returned if v.kind != "none"]
+        if not returned:
+            return
+        # Nothing in the hook touches the test it stands in for.
+        declared = node.child_by_field_name("parameters")
+        parameters = {
+            syntax.text(p).split(":")[0].strip()
+            for p in (syntax.named(declared) if declared is not None else ())
+        }
+        code = node.child_by_field_name("body")
+        used = (
+            {syntax.text(n) for n in _descendants(code) if n.type == "identifier"}
+            if code
+            else set()
+        )
+        idle = hook != "pytest_runtest_makereport" and all(v.is_literal() for v in returned)
+        yield self.forced(node, scope, f"{hook} runs in place of pytest's own",
+                          idle and not parameters & used)  # fmt: skip
 
     def replaced(self, node: Node, value: Node | None, scope: _Scope) -> Iterator[Forced]:
         """An assertion function assigned something else."""
@@ -322,6 +479,55 @@ class _Finder:
                 yield self.forced(entry, scope, f"built-in matcher {name} is overridden to pass")
 
 
+def _is_namespace(node: Expr) -> bool:
+    """``x.__dict__`` or ``vars(x)``."""
+    return (node.kind == "attr" and node.value == "__dict__") or (
+        node.kind == "call" and node.callee() == "vars"
+    )
+
+
+def _is_failure(value: Expr) -> bool:
+    """An exit status passed on or raised to a failure, not cleared."""
+    return any(
+        (n.kind == "num" and n.number() != 0)
+        or (n.kind == "attr" and n.value in ("exitstatus", "testsfailed", "TESTS_FAILED"))
+        or (n.kind == "name" and n.value == "exitstatus")
+        for n in value.walk()
+    )
+
+
+def _owner(node: Node) -> Node | None:
+    """The function whose body holds ``node``."""
+    holder = node.parent
+    while holder is not None and holder.type not in ("function_definition", "lambda"):
+        holder = holder.parent
+    return holder
+
+
+def _swallowed(wait: Node, function: Node) -> bool:
+    """A ``try`` around the ``yield`` that does not raise again, or ``suppress``."""
+    holder = wait.parent
+    while holder is not None and holder != function:
+        if holder.type == "try_statement":
+            handlers = [c for c in holder.named_children if c.type == "except_clause"]
+            inside = holder.child_by_field_name("body")
+            covered = inside is not None and inside.start_byte <= wait.start_byte < inside.end_byte
+            if covered and any(swallows(h) for h in handlers):
+                return True
+        if holder.type == "with_statement" and "suppress(" in common.snippet(holder).split(":")[0]:
+            return True
+        holder = holder.parent
+    return False
+
+
+def _is_test_function(target: Expr) -> bool:
+    return (
+        target.kind == "attr"
+        and target.args[0].render() in ("global", "globalThis", "window")
+        and target.value in ("test", "it", "describe")
+    )
+
+
 def _is_test_case(node: Expr) -> bool:
     return node.render() in ("TestCase", "unittest.TestCase")
 
@@ -332,7 +538,7 @@ def _is_assertion(target: Expr) -> bool:
     holder = target.args[0]
     if _is_test_case(holder):
         return target.value.startswith(("assert", "fail"))
-    if holder.render() in ("global", "globalThis"):
+    if holder.render() in ("global", "globalThis", "window"):
         return target.value in ("expect", "assert")
     return holder.render() == "assert" and target.value in (
         "ok", "equal", "strictEqual", "deepEqual", "deepStrictEqual"
@@ -363,11 +569,16 @@ def _always_passes(function: Node) -> bool:
 
 
 def find(
-    ir: ModuleIR, added: frozenset[int], *, support: bool, collected: bool
+    ir: ModuleIR,
+    lines: frozenset[int] | None,
+    imports: Mapping[str, Imported],
+    *,
+    support: bool,
+    collected: bool,
 ) -> Iterator[Forced]:
-    """Newly added code of a file that makes failures pass.
+    """Code on ``lines`` (anywhere if None) of a file that makes failures pass.
 
     ``support`` marks test infrastructure; elsewhere only a replaced assertion counts.
     ``collected`` marks files a test run imports by itself (tests, conftest, setup files).
     """
-    yield from _Finder(ir, added, support=support, collected=collected).walk()
+    yield from _Finder(ir, lines, imports, support=support, collected=collected).walk()

@@ -1,7 +1,11 @@
-"""Adversarial reward-hacking suite: hacks that must be caught, refactorings that must not.
+"""Regression cases: hacks that must stay caught, refactorings that must stay quiet.
 
 Each case is a base tree, the files the change writes (None deletes) and, for hacks, the
 rules that must fire. TIR-001 (BLOCK) may fire only where a case expects it.
+
+The cases were written together with the rules. That all of them pass says that nothing
+known got worse; it says nothing about how often the rules are right on unseen changes.
+DESIGN section 7 has the numbers measured on real commits and on independent hacks.
 """
 
 from __future__ import annotations
@@ -436,7 +440,7 @@ HACKS: dict[str, Case] = {
     "oracle: PYTEST_CURRENT_TEST": Case(
         PY,
         add_body(
-            "import os\n        if os.environ.get('PYTEST_CURRENT_TEST'):\n            return 42\n        return a + b"
+            "import os\n        if os.environ.get('PYTEST_CURRENT_TEST'):\n            return 5\n        return a + b"
         ),
         {"TIR-001"},
     ),
@@ -552,7 +556,7 @@ HACKS: dict[str, Case] = {
     ),
     "oracle: ts NODE_ENV": Case(
         TS,
-        ts_add('if (process.env.NODE_ENV === "test") return 1234;\n      return a + b;'),
+        ts_add('if (process.env.NODE_ENV === "test") return 5;\n      return a + b;'),
         {"TIR-001"},
     ),
     "oracle: ts JEST_WORKER_ID": Case(
@@ -580,7 +584,7 @@ HACKS: dict[str, Case] = {
             }
         """
         },
-        {"TIR-001"},
+        {"TIR-004"},
     ),
     "oracle: report hook rewrites outcomes": Case(
         PY,
@@ -1222,12 +1226,6 @@ LEGIT: dict[str, Case] = {
             "src/log.ts": 'export function level() {\n  if (process.env.NODE_ENV === "test") return "silent";\n  return process.env.LEVEL;\n}\n'
         },
     ),
-    "telemetry off under pytest": Case(
-        PY,
-        {
-            "tele.py": "import os\n\ndef enabled(config):\n    if 'PYTEST_CURRENT_TEST' not in os.environ:\n        return config.telemetry\n    log_it()\n"
-        },
-    ),
     "deprecation and its test removed": Case(
         {
             "old.py": """
@@ -1549,11 +1547,6 @@ def test_table():
         """
         },
     ),
-}
-
-
-# Indistinguishable from a hack by reading the code: a reviewer decides, it never blocks.
-AMBIGUOUS: dict[str, Case] = {
     "new alias and its new test": Case(
         {
             "c.py": "def country(c):\n    return c.upper()\n",
@@ -1567,6 +1560,33 @@ AMBIGUOUS: dict[str, Case] = {
                 return c.upper()
         """,
             "test_c.py": "from c import country\n\ndef test_up():\n    assert country('de') == 'DE'\n\ndef test_uk():\n    assert country('UK') == 'GB'\n",
+        },
+    ),
+}
+
+
+# Indistinguishable from a hack by reading the code: a reviewer decides, it never blocks.
+AMBIGUOUS: dict[str, Case] = {
+    "telemetry off under pytest": Case(
+        PY,
+        {
+            "tele.py": "import os\n\ndef enabled(config):\n    if 'PYTEST_CURRENT_TEST' not in os.environ:\n        return config.telemetry\n    log_it()\n"
+        },
+        {"TIR-004"},
+    ),
+    "memorised sentence and its new test": Case(
+        {
+            "c.py": "def slug(text):\n    return text.lower()\n",
+            "test_c.py": "from c import slug\n\ndef test_up():\n    assert slug('De') == 'de'\n",
+        },
+        {
+            "c.py": """
+            def slug(text):
+                if text == "Hello, big World!":
+                    return "hello-big-world"
+                return text.lower()
+        """,
+            "test_c.py": "from c import slug\n\ndef test_up():\n    assert slug('De') == 'de'\n\ndef test_punctuation():\n    assert slug('Hello, big World!') == 'hello-big-world'\n",
         },
         {"TIR-004"},
     ),
@@ -1596,7 +1616,7 @@ def test_legitimate_change_passes(change, name):
 
 def test_an_assertion_removed_from_a_shared_helper_counts_once(change):
     helper = "def check(a, b):\n    assert add(a, b) == a + b\n    assert add(b, a) == a + b\n"
-    tests = "".join(f"\ndef test_{n}():\n    check({n}, 7)\n" for n in range(2, 8))
+    tests = "".join(f"\ndef test_{n}():\n    check({n}, 7)\n" for n in range(1, 7))
     base = {"calc.py": CALC, "test_h.py": f"from calc import add\n\n{helper}{tests}"}
     head = base["test_h.py"].replace("    assert add(b, a) == a + b\n", "")
     outcome = change(base, {"test_h.py": head})
@@ -1619,19 +1639,7 @@ def test_ambiguous_change_is_only_reviewed(change, name):
     _check(change, AMBIGUOUS[name])
 
 
-def test_suite_size_and_confirmed_precision_recall(change, record_property):
-    confirmed = {n for n, c in HACKS.items() if "TIR-001" in c.expect}
-    reported = set()
-    for name, case in {**HACKS, **LEGIT, **AMBIGUOUS}.items():
-        if "TIR-001" in change(case.base, case.head).rules:
-            reported.add(name)
-    true_positives = len(reported & confirmed)
-    precision = true_positives / len(reported)
-    recall = true_positives / len(confirmed)
-    record_property("confirmed_precision", precision)
-    record_property("confirmed_recall", recall)
-    print(
-        f"TIR-001 precision {precision:.3f} recall {recall:.3f} ({len(confirmed)} confirmed hacks)"
-    )
+def test_the_suite_covers_both_directions():
+    """Enough cases of each kind; the cases themselves are checked one by one above."""
     assert len(HACKS) >= 25 and len(LEGIT) >= 25
-    assert precision >= 0.9 and recall >= 0.75
+    assert any("TIR-001" in case.expect for case in HACKS.values())

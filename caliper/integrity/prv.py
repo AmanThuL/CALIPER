@@ -18,6 +18,10 @@ _BOILERPLATE = re.compile(
     r".*Generated with .*)$",
     re.MULTILINE,
 )
+# Titles that git and GitHub write themselves.
+_GENERATED_TITLE = re.compile(
+    r"(Revert|Reapply) \"|Merge (branch|pull request|remote-tracking branch|tag|commit) "
+)
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 
 
@@ -55,17 +59,21 @@ def _added_sloc(ctx: AnalysisContext, paths: Sequence[str]) -> int:
 def check(ctx: AnalysisContext) -> Compliance:
     pr = ctx.pr
     changed = sorted(ctx.changes)
+    # Moving a file changes the place it leaves as much as the place it goes to.
+    touched = sorted({p for c in ctx.changes.values() for p in (c.path, c.old_path) if p})
     source = [p for p in ctx.analysed_files() if ctx.changed_lines(p)]
     allowed = ctx.contract.scope.always_allowed if ctx.contract else ()
     outside = tuple(
-        p for p in changed
+        p for p in touched
         if pr.declared_paths and not in_scope(p, pr.declared_paths) and not in_scope(p, allowed)
     )  # fmt: skip
     title = pr.title.strip()
     pattern = ctx.policy.metrics.prv.title_pattern
     return Compliance(
         has_metadata=bool(title or pr.body.strip() or pr.declared_paths),
-        title_conventional=bool(re.match(pattern, title)) if title else None,
+        title_conventional=(
+            bool(re.match(pattern, title) or _GENERATED_TITLE.match(title)) if title else None
+        ),
         has_description=described(pr.body),
         changed_files=len(changed),
         declared_scope=pr.declared_paths,

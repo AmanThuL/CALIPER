@@ -70,6 +70,11 @@ class Expr:
             yield node
             stack.extend(reversed(node.args))
 
+    @cached_property
+    def parts(self) -> frozenset[str]:
+        """The tree and all its subtrees, rendered."""
+        return frozenset(n.render() for n in self.walk())
+
     def size(self) -> int:
         return self._size
 
@@ -130,10 +135,11 @@ class Expr:
 
     def substitute(self, env: Mapping[str, Expr]) -> Expr:
         """Replace names bound in ``env``; keys such as ``self.x`` or ``row['a']`` also match."""
-        if not env:
+        roots = self.roots()
+        if not env or not roots:
             return self
-        heads = {key.partition(".")[0].partition("[")[0] for key in env}
-        if heads.isdisjoint(self.roots()):
+        heads = env.heads() if isinstance(env, Env) else Env(env).heads()
+        if heads.isdisjoint(roots):
             return self
         budget = [MAX_SIZE]
 
@@ -158,6 +164,29 @@ class Expr:
     def callee(self) -> str:
         """Dotted name of a call's function, ``""`` when it is not a plain path."""
         return dotted(self.args[0]) if self.kind == "call" else ""
+
+
+class Env(dict[str, Expr]):
+    """Bindings for :meth:`Expr.substitute`, with the plain names they start with at hand."""
+
+    __slots__ = ("_heads",)
+
+    def __init__(self, *args: Mapping[str, Expr]) -> None:
+        super().__init__(*args)
+        self._heads: frozenset[str] | None = None
+
+    def heads(self) -> frozenset[str]:
+        if self._heads is None:
+            self._heads = frozenset(key.partition(".")[0].partition("[")[0] for key in self)
+        return self._heads
+
+    def bind(self, name: str, value: Expr | None) -> None:
+        """Set a name, or forget it when nothing is known about its value."""
+        if value is not None:
+            self[name] = value
+        elif self.pop(name, None) is None:
+            return
+        self._heads = None
 
 
 def _join(args: tuple[Expr, ...]) -> str:

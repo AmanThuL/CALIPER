@@ -98,3 +98,27 @@ def test_template_boilerplate_is_not_a_description(body, expected):
 )
 def test_hostile_descriptions_are_handled_in_linear_time(body, expected):
     assert described(body) is expected
+
+
+def test_the_old_path_of_a_rename_is_in_scope_too(change):
+    base = {"infra/a.py": "".join(f"x{n} = {n}\n" for n in range(20))}
+    head = {"infra/a.py": None, "src/a.py": base["infra/a.py"]}
+    pr = metadata(declared_paths=("src/",))
+    outcome = change(base, head, "PRV", pr)
+    assert "PRV-002" in outcome.rules, outcome.describe()
+
+
+@pytest.mark.parametrize(
+    "title",
+    ['Revert "feat: add a cache"', 'Reapply "fix: x"', "Merge branch 'main' into release",
+     "Merge pull request #12 from acme/topic"],
+)  # fmt: skip
+def test_titles_that_the_platform_writes_are_accepted(change, title):
+    outcome = change(BASE, {"src/app.py": "x = 1\n"}, "PRV", metadata(title=title))
+    assert "PRV-001" not in outcome.rules, outcome.describe()
+
+
+@pytest.mark.parametrize("title", ["Revert the cache", "Merge stuff"])
+def test_similar_titles_still_need_the_convention(change, title):
+    outcome = change(BASE, {"src/app.py": "x = 1\n"}, "PRV", metadata(title=title))
+    assert "PRV-001" in outcome.rules, outcome.describe()

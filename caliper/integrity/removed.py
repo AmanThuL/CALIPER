@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from tree_sitter import Node
 
 from caliper.graph import syntax
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity.expand import Workspace, is_support_path
-from caliper.integrity.model import TestModule
+from caliper.integrity.expand import Workspace
+from caliper.integrity.model import Check, TestModule
 
 # Shorter strings are too common to identify a piece of behaviour.
 _MIN_NAMED = 3
 _MIN_EXCERPT = 8
+_MIN_QUOTED = 4
+_SYNTAX = {"__del__": "del", "__enter__": "with", "__aenter__": "with", "__iter__": "for"}
+_PLACEHOLDER = re.compile(r"\$?\{[^{}]*\}")
 
 
 def definitions(workspace: Workspace, path: str) -> tuple[set[str], set[str]]:
@@ -31,12 +35,12 @@ def definitions(workspace: Workspace, path: str) -> tuple[set[str], set[str]]:
     return top, members
 
 
-def literals(workspace: Workspace, path: str) -> set[str]:
-    """String constants of a production file, docstrings excluded."""
+def literals(workspace: Workspace, path: str) -> list[str]:
+    """String constants of a production file, docstrings excluded, templates in pieces."""
     ir = workspace.ir(path) if path in workspace.files else None
     if ir is None:
-        return set()
-    found: set[str] = set()
+        return []
+    found: list[str] = []
     pending: list[Node] = [ir.tree.root_node]  # type: ignore[attr-defined]
     while pending:
         node = pending.pop()
@@ -46,8 +50,7 @@ def literals(workspace: Workspace, path: str) -> set[str]:
             continue
         if node.type in ("string", "template_string"):
             text = syntax.text(node).lstrip("rRbBuUfF").strip("\"'`")
-            if len(text) >= _MIN_NAMED:
-                found.add(text)
+            found.extend(t for t in _PLACEHOLDER.split(text) if len(t) >= _MIN_NAMED)
             continue
         pending.extend(node.named_children)
     return found
@@ -67,16 +70,17 @@ class Removed:
         removed = cls(base, head)
         defined_now: set[str] = set()
         members_now: set[str] = set()
-        strings_now: set[str] = set()
+        strings_now: dict[str, list[str]] = {}
         for path, change in ctx.changes.items():
             if change.status != "deleted" and ctx.is_supported(path):
                 top, members = definitions(head, path)
                 defined_now |= top
                 members_now |= members
-                strings_now |= literals(head, path)
+                if not ctx.is_test(path):
+                    strings_now[path] = literals(head, path)
         for path, change in ctx.changes.items():
             old = change.old_path or change.path
-            if change.status == "added" or not ctx.is_supported(old) or is_support_path(ctx, old):
+            if change.status == "added" or not ctx.is_supported(old) or ctx.is_test(old):
                 continue
             top, members = definitions(base, old)
             now_top, now_members = (
@@ -87,8 +91,11 @@ class Removed:
                 removed.gone.add(old)
             removed.paths[old] = lost
             removed.members |= (members - now_members) - members_now
-            if not ctx.is_test(old):
-                removed.strings |= literals(base, old) - strings_now
+            before, after = literals(base, old), strings_now.get(path, [])
+            # As many constants as before: a message was reworded, the behaviour is there.
+            if len(before) > len(after):
+                removed.strings.update(before)
+        removed.strings.difference_update(*strings_now.values())
         return removed
 
     def behaviour(self, named: tuple[str, ...], excerpts: tuple[str, ...]) -> str | None:
@@ -102,7 +109,28 @@ class Removed:
             if len(value) >= _MIN_NAMED and (value in self.strings or value in symbols):
                 return value
         for value in excerpts:
-            if len(value) >= _MIN_EXCERPT and any(value in s for s in self.strings):
+            if len(value) >= _MIN_EXCERPT and any(
+                value in s or (len(s) >= _MIN_EXCERPT and s in value) for s in self.strings
+            ):
+                return value
+        return None
+
+    def protocol(self, body: str, check: Check) -> str | None:
+        """A removed special method that a test reaches through syntax, not by its name."""
+        names = self.members.union(*self.paths.values())
+        words = set(body.split())
+        if "__getattr__" in names and check.op == "raises" and check.expected is not None:
+            return "__getattr__" if check.expected.render() == "AttributeError" else None
+        for method, word in _SYNTAX.items():
+            if method in names and word in words:
+                return method
+        return None
+
+    def quoted(self, body: str) -> str | None:
+        """A removed constant that a test passes to the code as a whole string."""
+        for token in body.split():
+            value = token.strip("\"'`")
+            if len(value) >= _MIN_QUOTED and value != token and value in self.strings:
                 return value
         return None
 
@@ -135,9 +163,9 @@ class Removed:
             if found := sorted(refs & lost):
                 return found[0]
         direct = imported_paths & set(self.paths)
-        for name in sorted(refs & self.members):
-            distinctive = "_" in name.strip("_") and len(name) >= _MIN_EXCERPT
-            if direct or (imported_paths and distinctive):
+        for name in sorted(refs & self.members.union(*self.paths.values())):
+            compound = "_" in name.strip("_") or not (name.islower() or name.isupper())
+            if (direct and name in self.members) or (compound and len(name) >= _MIN_EXCERPT):
                 return name
         return None
 
