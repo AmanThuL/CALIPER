@@ -46,9 +46,9 @@ failure, never an empty result.
 
 | Run | Target (95th percentile) | Measured |
 | :- | :- | :- |
-| Check by a coding agent (MCP) | 3 s | 2.0 to 5.0 s |
-| `caliper gate` | 30 s | 6.2 to 8.4 s |
-| `caliper scan` | 5 min | 18 s |
+| Check by a coding agent (MCP) | 3 s | 0.6 to 1.9 s |
+| `caliper gate` | 30 s | 5.3 to 8.2 s |
+| `caliper scan` | 5 min | 19 s |
 
 Measured on an idle machine and one Python repository of 101,000 lines.
 

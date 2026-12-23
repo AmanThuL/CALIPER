@@ -320,9 +320,9 @@ class HistoryDB:
         rows = self._db.execute(
             f"SELECT {', '.join(_RUN_FIELDS)}, p1_struct, p2_agentic, p3_security,"
             " p4_integrity, caliper_index FROM runs"
-            " WHERE (?1 IS NULL OR mode = ?1) AND (?2 IS NULL OR repo = ?2)"
-            " ORDER BY commit_time DESC, id DESC LIMIT ?3",
-            (mode.value if mode else None, repo, limit),
+            " WHERE (:mode IS NULL OR mode = :mode) AND (:repo IS NULL OR repo = :repo)"
+            " ORDER BY commit_time DESC, id DESC LIMIT :limit",
+            {"mode": mode.value if mode else None, "repo": repo, "limit": limit},
         ).fetchall()
         records = []
         for row in reversed(rows):
