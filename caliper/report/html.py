@@ -8,7 +8,16 @@ from __future__ import annotations
 
 from html import escape
 
-from caliper.report.common import by_severity, location, next_step, short_ref, visible
+from caliper.report.common import (
+    by_severity,
+    excluded_line,
+    headline,
+    location,
+    next_step,
+    one_line,
+    short_ref,
+    visible,
+)
 from caliper.report.remediation import recipe
 from caliper.report.routing import route_review
 from caliper.schema.v1_1 import Finding, Report, Severity, Verdict
@@ -110,6 +119,11 @@ def _prose(text: str) -> str:
     return "".join(_code(p) if i % 2 else _e(p) for i, p in enumerate(parts))
 
 
+def _quoted(text: str) -> str:
+    """Untrusted text for :func:`_prose`, which gives backquotes a meaning."""
+    return "`" + one_line(text).replace("`", "'") + "`"
+
+
 def _verdict(report: Report) -> str:
     enforcement = report.enforcement
     detail = f"enforcement: {enforcement.mode.value}, exit code {enforcement.exit_code}"
@@ -118,11 +132,13 @@ def _verdict(report: Report) -> str:
     if enforcement.approved:
         detail += ", approved by a human"
     refs = f"{short_ref(report.base)} to " if report.base else ""
+    excluded = excluded_line(report, _code)
     return (
         f'<div class="card"><div class="verdict">{_icon(_STATUS[report.verdict])}'
-        f"<div><strong>{report.verdict.value}</strong>"
+        f"<div><strong>{_e(headline(report))}</strong>"
         f'<div class="muted">{_e(detail)}</div></div></div>'
-        f"<p>{_prose(next_step(report))}</p>"
+        f"<p>{_prose(next_step(report, _quoted))}</p>"
+        f"{f'<p>Changed but not analysed (excluded): {excluded}</p>' if excluded else ''}"
         f'<p class="muted">{_e(report.mode.value)} · {_code(refs + short_ref(report.head))} · '
         f"{_e(report.generated_at)}</p></div>"
     )

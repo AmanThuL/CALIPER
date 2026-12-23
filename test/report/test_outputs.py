@@ -5,16 +5,20 @@ from html.parser import HTMLParser
 
 import pytest
 
+from caliper.config.loader import parse_policy
 from caliper.config.models import RULE_CATALOG
+from caliper.core.metrics import METRIC_PILLARS
+from caliper.core.verdict import decide
 from caliper.ingest.snapshot import MemorySnapshot
-from caliper.report.common import visible, write_atomic
+from caliper.report.common import next_step, visible, write_atomic
 from caliper.report.html import render_html
 from caliper.report.json_out import render_json
+from caliper.report.markdown import render_markdown
 from caliper.report.prometheus import render_prometheus
 from caliper.report.remediation import RECIPES, remediation_payload
 from caliper.report.routing import load_codeowners, route_review
 from caliper.report.text import render_text
-from caliper.schema.v1_1 import Report
+from caliper.schema.v1_1 import Criticality, IncompleteCause, MetricResult, Note, Report, Scope
 
 
 class _Collector(HTMLParser):
@@ -141,3 +145,91 @@ def test_write_atomic_replaces_a_symlink_instead_of_following_it(tmp_path):
     write_atomic(link, "new")
     assert victim.read_text() == "keep"
     assert link.read_text() == "new" and not link.is_symlink()
+
+
+ENGINE = IncompleteCause(
+    engine="registry", code="REGISTRY_UNAVAILABLE", criticality=Criticality.SECURITY
+)
+UNPARSED = IncompleteCause(
+    engine="parser",
+    code="PARSE_ERROR",
+    criticality=Criticality.SECURITY,
+    detail="has a syntax error: a.py:3",
+)
+HUMAN = "has to review and approve this change"
+
+
+def test_advice_for_an_unenforced_block_next_to_a_failed_engine(make_report, finding):
+    policy = parse_policy("rules: {ARCH-001: {enforced: false}}", "p")
+    found = [finding("ARCH-001", path="a.py", start_line=1)]
+    decision = decide(found, [ENGINE], policy)
+    report = make_report(
+        found,
+        [ENGINE],
+        verdict=decision.verdict,
+        enforcement=decision.enforcement,
+        triggers=decision.triggers,
+    )
+    assert (report.verdict, report.enforcement.effective_verdict) == ("BLOCK", "INCOMPLETE")
+    advice = next_step(report)
+    assert "did not run" in advice and HUMAN in advice
+    assert "Continue with the normal merge" not in advice
+    for text in (render_text(report), render_markdown(report), render_html(report)):
+        assert "Continue with the normal merge" not in text
+    assert remediation_payload(report)["next_step"] == advice
+
+
+@pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("causes", [(), (ENGINE,), (UNPARSED,), (ENGINE, UNPARSED)])
+@pytest.mark.parametrize("rules", [(), ("COC-001",), ("SVD-001",), ("COC-001", "SVD-001")])
+def test_advice_names_every_reason(make_report, finding, rules, causes, approved):
+    found = [finding(rule, path="a.py", start_line=1) for rule in rules]
+    report = make_report(found, list(causes), approved=approved)
+    advice = next_step(report)
+    assert ("blocking findings, then" in advice) == ("SVD-001" in rules)
+    assert ("did not run" in advice) == (ENGINE in causes)
+    assert ("a.py:3" in advice) == (UNPARSED in causes)
+    if rules == ("COC-001",):
+        assert (HUMAN in advice) != approved
+    assert ("normal merge process" in advice) == (not rules and not causes)
+
+
+def test_a_restricted_run_says_so_wherever_the_verdict_is(make_report):
+    metrics = {
+        "PRV": MetricResult(abbr="PRV", pillar=METRIC_PILLARS["PRV"], scope=Scope.PR_DIFF),
+        "TIR": MetricResult.not_run("TIR", METRIC_PILLARS["TIR"], Scope.PR_DIFF, "not selected"),
+    }
+    report = make_report(metrics=metrics, notes=[Note(code="METRICS_RESTRICTED", message="m")])
+    text = render_text(report)
+    assert text.splitlines()[0].startswith("PASS for PRV only")
+    assert "Only PRV ran" in text and "normal merge process" not in text
+    assert "## Caliper verdict: PASS for PRV only" in render_markdown(report)
+    assert "PASS for PRV only" in render_html(report)
+
+
+def test_a_selection_that_ran_nothing_is_no_pass_for_anything(make_report):
+    metrics = {"CHR": MetricResult.not_run("CHR", METRIC_PILLARS["CHR"], Scope.PR_DIFF, "no")}
+    report = make_report(metrics=metrics, notes=[Note(code="METRICS_RESTRICTED", message="m")])
+    text = render_text(report)
+    assert text.splitlines()[0].startswith("PASS for no metric ") and "No metric ran." in text
+
+
+def test_excluded_changes_are_named(make_report):
+    names = [f"build/f{n:02}.py" for n in range(17)] + ["dist/`@x`\n<b>.js"]
+    notes = [Note(code="EXCLUDED_CHANGE", message="m", path=p) for p in names]
+    report = make_report(notes=notes)
+    text, markdown, html = render_text(report), render_markdown(report), render_html(report)
+    for out in (text, markdown, html):
+        assert "build/f00.py" in out and "(+3 more)" in out
+    assert markdown.index("build/f00.py") < markdown.index("<details>"), "not in a closed section"
+    single = make_report(notes=notes[-1:])
+    assert "\n<b>" not in render_text(single)
+    assert "``dist/`@x` <b>.js``" in render_markdown(single)
+    assert "<b>.js" not in render_html(single)
+
+
+def test_file_names_in_the_advice_are_quoted(make_report):
+    cause = UNPARSED.model_copy(update={"detail": "has a syntax error: `@x` <img src=x>.py:1"})
+    report = make_report(causes=[cause])
+    assert "``has a syntax error: `@x` <img src=x>.py:1``" in render_markdown(report)
+    assert "<img" not in render_html(report)

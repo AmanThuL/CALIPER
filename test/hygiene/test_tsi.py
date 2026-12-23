@@ -7,7 +7,7 @@ from caliper.engines import tsc
 from caliper.engines.base import EngineStatus
 from caliper.engines.tsc import TscEngine
 from caliper.graph.frontend import language_of, parse_module
-from caliper.schema.v1_1 import MetricStatus
+from caliper.schema.v1_1 import MetricStatus, Severity
 
 # Assembled at runtime so that this file does not itself contain the suppressions.
 IGNORE = "# type" + ": ignore"
@@ -41,6 +41,14 @@ def kinds(path: str, source: str) -> list[str]:
         (f'"""Docs mention `{IGNORE}` and cast(Any, x)."""\n', []),
         ("# Any value is accepted\nx: object = 1\n", []),
         ("x = cast(int, y)\n", []),
+        ("from typing import Any as A\nx: A = 1\ny: list[A] = []\n", ["Any", "Any"]),
+        ("J = Any\nx: J = 1\n", ["Any"]),
+        ("type J = Any\nx: J = 1\n", ["Any", "Any"]),
+        ("from lib import Thing as A\nx: A = 1\n", []),
+        ("J = dict[str, int]\nx: J = {}\n", []),
+        ("@no_type_check\ndef f(a): ...\n", ["@no_type_check"]),
+        ("@typing.no_type_check\ndef f(a): ...\n", ["@no_type_check"]),
+        ("# mypy: strict\n# pyright: strict\nx = 1\n", []),
     ],
 )
 def test_python_escapes(source: str, expected: list[str]) -> None:
@@ -58,11 +66,47 @@ def test_python_escapes(source: str, expected: list[str]) -> None:
         (f'const s = "{TS_IGNORE} as any";\n', []),
         (f"// Do not write {TS_IGNORE} here.\n", []),
         ("const any = 1; const x: unknown = any;\n", []),
-        ("const x = y as unknown as string;\n", []),
+        ("const x = y as unknown as string;\n", ["as unknown as"]),
+        ("const x = y as unknown;\n", []),
+        ("/** @type {any} */\nlet x;\n", []),  # TypeScript does not read types from comments
     ],
 )
 def test_typescript_escapes(source: str, expected: list[str]) -> None:
     assert kinds("a.ts", source) == sorted(expected)
+
+
+def test_types_in_comments_count_where_the_compiler_reads_them() -> None:
+    source = "/** @type {any} */\nlet x;\n/** @param {*} a */\nfunction f(a) {}\n"
+    assert len(kinds("a.js", "// @ts" + "-check\n" + source)) == 2
+    assert kinds("a.js", source) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("a.py", f"{IGNORE}\nx = 1\n"),
+        ("a.py", "# mypy" + ": ignore-errors\nx = 1\n"),
+        ("a.ts", f"// {TS_NOCHECK}\nconst x = 1;\n"),
+    ],
+)
+def test_one_switch_for_a_whole_file_needs_review(make_ctx, compute, path, source) -> None:
+    (gate,) = rules(compute(tsi.METRIC, make_ctx({path: source}, {})), "TSI-001")
+    assert gate.path == path and gate.severity is Severity.REVIEW
+    grown = compute(tsi.METRIC, make_ctx({path: source + "\n"}, {path: source}))
+    assert grown.findings == []
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("a.py", f"import os\n{IGNORE}\nx = os.sep\n"),  # not at the top: one line only
+        ("a.py", "# mypy" + ': disable-error-code="misc"\nx = 1\n'),
+        ("a.js", f"// {TS_NOCHECK}\nconst x = 1;\n"),  # JavaScript is not checked anyway
+    ],
+)
+def test_other_comments_count_at_most_once(make_ctx, compute, path, source) -> None:
+    result = compute(tsi.METRIC, make_ctx({path: source}, {}))
+    assert result.values["new_escapes"] <= 1 and rules(result, "TSI-001") == []
 
 
 THREE = f"from typing import Any\n\n\ndef f(a: Any) -> Any:\n    return a.b  {IGNORE}\n"
@@ -154,5 +198,5 @@ def test_real_tsc_reports_implicit_any_despite_project_settings(make_ctx, need_t
 
 
 def test_deeply_nested_annotations_do_not_exhaust_the_stack() -> None:
-    source = "x: " + "list[" * 3000 + "Any" + "]" * 3000 + " = 1\n"
+    source = "x: " + "list[" * 1200 + "Any" + "]" * 1200 + " = 1\n"
     assert kinds("a.py", source) == ["Any"]

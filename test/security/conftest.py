@@ -43,9 +43,9 @@ class Fake:
         rng = random.Random(seed)
         return "".join(rng.choice(alphabet) for _ in range(length))
 
-    def checksummed(self, prefix: str, seed: int = 1) -> str:
+    def checksummed(self, prefix: str, seed: int = 1, body: str = "") -> str:
         """A GitHub or npm token with a correct CRC32 tail."""
-        body = self.random(30, seed)
+        body = body or self.random(30, seed)
         return f"{prefix}_{body}{_base62(zlib.crc32(body.encode()), 6)}"
 
     def pem(self, label: str = "PRIVATE KEY", seed: int = 1, data: bytes | None = None) -> str:

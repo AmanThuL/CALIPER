@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import stat
 import subprocess
 import tarfile
@@ -216,3 +217,16 @@ def test_download_failure_is_reported_and_the_rest_continues(tmp_path, monkeypat
     monkeypatch.setenv("CALIPER_ENGINE_DIR", str(tmp_path))
     assert install.main([]) == 1
     assert capsys.readouterr().err.count("download failed") == 2
+
+
+def test_every_image_of_the_dockerfile_is_pinned_by_digest() -> None:
+    text = (Path(__file__).parents[2] / "build_tools/Dockerfile").read_text()
+    defaults = dict(re.findall(r"^ARG (\w+)=(\S+)$", text, re.MULTILINE))
+    images = [
+        re.sub(r"\$\{(\w+)\}", lambda m: defaults[m[1]], image)
+        for image in re.findall(r"^FROM (\S+)", text, re.MULTILINE)
+    ]
+    # A frontend named by "syntax" is an image as well.
+    images += re.findall(r"^# *syntax *= *(\S+)", text, re.MULTILINE)
+    assert len(images) >= 2
+    assert all(re.search(r"@sha256:[0-9a-f]{64}$", image) for image in images)

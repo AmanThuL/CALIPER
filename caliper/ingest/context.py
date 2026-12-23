@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
@@ -12,18 +13,20 @@ from caliper.config.globs import match_any
 from caliper.config.loader import (
     CONTRACT_PATHS,
     POLICY_PATHS,
+    LoadedPolicy,
     load_contract,
     load_default_policy,
     load_languages,
     load_policy,
-    parse_contract,
-    parse_policy,
 )
 from caliper.config.models import ArchContract, Languages, Policy
 from caliper.errors import ConfigError
-from caliper.ingest.diff import FileChange, diff_snapshots
+from caliper.ingest.diff import FileChange, LinkChange, diff_snapshots
 from caliper.ingest.gitio import GitRepo
+from caliper.ingest.links import suspicious_links
 from caliper.ingest.prmeta import PRMetadata
+from caliper.ingest.regime import split_laundering_renames
+from caliper.ingest.shebang import interpreter_of
 from caliper.ingest.snapshot import WORKTREE_LABEL, GitSnapshot, Snapshot, WorktreeSnapshot
 from caliper.schema.v1_1 import SCHEMA_VERSION, ConfigInfo, Coverage, Finding, Note, Scope
 
@@ -32,7 +35,13 @@ if TYPE_CHECKING:
 
 LatencyProfile = Literal["gate", "mcp", "scan"]
 
+CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+_WORKFLOWS = (".github/workflows/*.yml", ".github/workflows/*.yaml")
+# A commented-out call no longer runs the gate, so comment lines do not count.
+_RUNS_CALIPER = re.compile(rb"^(?![ \t]*#).*caliper", re.IGNORECASE | re.MULTILINE)
+
 __all__ = [
+    "CODEOWNERS_PATHS",
     "AnalysisContext",
     "FileChange",
     "LatencyProfile",
@@ -57,6 +66,8 @@ class AnalysisContext:
     base: Snapshot | None = None
     """Merge base in PR_DIFF, None otherwise."""
     changes: dict[str, FileChange] = field(default_factory=dict)
+    links: tuple[LinkChange, ...] = ()
+    """Symbolic links and submodules the change adds, moves or points elsewhere."""
     policy: Policy = field(default_factory=load_default_policy)
     languages: Languages = field(default_factory=load_languages)
     contract: ArchContract | None = None
@@ -75,19 +86,38 @@ class AnalysisContext:
         self._base_files: frozenset[str] | None = None
         self._parse_failures: set[str] = set()
         self._too_large: set[str] = set()
+        self._scripts: dict[tuple[str, str], str | None] = {}
 
     # -- classification ------------------------------------------------------
 
     def language(self, path: str) -> str | None:
-        """Language key, ``other`` for source outside the matrix, None for non-source."""
-        return self.languages.detect(path)
+        """Language key, ``other`` for source outside the matrix, None for non-source.
+
+        A file without an extension is judged by its ``#!`` line. One that loses the line
+        is still what it was: it can be run by naming the interpreter.
+        """
+        return self.language_at(path, head=True) or self.language_at(path, head=False)
+
+    def language_at(self, path: str, *, head: bool) -> str | None:
+        """Like :meth:`language`, looking at one side of the change only."""
+        found = self.languages.detect(path)
+        if found is not None or "." in path.rsplit("/", 1)[-1].lstrip("."):
+            return found
+        key = ("head" if head else "base", path)
+        with self._lock:
+            if key not in self._scripts:
+                snapshot = self.head if head else self.base
+                known = snapshot is not None and path in self._files(snapshot, head=head)
+                name = interpreter_of(snapshot.read(path) or b"") if snapshot and known else None
+                self._scripts[key] = self.languages.of_interpreter(name) if name else None
+            return self._scripts[key]
 
     def is_excluded(self, path: str) -> bool:
         return self.policy.is_excluded(path)
 
     def is_supported(self, path: str) -> bool:
         """An analysable source file: active language and not excluded."""
-        return self.languages.is_active(self.language(path)) and not self.is_excluded(path)
+        return not self.is_excluded(path) and self.languages.is_active(self.language(path))
 
     def is_test(self, path: str) -> bool:
         profile = self.languages.languages.get(self.language(path) or "")
@@ -167,10 +197,47 @@ class AnalysisContext:
 
     @property
     def governance_changes(self) -> list[str]:
-        """Caliper policy or contract files the change adds, edits, moves or deletes."""
-        governed = {*POLICY_PATHS, *CONTRACT_PATHS}
+        """Files deciding whether and how this gate runs that the change adds, edits,
+        moves or deletes: policy, contract, CODEOWNERS, workflows that call Caliper, and
+        the ``governed_paths`` of the policy."""
+        named = {*POLICY_PATHS, *CONTRACT_PATHS, *CODEOWNERS_PATHS}
         touched = {p for c in self.changes.values() for p in (c.path, c.old_path) if p}
-        return sorted(touched & governed)
+        return sorted(
+            p
+            for p in touched
+            if p in named or match_any(p, self.policy.governed_paths) or self._runs_caliper(p)
+        )
+
+    def _runs_caliper(self, path: str) -> bool:
+        """Whether a workflow calls Caliper at base or at head."""
+        if not match_any(path, _WORKFLOWS):
+            return False
+        versions = (s.read(path) for s in (self.base, self.head) if s is not None)
+        return any(_RUNS_CALIPER.search(data) for data in versions if data)
+
+    def excluded_changes(self) -> list[str]:
+        """Changed files at head that no engine looks at because they are excluded."""
+        if self.mode is not Scope.PR_DIFF:
+            return []
+        return [p for p in self.scoped_files() if self.is_excluded(p)]
+
+    def unannounced_exclusions(self) -> list[str]:
+        """Changed source files that only Caliper's built-in list excludes.
+
+        A repository that lists the path in ``extend_exclude``, or replaces ``exclude``,
+        has decided this itself on the base branch.
+        """
+        return [
+            p
+            for p in self.excluded_changes()
+            if self.language(p) is not None and not self.is_deliberately_excluded(p)
+        ]
+
+    def is_deliberately_excluded(self, path: str) -> bool:
+        """Whether the repository's own policy, not just the built-in list, excludes it."""
+        if self.policy.exclude != load_default_policy().exclude:
+            return self.is_excluded(path)
+        return match_any(path, self.policy.extend_exclude)
 
     # -- parsing -------------------------------------------------------------
 
@@ -252,10 +319,17 @@ class AnalysisContext:
             excluded_files=excluded,
             unsupported_files=sum(unsupported.values()),
             skipped_files=skipped,
+            links=self._link_count(),
             sloc=sloc,
             languages=dict(analysed),
             unsupported_languages=dict(unsupported),
         )
+
+    def _link_count(self) -> int:
+        if self.mode is Scope.PR_DIFF:
+            return len(self.links)
+        listed = getattr(self.head, "links", None)
+        return len(listed()) if listed is not None else 0
 
     # -- reporting helpers ---------------------------------------------------
 
@@ -310,27 +384,33 @@ def _load_config(
 
 def _check_head_config(ctx: AnalysisContext, changed: list[str]) -> None:
     """A PR may not break the configuration that will govern the base after merging."""
-    for path in changed:
-        data = ctx.head.read(path)
-        if data is None:
+    for paths, load in ((POLICY_PATHS, load_policy), (CONTRACT_PATHS, load_contract)):
+        touched = [p for p in paths if p in changed]
+        if not touched:
             continue
         try:
-            if path in POLICY_PATHS:
-                load_languages(parse_policy(data, path))
-            else:
-                parse_contract(data, path)
+            loaded = load(ctx.head)
+            if isinstance(loaded, LoadedPolicy):
+                load_languages(loaded.policy)
         except ConfigError as exc:
-            ctx.add_note("INVALID_HEAD_CONFIG", str(exc), path=path)
+            ctx.add_note("INVALID_HEAD_CONFIG", str(exc), path=touched[0])
 
 
 def _scope_notes(ctx: AnalysisContext) -> None:
+    for path in ctx.excluded_changes():
+        kind = "file" if ctx.language(path) is None else "source file"
+        ctx.add_note("EXCLUDED_CHANGE", f"changed {kind} is excluded from analysis", path=path)
+    suspicious = {link.path for link in suspicious_links(ctx)}
+    for link in ctx.links:
+        if link.path not in suspicious:
+            what = "submodule" if link.is_submodule else "symbolic link"
+            ctx.add_note("LINK_NOT_FOLLOWED", f"{what} to {link.target}", path=link.path)
     unsupported: Counter[str] = Counter()
     for path in ctx.scoped_files():
-        language = ctx.language(path)
         if ctx.is_excluded(path):
-            if ctx.mode is Scope.PR_DIFF and language is not None:
-                ctx.add_note("EXCLUDED_CHANGE", "changed source file is excluded", path=path)
-        elif language is not None and not ctx.languages.is_active(language):
+            continue
+        language = ctx.language(path)
+        if language is not None and not ctx.languages.is_active(language):
             unsupported[language] += 1
     for language, count in sorted(unsupported.items()):
         ctx.add_note("UNSUPPORTED_LANGUAGE", f"{count} {language} file(s) were not analysed")
@@ -356,7 +436,7 @@ def build_pr_context(
     base_tip = git.resolve_commit(base)
     head_commit = "HEAD" if head is None else head_snapshot.label
     base_snapshot = GitSnapshot(git, git.merge_base(base_tip, head_commit))
-    changes = diff_snapshots(git, base_snapshot, head_snapshot)
+    diff = diff_snapshots(git, base_snapshot, head_snapshot)
 
     base_config = GitSnapshot(git, base_tip)
     contract_snapshot: Snapshot = base_config
@@ -372,7 +452,8 @@ def build_pr_context(
         repo=git.root,
         head=head_snapshot,
         base=base_snapshot,
-        changes=changes,
+        changes=diff.changes,
+        links=diff.links,
         policy=policy,
         languages=load_languages(policy),
         contract=contract,
@@ -380,6 +461,13 @@ def build_pr_context(
         profile=profile,
         config=info,
     )
+    ctx.changes = split_laundering_renames(ctx)
+    for path in diff.stale:
+        ctx.add_note(
+            "STAGED_CONTENT_NOT_ANALYSED",
+            "the staged version differs from the working copy, and only the latter was analysed",
+            path=path,
+        )
     if contract is not None and not base_has_contract and contract_path is None:
         ctx.add_note(
             "CONTRACT_FROM_HEAD", "no architecture contract at base; using the one at head"

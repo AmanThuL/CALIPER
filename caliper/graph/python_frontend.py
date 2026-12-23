@@ -8,6 +8,7 @@ its first decorator; its ``sloc`` counts code lines of the body only.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 
 from tree_sitter import Node, Tree
@@ -20,6 +21,8 @@ _QUERY = """
  (try_statement) (with_statement) (import_statement) (import_from_statement)
  (future_import_statement)] @node
 (comment) @comment
+(call function: [(identifier) @_callee (attribute attribute: (identifier) @_callee)]
+ (#any-of? @_callee "import_module" "__import__")) @node
 """
 
 _TYPE_CHECKING = frozenset({"TYPE_CHECKING", "typing.TYPE_CHECKING", "t.TYPE_CHECKING"})
@@ -141,6 +144,49 @@ def _imports(node: Node, scope: _Scope) -> list[ImportIR]:
     if not names and any(c.type == "wildcard_import" for c in node.named_children):
         names = ("*",)
     return [make("".join(module.split()), names, level)]
+
+
+def _string_value(node: Node | None) -> str | None:
+    """The value of a plain string literal."""
+    if node is None or node.type != "string" or b"{" in (node.text or b"{"):
+        return None
+    try:
+        value = ast.literal_eval(syntax.text(node))
+    except (ValueError, SyntaxError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _dynamic_import(call: Node, scope: _Scope) -> ImportIR | None:
+    """``importlib.import_module("a.b")`` and ``__import__("a.b")`` with a literal name.
+
+    Marked optional: code that imports by name usually copes with the module's absence.
+    """
+    callee = syntax.text(call.child_by_field_name("function"))
+    if callee not in ("import_module", "importlib.import_module", "__import__"):
+        return None
+    arguments = call.child_by_field_name("arguments")
+    values = syntax.named(arguments) if arguments is not None else []
+    name = _string_value(values[0]) if values else None
+    if not name:
+        return None
+    module = name.lstrip(".")
+    level = len(name) - len(module)
+    if level:
+        package = values[1] if len(values) > 1 else None
+        if package is not None and package.type == "keyword_argument":
+            package = package.child_by_field_name("value")
+        if syntax.text(package) != "__package__":
+            anchor = _string_value(package)
+            if anchor is None or level > 1:
+                return None
+            module, level = f"{anchor}.{module}", 0
+    if not all(part.isidentifier() for part in module.split(".")):
+        return None
+    start = call.start_byte
+    type_only = scope.type_only or _inside(start, scope.type_ranges)
+    line = syntax.start_line(call)
+    return ImportIR(module, (), level, line, type_only, scope.in_function, optional=True)
 
 
 def _parameter_count(node: Node, is_method: bool) -> int:
@@ -292,6 +338,10 @@ class _Extractor:
         kind = node.type
         if kind.endswith("import_statement") or kind == "import_from_statement":
             self.imports.extend(_imports(node, outer))
+        elif kind == "call":
+            item = _dynamic_import(node, outer)
+            if item is not None:
+                self.imports.append(item)
         elif kind == "decorated_definition":
             self.decorators(node)
         elif kind in ("function_definition", "class_definition"):

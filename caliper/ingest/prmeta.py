@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from caliper.config.globs import match_glob
+from caliper.config.loader import YAML_ERRORS
 from caliper.errors import UsageError
 
 MAX_INPUT_BYTES = 5_000_000
@@ -82,7 +83,7 @@ def read_plan_file(path: Path) -> tuple[str, ...]:
     if suffix in (".yaml", ".yml", ".json"):
         try:
             document: Any = yaml.safe_load(text)
-        except (yaml.YAMLError, RecursionError) as exc:
+        except YAML_ERRORS as exc:
             raise UsageError(f"plan file {path} is not valid: {exc}") from exc
         if isinstance(document, dict):
             document = next(

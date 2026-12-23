@@ -3,6 +3,10 @@
 In PR_DIFF only a module that becomes one, or that grows by the policy's ``growth_loc``,
 is judged against the gate; lines are SLOC (R5). The base version of a renamed file is
 found under its old name.
+
+A Python module's public symbols are the larger of its ``__all__`` and its names without a
+leading underscore, so that an empty ``__all__`` hides nothing. Methods do not count: a
+class of 21 public methods over 600 lines describes the core class of most frameworks.
 """
 
 from __future__ import annotations
@@ -12,23 +16,36 @@ from typing import TYPE_CHECKING
 
 from caliper.core import scoring
 from caliper.core.metrics._structural import TREE_SCOPES, limit, sources
+from caliper.graph.python_frontend import module_symbols
 from caliper.schema.v1_1 import Finding, MetricResult, Note, Pillar, Scope
 
 if TYPE_CHECKING:
+    from tree_sitter import Tree
+
     from caliper.engines.hub import EngineHub
     from caliper.graph.ir import ModuleIR
     from caliper.ingest.context import AnalysisContext
 
 
+def _surface(module: ModuleIR) -> int:
+    """Number of public symbols."""
+    declared = len(module.public_symbols)
+    if module.lang != "python":
+        return declared
+    tree: Tree = module.tree  # type: ignore[assignment]
+    names = module_symbols(tree.root_node)[0]
+    return max(declared, sum(1 for name in names if not name.startswith("_")))
+
+
 def _qualifies(module: ModuleIR, max_loc: int, max_symbols: int) -> bool:
-    return module.sloc > max_loc and len(module.public_symbols) > max_symbols
+    return module.sloc > max_loc and _surface(module) > max_symbols
 
 
 def _judge(ctx: AnalysisContext, module: ModuleIR, abbr: str) -> tuple[Finding, Note | None]:
     """The finding for a head module that is a God Module."""
     max_loc = limit(ctx, module.path, "gm_max_loc")
     max_symbols = limit(ctx, module.path, "gm_max_public_symbols")
-    symbols = len(module.public_symbols)
+    symbols = _surface(module)
     evidence: dict[str, object] = {"public_symbols": symbols, "max_public_symbols": max_symbols}
     rule, change, note = "GM-002", "is a God Module", None
     if ctx.mode is Scope.PR_DIFF:
@@ -91,9 +108,7 @@ class Gm:
                 "god_modules": len(gods),
                 "god_module_loc": god_loc,
                 "total_loc": total,
-                "modules": {
-                    m.path: {"sloc": m.sloc, "public_symbols": len(m.public_symbols)} for m in gods
-                },
+                "modules": {m.path: {"sloc": m.sloc, "public_symbols": _surface(m)} for m in gods},
             },
         )
 

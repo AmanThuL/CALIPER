@@ -6,16 +6,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from caliper.config.globs import match_glob
+from caliper.ingest.context import CODEOWNERS_PATHS
 from caliper.ingest.snapshot import Snapshot
 from caliper.schema.v1_1 import Finding, Report, Severity
 
-CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 _MAX_BYTES = 1_000_000
 _ROLES = {
     "ARCH-001": "senior architect",
     "AEI-001": "senior architect",
     "MCD-001": "senior architect",
     "CFG-001": "gate owner",
+    "CFG-003": "security reviewer",
+    "CFG-004": "security reviewer",
 }
 _ROLE_PREFIXES = {"PHR": "security reviewer", "SVD": "security reviewer", "TIR": "test owner"}
 

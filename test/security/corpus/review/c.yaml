@@ -1,0 +1,253 @@
+# Vulnerable code that earlier rules missed or that hides behind checks which prove nothing.
+cases:
+  - name: basename-unused
+    ext: js
+    label: vuln
+    cwe: 22
+    code: |
+      const fs = require("fs");
+      module.exports = (req, res) => {
+        const file = req.query.file;
+        if (!file.startsWith("/")) return res.status(400).end();
+        res.end(fs.readFileSync(file));
+      };
+  - name: fastify
+    ext: ts
+    label: vuln
+    cwe: 22
+    code: |
+      import { readFile } from "fs/promises";
+      export default async function routes(fastify) {
+        fastify.get("/f", async (request, reply) => {
+          return readFile("/srv/" + request.query.name, "utf8");
+        });
+      }
+  - name: flask-int-in-route
+    ext: py
+    label: vuln
+    cwe: 22
+    code: |
+      from flask import Flask
+      app = Flask(__name__)
+      @app.route("/p/<int:pid>/<path:name>")
+      def p(pid, name):
+          return open("/srv/" + name).read()
+  - name: drf-pickle
+    ext: py
+    label: vuln
+    cwe: 502
+    code: |
+      import pickle
+      from rest_framework.decorators import api_view
+      from rest_framework.response import Response
+      @api_view(["POST"])
+      def load(request):
+          return Response(pickle.loads(request.data["blob"].encode("latin1")))
+  - name: event-lambda
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import json, subprocess
+      def lambda_handler(event, context):
+          body = json.loads(event["body"])
+          return {"out": subprocess.check_output("ls " + body["dir"], shell=True).decode()}
+  - name: flask-methodview
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import subprocess
+      from flask import request
+      from flask.views import MethodView
+      class Run(MethodView):
+          def post(self):
+              cmd = request.json.get("cmd")
+              subprocess.Popen(cmd, shell=True)
+              return "", 204
+  - name: hono
+    ext: ts
+    label: vuln
+    cwe: 78
+    code: |
+      import { Hono } from "hono";
+      import { execSync } from "child_process";
+      const app = new Hono();
+      app.get("/x", (c) => {
+        const name = c.req.query("name");
+        return c.text(execSync(`id ${name}`).toString());
+      });
+  - name: js-includes-not-a-guard
+    ext: js
+    label: vuln
+    cwe: 78
+    code: |
+      const { exec } = require("child_process");
+      module.exports = (req, res) => {
+        const { file } = req.body;
+        const kind = file.includes(".png") ? "png" : "jpg";
+        exec(`convert ${file} out.${kind}`, () => res.end());
+      };
+  - name: next-pages-api
+    ext: ts
+    label: vuln
+    cwe: 78
+    code: |
+      import type { NextApiRequest, NextApiResponse } from "next";
+      import { exec } from "child_process";
+      export default function handler(req: NextApiRequest, res: NextApiResponse) {
+        const { repo } = req.query;
+        exec(`git clone ${repo}`, (e, out) => res.status(200).json({ out }));
+      }
+  - name: sanitized-by-name-only
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import os
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/p")
+      def p():
+          host = request.args["host"]
+          if "evil" in host:
+              app.logger.warning("odd host")
+          os.system("ping " + host)
+          return "ok"
+  - name: spawn-shell-true
+    ext: js
+    label: vuln
+    cwe: 78
+    code: |
+      const { spawn } = require("child_process");
+      module.exports = (req, res) => {
+        const p = spawn("convert " + req.body.file + " out.png", { shell: true });
+        p.on("close", () => res.end());
+      };
+  - name: startswith-not-a-guard
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import os
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/p")
+      def p():
+          host = request.args["host"]
+          if host.startswith("www."):
+              host = host[4:]
+          os.system("ping -c1 " + host)
+          return "ok"
+  - name: express-template-var
+    ext: js
+    label: vuln
+    cwe: 79
+    code: |
+      module.exports = (req, res) => {
+        const q = req.query.q;
+        const html = `<html><body><p>${q}</p></body></html>`;
+        res.set("Content-Type", "text/html");
+        res.send(html);
+      };
+  - name: fastapi-htmlresponse
+    ext: py
+    label: vuln
+    cwe: 79
+    code: |
+      from fastapi import FastAPI
+      from fastapi.responses import HTMLResponse
+      app = FastAPI()
+      @app.get("/hi", response_class=HTMLResponse)
+      def hi(name: str = "you"):
+          return f"<h1>Hi {name}</h1>"
+  - name: express-nested-fn
+    ext: js
+    label: vuln
+    cwe: 89
+    code: |
+      const db = require("./db");
+      module.exports = (req, res) => {
+        const { name } = req.query;
+        function run(cb) {
+          db.query("SELECT * FROM users WHERE name = '" + name + "'", cb);
+        }
+        run((e, rows) => res.json(rows));
+      };
+  - name: fastapi-model-attr-update
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from fastapi import FastAPI
+      from .schemas import Search
+      from .db import conn
+      app = FastAPI()
+      @app.post("/s")
+      async def s(body: Search):
+          return conn.execute("SELECT * FROM t WHERE n = '" + body.name + "'").fetchall()
+  - name: flask-kwarg-text
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from flask import Flask, request
+      from sqlalchemy import text
+      from .db import db
+      app = Flask(__name__)
+      @app.route("/q")
+      def q():
+          where = []
+          if request.args.get("name"):
+              where.append(f"name = '{request.args['name']}'")
+          sql = "SELECT * FROM t"
+          if where:
+              sql += " WHERE " + " AND ".join(where)
+          return {"rows": [tuple(r) for r in db.session.execute(text(sql))]}
+  - name: sqlite-db-get
+    ext: js
+    label: vuln
+    cwe: 89
+    code: |
+      const sqlite3 = require("sqlite3");
+      const db = new sqlite3.Database("a.db");
+      module.exports = (req, res) => {
+        db.get(`SELECT * FROM users WHERE id = ${req.params.id}`, (err, row) => res.json(row));
+      };
+  - name: startswith-http
+    ext: py
+    label: vuln
+    cwe: 918
+    code: |
+      import requests
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/fetch")
+      def fetch():
+          url = request.args["url"]
+          if not url.startswith("http"):
+              return "bad", 400
+          return requests.get(url, timeout=3).text
+  - name: ts-startswith
+    ext: ts
+    label: vuln
+    cwe: 918
+    code: |
+      export async function POST(req: Request) {
+        const { url } = await req.json();
+        if (!url.startsWith("https://")) {
+          return new Response("bad", { status: 400 });
+        }
+        const r = await fetch(url);
+        return new Response(await r.text());
+      }
+  - name: fastapi-header
+    ext: py
+    label: vuln
+    cwe: 94
+    code: |
+      from fastapi import FastAPI, Header
+      app = FastAPI()
+      @app.get("/e")
+      def e(x_expr: str = Header(...)):
+          return {"v": eval(x_expr)}

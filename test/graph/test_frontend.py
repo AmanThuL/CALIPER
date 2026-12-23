@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from caliper.graph import ImportIR, language_of, parse_module
+from caliper.graph import ImportIR, language_of, parse_module, syntax
+from caliper.graph.syntax import TooComplexError
 
 
 @pytest.mark.parametrize(
@@ -282,7 +284,7 @@ def test_anonymous_callbacks_cannot_hide_complexity(parse):
         });
         (function () { var x; function inside() { if (x) {} } })();
         """,
-        "server.js",
+        "server.test.js",
     )
     assert {f.qualname: f.cognitive for f in module.functions} == {
         "app.get.<callback>": 1,
@@ -322,19 +324,105 @@ def test_syntax_errors_are_flagged_but_still_analysed(parse):
 @pytest.mark.parametrize(
     ("path", "source"),
     [
-        ("a.py", "x = " + "(" * 20000 + "1" + ")" * 20000),
-        ("a.py", "x = " + "a and " * 20000 + "b"),
+        ("a.py", "x = " + "(" * 3000 + "1" + ")" * 3000),
+        ("a.py", "x = " + "a and " * 3000 + "b"),
         ("a.py", "".join(" " * i + "if a:\n" for i in range(600)) + " " * 600 + "pass\n"),
         ("a.py", "".join(" " * i + "def f():\n" for i in range(300)) + " " * 300 + "pass\n"),
-        ("a.js", "function f(){" + "if(a){" * 5000 + "}" * 5001),
-        ("a.ts", "const x = " + "[" * 20000 + "]" * 20000),
-        ("a.js", "f(" + "() => f(" * 3000 + ")" * 3001),
+        ("a.js", "function f(){" + "if(a){" * 1500 + "}" * 1501),
+        ("a.ts", "const x = " + "[" * 3000 + "]" * 3000),
+        ("a.js", "f(" + "() => f(" * 1000 + ")" * 1001),
     ],
     ids=["parens", "boolean-chain", "nested-if", "nested-def", "braces", "arrays", "callbacks"],
 )
 def test_deep_nesting_does_not_recurse(path, source):
     module = parse_module(path, source.encode(), language_of(path))  # type: ignore[arg-type]
     module.tokens()
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("a.py", "x = " + "(" * 100_000 + "1" + ")" * 100_000),
+        ("a.py", "x = " + "a and " * 100_000 + "b"),
+        ("a.js", "x = " + "a => " * 100_000 + "1"),
+        ("a.ts", "const x = " + "[" * 100_000 + "]" * 100_000),
+        ("a.js", "function f(){" * 20_000 + "}" * 20_000),
+    ],
+    ids=["parens", "boolean-chain", "arrows", "arrays", "nested-functions"],
+)
+def test_nesting_beyond_the_budget_is_refused_at_once(path, source):
+    started = time.process_time()
+    with pytest.raises(TooComplexError, match="nested"):
+        parse_module(path, source.encode(), language_of(path))  # type: ignore[arg-type]
+    assert time.process_time() - started < 5  # each of these took over 8 seconds
+
+
+def test_a_file_of_too_many_nodes_is_refused(monkeypatch):
+    monkeypatch.setattr(syntax, "MAX_NODES", 1000)
+    parse_module("a.py", b"x = 1\n" * 100, "python")
+    with pytest.raises(TooComplexError, match="nodes"):
+        parse_module("a.py", b"x = 1\n" * 1000, "python")
+
+
+@pytest.mark.parametrize("path", ["a.py", "a.js", "a.ts"])
+def test_a_wreck_is_a_syntax_error_and_quick(path):
+    started = time.process_time()
+    module = parse_module(path, b"(" * 100_000, language_of(path))  # type: ignore[arg-type]
+    assert module.has_syntax_error
+    assert time.process_time() - started < 5
+
+
+def test_python_dynamic_imports_with_literal_names(parse):
+    source = """
+        import importlib
+        from importlib import import_module
+
+        importlib.import_module("infra.db")
+        import_module("infra.queue")
+        __import__("infra.mail")
+        importlib.import_module(".local", __package__)
+        importlib.import_module(name)
+        __import__("infra." + name)
+        registry.import_module("not.this")
+    """
+    found = [(i.level, i.module) for i in parse(source).imports if i.module != "importlib"]
+    assert found == [
+        (0, "infra.db"), (0, "infra.queue"), (0, "infra.mail"), (1, "local"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        r"import '../in\x66ra/db';",
+        r"import '../in\u0066ra/db';",
+        r"import '../in\u{66}ra/db';",
+        r"import('../in\x66ra/db');",
+        "(0, require)('../infra/db');",
+        "(require)('../infra/db');",
+        "module.require('../infra/db');",
+        "const load = require; load('../infra/db');",
+        "import { createRequire } from 'module';\ncreateRequire(import.meta.url)('../infra/db');",
+        "import { createRequire } from 'module';\n"
+        "const r = createRequire(import.meta.url);\nr('../infra/db');",
+    ],
+)
+def test_script_imports_in_disguise(parse, source):
+    assert "../infra/db" in [i.module for i in parse(source, "a.js").imports]
+
+
+@pytest.mark.parametrize("source", ["load('../infra/db');", "a.require('../infra/db');"])
+def test_other_calls_with_a_path_are_no_imports(parse, source):
+    assert parse(source, "a.js").imports == []
+
+
+@pytest.mark.parametrize(
+    ("path", "names"),
+    [("src/a.js", ["context.run.<callback>"]), ("src/a.test.js", []), ("test/a.js", [])],
+)
+def test_suites_are_transparent_in_tests_only(parse, path, names):
+    module = parse("context.run(store, async () => { if (a) { b(); } });\n", path)
+    assert [f.qualname for f in module.functions] == names
 
 
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])

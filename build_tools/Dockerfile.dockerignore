@@ -1,6 +1,7 @@
 **
 !caliper
 !config
+!build_tools/build-constraints.txt
 !engine/engines.lock.json
 !CHANGELOG.md
 !README.md

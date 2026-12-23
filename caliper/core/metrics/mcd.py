@@ -48,6 +48,8 @@ class _Cycles:
         self.deferred = path_deferred(data.head)
         self.cycles = strongly_connected(self.edges)
         self.delta: CycleDelta = data.cycle_delta(keep)
+        self.new = set(self.delta.new)
+        self.grown = set(self.delta.grown)
 
         base = path_edges(data.base, keep) if data.base else {}
         renamed = data.renames
@@ -68,7 +70,7 @@ class _Cycles:
         return not (self.pr and self.unjudged.intersection(members))
 
     def is_new(self, members: Cycle) -> bool:
-        return self.pr and self.judged(members) and members in self.delta.new
+        return self.pr and self.judged(members) and members in self.new
 
     def classify(self, members: Cycle) -> tuple[str, str] | None:
         """(rule id, description) of a cycle, or None when it is not worth reporting."""
@@ -86,7 +88,7 @@ class _Cycles:
             return "MCD-001", "new import cycle"
         if not any(m in self.ctx.changes for m in members):
             return None
-        grew = self.judged(members) and members in self.delta.grown
+        grew = self.judged(members) and members in self.grown
         return "MCD-002", "existing import cycle grew" if grew else "import cycle"
 
     def finding(self, members: Cycle, rule: str, lead: str) -> Finding:

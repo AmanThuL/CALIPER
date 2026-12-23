@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from caliper.errors import GitError
@@ -15,7 +17,7 @@ def numbered(*values: object) -> str:
 def changes(repo, base: str = "HEAD", head: str | None = None):
     git = GitRepo(repo.path)
     head_snapshot = WorktreeSnapshot(git) if head is None else GitSnapshot(git, head)
-    return diff_snapshots(git, GitSnapshot(git, base), head_snapshot)
+    return diff_snapshots(git, GitSnapshot(git, base), head_snapshot).changes
 
 
 def test_exact_line_sets_between_commits(make_repo) -> None:
@@ -108,6 +110,50 @@ def test_crlf_checkout_is_not_a_change(make_repo) -> None:
     result = changes(repo)
     assert list(result) == ["b.py"]
     assert result["b.py"].added_lines == {3}
+
+
+def lfs_pointer(data: bytes) -> str:
+    digest = hashlib.sha256(data).hexdigest()
+    return f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(data)}\n"
+
+
+def test_checked_out_lfs_content_is_not_a_change(make_repo) -> None:
+    data = bytes(range(256)) * 12
+    repo = make_repo({"m.bin": lfs_pointer(data), "n.bin": lfs_pointer(b"other")})
+    repo.write("m.bin", data)
+    repo.write("n.bin", data)
+    assert list(changes(repo)) == ["n.bin"]
+
+
+def stale(repo) -> tuple[str, ...]:
+    git = GitRepo(repo.path)
+    return diff_snapshots(git, GitSnapshot(git, "HEAD"), WorktreeSnapshot(git)).stale
+
+
+def test_staged_content_that_differs_from_the_worktree_is_named(make_repo) -> None:
+    repo = make_repo(dict.fromkeys(["reverted.py", "edited.py", "same.py", "crlf.py"], "1\n"))
+    data = b"\0" * 2000
+    repo.write_all(
+        {"reverted.py": "bad\n", "edited.py": "2\n", "same.py": "2\n", "crlf.py": "2\n",
+         "gone.py": "bad\n", "lfs.bin": lfs_pointer(data)}
+    )  # fmt: skip
+    repo.git("add", "-A")
+    repo.write("reverted.py", "1\n")
+    repo.write("edited.py", "3\n")
+    repo.write("crlf.py", b"2\r\n")
+    repo.write("lfs.bin", data)
+    repo.remove("gone.py")
+    repo.write("untracked.py", "1\n")
+    repo.write("intended.py", "1\n")
+    repo.git("add", "--intent-to-add", "intended.py")
+    assert stale(repo) == ("edited.py", "gone.py", "reverted.py")
+
+
+def test_nothing_is_stale_in_a_plain_worktree(make_repo) -> None:
+    repo = make_repo({"a.py": "1\n", "b.py": "1\n"})
+    repo.write("a.py", "2\n")
+    repo.remove("b.py")
+    assert stale(repo) == ()
 
 
 def test_gitattributes_cannot_hide_added_lines(make_repo) -> None:

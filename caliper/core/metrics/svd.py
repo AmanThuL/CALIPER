@@ -9,13 +9,19 @@ In a pull request a result counts only when the change introduces it:
 1. The same engine is run over the base versions of the changed files, and every head
    result that has a counterpart there is dropped as pre-existing. Counterparts are
    matched by rule and source/sink text (also across files, so moved code stays old),
-   then by rule and enclosing function, each base result absorbing one head result.
+   then by rule and enclosing function if source or sink are still alike. Each base result
+   absorbs one head result, and never one that blocks if it did not block itself: a
+   weakened guard is a change.
 2. What is left must involve the change: the sink or a step of the taint path is on an
    added line, or lines were removed from the function holding the sink (a deleted guard
    or sanitiser adds no line).
 
 CodeQL has no base run, so only the second test applies to it, and its results at places
 where another engine found a pre-existing result of the same weakness are dropped too.
+
+A changed file that could not be read completely makes the metric INCOMPLETE, unless it was
+as unreadable before and nothing was added to it. A changed file that is minified asks for
+review (CFG-002): it was not analysed.
 """
 
 from __future__ import annotations
@@ -24,13 +30,18 @@ import re
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
 from caliper.core import scoring
+from caliper.core.verdict import PARSE_ERROR
 from caliper.engines.secrets import Level, SecurityData, SecurityIssue
+from caliper.engines.semgrep import SemgrepData
 from caliper.schema.v1_1 import (
     Confidence,
+    Criticality,
     Finding,
+    IncompleteCause,
     MetricResult,
     MetricStatus,
     Note,
@@ -87,6 +98,7 @@ _RULE_BY_LEVEL = {
 }
 _CONFIDENCE_RANK = {Confidence.HIGH: 0, Confidence.MEDIUM: 1, Confidence.LOW: 2}
 _MAX_FINDINGS = 500
+_MAX_LISTED = 10
 
 
 def _family(issue: SecurityIssue) -> Hashable:
@@ -124,7 +136,26 @@ def _text_key(issue: SecurityIssue) -> Hashable:
     return (issue.rule, _squash(issue.snippet), _squash(source))
 
 
+# Two statements in one function are the same one, edited, from this similarity on.
+_ALIKE = 0.6
+
+
+def _edited(ctx: AnalysisContext, head: SecurityIssue, base: SecurityIssue) -> bool:
+    """Whether a head result is a base result of the same function after an edit."""
+    if not ctx.touches(head.path, head.line, head.end_line):
+        return True
+    now, before = _squash(head.snippet), _squash(base.snippet)
+    if now == before:
+        return True
+    if not head.trace or not base.trace:
+        return SequenceMatcher(None, before, now, autojunk=False).ratio() >= _ALIKE
+    same_source = _squash(head.trace[0].code) == _squash(base.trace[0].code)
+    return same_source and SequenceMatcher(None, before, now, autojunk=False).ratio() >= _ALIKE
+
+
 def _added(ctx: AnalysisContext, issue: SecurityIssue) -> bool:
+    if issue.introduced:
+        return True
     spans = [(issue.path, issue.line, issue.end_line)]
     spans += [(s.path, s.line, s.end_line) for s in issue.trace]
     for path, first, last in spans:
@@ -163,10 +194,18 @@ def _new_results(
     def at_base(issue: SecurityIssue) -> str:
         return ctx.base_path(issue.path) or ""
 
+    def by_role(issue: SecurityIssue) -> Hashable:
+        return ctx.is_test(issue.path), _text_key(issue)
+
+    def tests_only(issue: SecurityIssue) -> Hashable:
+        return _text_key(issue) if ctx.is_test(issue.path) else None
+
+    # Code that moves keeps its results, except out of a test: there they weighed less.
     passes: list[tuple[Callable[[SecurityIssue], Hashable], Callable[[SecurityIssue], Hashable]]]
     passes = [
         (lambda i: (at_base(i), _text_key(i)), lambda i: (i.path, _text_key(i))),
-        (_text_key, _text_key),
+        (by_role, by_role),
+        (tests_only, _text_key),
         (
             lambda i: (at_base(i), i.rule, _symbol(ctx, i.path, i.line)),
             lambda i: (i.path, i.rule, _symbol(ctx, i.path, i.line, base=True)),
@@ -176,22 +215,32 @@ def _new_results(
     pending = sorted(head, key=lambda i: (_added(ctx, i), i.path, i.line, i.rule, i.digest))
     remaining = list(base)
     old: list[SecurityIssue] = []
-    for head_key, base_key in passes:
-        available: dict[Hashable, list[int]] = {}
-        for index, issue in enumerate(remaining):
-            available.setdefault(base_key(issue), []).append(index)
-        used: set[int] = set()
+    for number, (head_key, base_key) in enumerate(passes):
+        by_function = number == len(passes) - 1
+        available: dict[Hashable, list[SecurityIssue]] = {}
+        for issue in remaining:
+            available.setdefault(base_key(issue), []).append(issue)
         unmatched = []
         for issue in pending:
-            # A secret is only the same secret if its value is.
-            candidates = available.get(head_key(issue))
-            if candidates and (not issue.digest or remaining[candidates[0]].digest == issue.digest):
-                used.add(candidates.pop(0))
-                old.append(issue)
-            else:
+            candidates = available.get(head_key(issue), [])
+            counterpart = next(
+                (
+                    c
+                    for c in candidates
+                    # A secret is only the same secret if its value is.
+                    if (not issue.digest or c.digest == issue.digest)
+                    and (_blocks(_cap_tests(ctx, c)) or not _blocks(_cap_tests(ctx, issue)))
+                    and (not by_function or _edited(ctx, issue, c))
+                ),
+                None,
+            )
+            if counterpart is None:
                 unmatched.append(issue)
+            else:
+                candidates.remove(counterpart)
+                old.append(issue)
         pending = unmatched
-        remaining = [issue for index, issue in enumerate(remaining) if index not in used]
+        remaining = [issue for issues in available.values() for issue in issues]
     return pending, old
 
 
@@ -281,8 +330,52 @@ def _cap_tests(ctx: AnalysisContext, issue: SecurityIssue) -> SecurityIssue:
     """
     if issue.engine == "secrets" or not ctx.is_test(issue.path):
         return issue
-    cap = Level.HIGH if issue.proof == "taint" else Level.MEDIUM
+    certain = issue.proof == "taint" and issue.confidence is Confidence.HIGH
+    cap = Level.HIGH if certain else Level.MEDIUM
     return replace(issue, level=cap) if issue.level.rank < cap.rank else issue
+
+
+# -- files that were not analysed ---------------------------------------------
+
+
+def _unread(ctx: AnalysisContext, data: SemgrepData) -> list[IncompleteCause]:
+    causes = []
+    for excused in (False, True):
+        paths = [p for p in data.unparsed if (p in data.long_unparsed) is excused]
+        if not paths:
+            continue
+        advisory = excused or ctx.mode is not Scope.PR_DIFF
+        listed = ", ".join(paths[:_MAX_LISTED])
+        more = f" and {len(paths) - _MAX_LISTED} more" if len(paths) > _MAX_LISTED else ""
+        causes.append(
+            IncompleteCause(
+                engine="semgrep",
+                code=PARSE_ERROR,
+                criticality=Criticality.ADVISORY if advisory else Criticality.SECURITY,
+                detail=f"cannot be read completely by the security rules: {listed}{more}",
+            )
+        )
+    return causes
+
+
+def _minified(ctx: AnalysisContext, data: SemgrepData) -> list[Finding]:
+    """A change that adds minified code adds code that nobody can review as it is."""
+    if ctx.mode is not Scope.PR_DIFF:
+        return []
+    return [
+        ctx.finding(
+            "CFG-002",
+            f"changed source file was not analysed for security flaws because it is minified: {p}",
+            path=p,
+            evidence={"file": p, "reason": "minified"},
+            remediation=(
+                "Commit the source it was built from, or fetch the library as a dependency. If "
+                "the file has to be here, compare it with the published build and let a code "
+                "owner add its path to extend_exclude in the policy on the base branch."
+            ),
+        )
+        for p in data.minified
+    ]
 
 
 # -- findings ----------------------------------------------------------------
@@ -378,8 +471,15 @@ class SvdMetric:
             message = f"{len(found) - _MAX_FINDINGS} further finding(s) not listed"
             notes.append(Note(code="FINDINGS_TRUNCATED", message=message, metric=self.abbr))
 
+        semgrep = data.get("semgrep")
+        causes: list[IncompleteCause] = []
+        unanalysed: list[Finding] = []
+        if isinstance(semgrep, SemgrepData):
+            causes = _unread(ctx, semgrep)
+            unanalysed = _minified(ctx, semgrep)
+
         score: float | None = None
-        if unmeasured:
+        if unmeasured or any(c.criticality is Criticality.SECURITY for c in causes):
             status = MetricStatus.INCOMPLETE
         elif "semgrep" not in data:
             status = MetricStatus.NOT_APPLICABLE
@@ -395,7 +495,8 @@ class SvdMetric:
             status=status,
             score=score,
             values=values,
-            findings=[finding for _, finding in found[:_MAX_FINDINGS]],
+            findings=[*unanalysed, *(finding for _, finding in found[:_MAX_FINDINGS])],
+            incomplete=causes,
             notes=notes,
         )
 

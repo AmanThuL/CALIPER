@@ -11,13 +11,13 @@ import json
 import re
 import sys
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 
 from caliper._version import __version__
 from caliper.config.loader import load_policy
-from caliper.config.models import RULE_CATALOG, Policy
+from caliper.config.models import RULE_CATALOG, ArchContract, Languages, Policy
 from caliper.core.pipeline import analyze, analyze_scan, default_base, default_head, is_commit
+from caliper.core.redact import repository_name
 from caliper.errors import CaliperError, UsageError
 from caliper.history.calibration import (
     CalibrationReport,
@@ -28,7 +28,13 @@ from caliper.history.calibration import (
     load_benchmark,
 )
 from caliper.history.dashboard import write_dashboard
-from caliper.history.db import DB_SCHEMA_VERSION, HistoryDB, default_db_path, state_dir
+from caliper.history.db import (
+    DB_SCHEMA_VERSION,
+    HistoryDB,
+    default_db_path,
+    state_dir,
+    utc_text,
+)
 from caliper.history.shadow import ShadowLog, default_shadow_path
 from caliper.ingest.context import (
     AnalysisContext,
@@ -41,7 +47,7 @@ from caliper.ingest.prmeta import MAX_INPUT_BYTES, build_metadata, read_github_e
 from caliper.ingest.snapshot import WorktreeSnapshot
 from caliper.registry import bloom
 from caliper.registry.refresh import RefreshError, refresh
-from caliper.report.common import one_line, short_ref, write_atomic
+from caliper.report.common import one_line, restricted_to, short_ref, write_atomic
 from caliper.report.doctor import diagnose, registry_status, render_doctor, render_registry
 from caliper.report.html import render_html
 from caliper.report.json_out import render_json
@@ -142,21 +148,30 @@ def _commit_time(git: GitRepo, ref: str) -> str | None:
     result = git.run("show", "--no-patch", "--format=%ct", f"{ref}^{{commit}}", check=False)
     if result.returncode != 0:
         return None
-    moment = datetime.fromtimestamp(int(result.stdout.split()[-1]), UTC)
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_text(int(result.stdout.split()[-1]))
 
 
 def _record(report: Report, git: GitRepo, args: argparse.Namespace, *, pr: str = "") -> None:
     """Keep the run for the dashboard and calibration. Never affects the result."""
     if args.no_record:
         return
-    try:
+    if restricted_to(report):
+        _say("run not recorded: --metrics limits it, so its verdict is not the gate's")
+        return
+
+    def history() -> None:
         with HistoryDB(default_db_path(git.root)) as database:
             database.record(report, commit_time=_commit_time(git, report.head), pr=pr)
+
+    def shadow() -> None:
         if pr and report.enforcement.mode is EnforcementMode.SHADOW:
             ShadowLog(default_shadow_path(git.root)).record_report(report, pr)
-    except (CaliperError, OSError) as exc:
-        _say(f"run not recorded: {exc}")
+
+    for name, write in (("history", history), ("shadow log", shadow)):
+        try:
+            write()
+        except Exception as exc:  # the verdict stands, whatever went wrong here
+            _say(f"run not added to the {name}: {type(exc).__name__}: {exc}")
 
 
 def _pr_id(text: str) -> str:
@@ -234,7 +249,12 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     # Uncommitted states are not part of the project's history.
     if head is not None:
         _record(report, git, args, pr=pr_id)
-    if report.enforcement.mode is EnforcementMode.SHADOW and (head is None or not pr_id):
+    if (
+        report.enforcement.mode is EnforcementMode.SHADOW
+        and not args.no_record
+        and not restricted_to(report)
+        and (head is None or not pr_id)
+    ):
         _say("not added to the shadow log: it needs a committed head and --pr or --event")
     return report.enforcement.exit_code
 
@@ -291,9 +311,9 @@ def versions() -> dict[str, str | int]:
     return {
         "tool": __version__,
         "report_schema": SCHEMA_VERSION,
-        "policy": 1,
-        "architecture_contract": 1,
-        "languages": 1,
+        "policy": Policy.model_fields["version"].default,
+        "architecture_contract": ArchContract.model_fields["version"].default,
+        "languages": Languages.model_fields["version"].default,
         "tracking_database": DB_SCHEMA_VERSION,
         "registry_index": bloom.FORMAT_VERSION,
     }
@@ -323,19 +343,26 @@ def _cmd_schema(_args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
-    from caliper.report.scaffold import write_starter_files
+    from caliper.report.scaffold import WORKFLOW_PATH, write_starter_files
 
-    written, kept = write_starter_files(GitRepo(args.repo).root)
+    written, kept = write_starter_files(GitRepo(args.repo).root, args.package_spec)
     for path in written:
         print(f"created {path}")
     for path, reason in kept:
         print(f"kept {path}: {reason}")
+    if args.package_spec and WORKFLOW_PATH not in written:
+        _say(f"--package-spec was not applied: {WORKFLOW_PATH} already exists")
     if written:
         print(
             "Commit these files in their own pull request. The workflow runs in shadow mode: "
-            "it reports and blocks nothing. Set the repository variable CALIPER_PACKAGE_SPEC "
-            "to a pinned source of Caliper first."
+            "it reports and blocks nothing."
         )
+        if not args.package_spec:
+            print(
+                "Set the repository variable CALIPER_PACKAGE_SPEC to a pinned source of Caliper "
+                "first. Pull requests from forks cannot read it: if you accept them, use "
+                "--package-spec instead."
+            )
     return ExitCode.PASS
 
 
@@ -411,15 +438,21 @@ def _cmd_shadow_label(args: argparse.Namespace) -> int:
         raise UsageError(f"unknown rule id {args.rule}")
     pr = _pr_id(args.pr)
     path = args.path
+    root = _repo_root(args.repo)
     # The log is shared for calibration: it holds repository paths only.
     if path and Path(path).is_absolute():
-        root, resolved = _repo_root(args.repo), Path(path).resolve()
+        resolved = Path(path).resolve()
         if root is not None and resolved.is_relative_to(root):
             path = resolved.relative_to(root).as_posix()
         else:
             path = resolved.name
-    _shadow_log(args).label(pr, args.rule, args.label, fingerprint=args.fingerprint, path=path)
-    print(f"labelled {args.rule} on {pr} as {args.label}")
+    if not args.repository and root is None:
+        raise UsageError("not in a git repository: name the one in the log with --repository")
+    repo = args.repository or repository_name(root or Path())
+    _shadow_log(args).label(
+        pr, args.rule, args.label, fingerprint=args.fingerprint, path=path, repo=repo
+    )
+    print(f"labelled {args.rule} on {repo} {pr} as {args.label}")
     return ExitCode.PASS
 
 
@@ -437,18 +470,22 @@ def _cmd_shadow_import(args: argparse.Namespace) -> int:
     return ExitCode.PASS
 
 
-def _share(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:.2f}"
+def _share(value: float | None, interval: tuple[float, float] | None = None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f}" + (f" [{interval[0]:.2f}-{interval[1]:.2f}]" if interval else "")
 
 
 def _render_calibration(found: CalibrationReport, correlations: list[Correlation]) -> str:
-    lines = [f"calibration over {found.prs} PR(s)"]
+    lines = [f"calibration over {found.prs} PR(s); brackets are 95% intervals"]
     active = [r for r in found.rules if r.alerts or r.missed]
     for stats in (*found.tiers, *active):
         budget = _share(stats.false_alerts_per_100)
         lines.append(
-            f"  {stats.name:<8} {stats.status:<18} alerts {stats.alerts:>4}  "
-            f"precision {_share(stats.precision)}  recall {_share(stats.recall)}  "
+            f"  {stats.name:<8} {stats.status:<18} alerts {stats.alerts:>4} on "
+            f"{stats.alerting_prs} PR(s)  "
+            f"precision {_share(stats.precision, stats.precision_interval)}  "
+            f"recall {_share(stats.recall, stats.recall_interval)}  "
             f"false PRs/100 {budget}"
         )
         lines += [f"           {reason}" for reason in stats.reasons]
@@ -473,7 +510,7 @@ def _cmd_shadow_report(args: argparse.Namespace) -> int:
         contents = _shadow_log(args).read()
         if contents.invalid_lines:
             _say(f"{len(contents.invalid_lines)} unreadable line(s) in the shadow log ignored")
-        found = calibrate(contents.records, policy)
+        found = calibrate(contents.records, policy, policy_digest=args.policy_digest)
     correlations: list[Correlation] = []
     if args.outcomes:
         with HistoryDB(default_db_path(GitRepo(args.repo).root)) as database:
@@ -574,7 +611,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp = command("mcp", _cmd_mcp, "Serve the Model Context Protocol on stdio.")
     mcp.add_argument("--offline", action="store_true", help="no live registry lookups")
-    command("init", _cmd_init, "Write a starter policy, contract and shadow-mode CI workflow.")
+    init = command(
+        "init", _cmd_init, "Write a starter policy, contract and shadow-mode CI workflow."
+    )
+    init.add_argument(
+        "--package-spec",
+        metavar="SPEC",
+        help="pinned source of Caliper to write into the workflow, which pull requests from "
+        "forks need (default: the repository variable CALIPER_PACKAGE_SPEC)",
+    )
     command("schema", _cmd_schema, "Print the JSON Schema of the report.")
     version = command("version", _cmd_version, "Print tool, report schema and config versions.")
     version.add_argument("--json", action="store_true")
@@ -616,6 +661,11 @@ def build_parser() -> argparse.ArgumentParser:
     label.add_argument("label", choices=("agree", "false_alert", "missed"))
     label.add_argument("--fingerprint", help="finding the label is about")
     label.add_argument("--path", help="file of a missed defect")
+    label.add_argument(
+        "--repository",
+        metavar="NAME",
+        help="repository name in the log, for a log merged from several (default: this one)",
+    )
     export = shadow_action("export", _cmd_shadow_export, "Write the log to a file.")
     export.add_argument("file")
     merge = shadow_action("import", _cmd_shadow_import, "Merge logs exported elsewhere.")
@@ -623,6 +673,12 @@ def build_parser() -> argparse.ArgumentParser:
     report = shadow_action("report", _cmd_shadow_report, "Judge rules against SDD targets.")
     report.add_argument("--json", action="store_true")
     report.add_argument("--benchmark", help="labelled corpus (JSONL) instead of the log")
+    report.add_argument(
+        "--policy-digest",
+        metavar="DIGEST",
+        help="judge the runs under this policy (a prefix is enough), or 'all'; default: the "
+        "most recent policy of each repository",
+    )
     report.add_argument("--outcomes", help="CSV of outcomes per commit to correlate")
     report.add_argument("--policy", help="policy file to use instead of the repository's")
 

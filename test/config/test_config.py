@@ -58,6 +58,9 @@ def test_default_policy() -> None:
         ("TIR-004", "ORACLE_SUSPECT", "REVIEW"),
         ("TSI-001", "TYPE_ESCAPE", "REVIEW"),
         ("CFG-001", "GOVERNANCE_CHANGE", "REVIEW"),
+        ("CFG-002", "EXCLUDED_SOURCE", "REVIEW"),
+        ("CFG-003", "OBSCURED_SOURCE", "REVIEW"),
+        ("CFG-004", "UNREVIEWED_LINK", "REVIEW"),
     ],
 )
 def test_design_rule_table(rule_id: str, code: str, band: str) -> None:
@@ -138,6 +141,8 @@ def test_languages_matrix() -> None:
     assert languages.detect("Dockerfile.prod") == "dockerfile"
     assert languages.detect("main.go") == "go"
     assert languages.detect("app.rb") == "other"
+    assert languages.detect("gui.pyw") == "python"
+    assert languages.detect("nb.ipynb") == languages.detect("fast.pyx") == "other"
     assert languages.detect("README.md") is None
     assert languages.detect(".py") is None
     assert languages.is_active("python")

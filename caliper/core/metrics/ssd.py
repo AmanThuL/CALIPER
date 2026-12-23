@@ -6,8 +6,10 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from caliper.core import scoring
+from caliper.core.metrics._hygiene import engines_failed, no_sources
+from caliper.engines.secrets import quoted
 from caliper.engines.staging import ECMA, Smell, source_files
-from caliper.schema.v1_1 import Finding, MetricResult, MetricStatus, Note, Pillar, Scope
+from caliper.schema.v1_1 import Finding, MetricResult, Note, Pillar, Scope
 
 if TYPE_CHECKING:
     from caliper.engines.hub import EngineHub
@@ -19,7 +21,7 @@ _MAX_FINDINGS = 200
 
 
 def _finding(ctx: AnalysisContext, smell: Smell, major: bool) -> Finding:
-    lines = (ctx.head.read(smell.path) or b"").decode("utf-8", "replace").split("\n")
+    lines = (ctx.head.read(smell.path) or b"").split(b"\n")
     weight = "major" if major else "minor"
     return ctx.finding(
         "SSD-001",
@@ -31,7 +33,7 @@ def _finding(ctx: AnalysisContext, smell: Smell, major: bool) -> Finding:
         evidence={
             "rule": smell.rule,
             "weight": weight,
-            "snippet": lines[smell.line - 1].strip() if smell.line <= len(lines) else "",
+            "snippet": quoted(lines[smell.line - 1]) if smell.line <= len(lines) else "",
         },
         remediation="Simplify the flagged construct.",
     )
@@ -48,31 +50,12 @@ class SsdMetric:
         ecma = source_files(ctx, self.abbr, *ECMA)
         paths = [*python, *ecma]
         if not paths:
-            return MetricResult.not_run(
-                self.abbr,
-                self.pillar,
-                ctx.mode,
-                "no source files in scope",
-                MetricStatus.NOT_APPLICABLE,
-            )
+            return no_sources(self.abbr, self.pillar, ctx)
         needed = [name for name, files in (("ruff", python), ("biome", ecma)) if files]
         results = hub.run_many(needed)
         failed = [r for r in results.values() if r.status.is_failure]
         if failed:
-            return MetricResult(
-                abbr=self.abbr,
-                pillar=self.pillar,
-                scope=ctx.mode,
-                status=MetricStatus.INCOMPLETE,
-                notes=[
-                    Note(
-                        code="INCOMPLETE",
-                        message=f"{r.engine}: {r.status.value}: {r.detail}",
-                        metric=self.abbr,
-                    )
-                    for r in failed
-                ],
-            )
+            return engines_failed(self.abbr, self.pillar, ctx, failed)
 
         settings = ctx.policy.metrics.ssd
         major_rules = {*settings.ruff.major, *settings.biome.major}

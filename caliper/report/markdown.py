@@ -13,6 +13,8 @@ from caliper.report.common import (
     by_severity,
     clip,
     counts_line,
+    excluded_line,
+    headline,
     location,
     next_step,
     one_line,
@@ -95,14 +97,14 @@ def _short_entry(finding: Finding) -> str:
 def _header(report: Report) -> str:
     coverage = report.coverage
     mode = report.enforcement.mode.value
-    text = f"{COMMENT_MARKER}\n## Caliper verdict: {report.verdict.value}\n\n"
+    text = f"{COMMENT_MARKER}\n## Caliper verdict: {headline(report)}\n\n"
     text += f"**{counts_line(report)}** in {coverage.analysed_files} analysed file(s)"
     text += f" · enforcement: {mode}\n\n"
     effective = report.enforcement.effective_verdict
     if effective is not report.verdict:
         text += f"Counted as **{effective.value}**: the blocking rules that fired are not "
         text += "enforced yet.\n\n"
-    text += f"### What to do\n\n{next_step(report)}\n\n"
+    text += f"### What to do\n\n{next_step(report, code)}\n\n"
     for trigger in report.triggers:
         if trigger.band is Verdict.INCOMPLETE:
             continue
@@ -118,6 +120,8 @@ def _header(report: Report) -> str:
         if len(report.incomplete) > _MAX_CAUSES:
             text += f"- and {len(report.incomplete) - _MAX_CAUSES} more\n"
         text += "\n"
+    if excluded := excluded_line(report, lambda path: code(path, 200)):
+        text += f"**Changed but not analysed (excluded):** {excluded}\n\n"
     return text
 
 

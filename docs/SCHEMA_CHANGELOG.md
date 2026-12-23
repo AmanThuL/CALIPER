@@ -28,7 +28,7 @@ Top level of a report:
 | `findings` | rule, code, severity, location, value, threshold, confidence, evidence, remediation, fingerprint |
 | `profile` | advisory pillar scores and composite index, labelled uncalibrated |
 | `engines` | name, version, status, duration, required, criticality |
-| `coverage` | analysed, excluded, unsupported and skipped files |
+| `coverage` | analysed, excluded, unsupported and skipped files; links that were not followed |
 | `config` | source and digest of the policy and architecture contract used |
 | `notes` | information that is not a finding |
 

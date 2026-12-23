@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import time
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from caliper.engines.secrets import Level, SecretsEngine, redact, scan_text
+from caliper.engines import secrets
+from caliper.engines.secrets import Level, SecretsEngine, redact, scan_bytes, scan_text
+from caliper.ingest.context import build_pr_context
 
 
 def data_of(result):
@@ -120,7 +123,7 @@ def test_redact_keeps_ordinary_code():
     assert redact(line) == line
 
 
-def test_engine_scans_every_text_file_and_skips_binaries(tree, fake):
+def test_engine_scans_every_file(tree, fake):
     token = fake.checksummed("ghp")
     ctx = tree(
         {
@@ -132,7 +135,13 @@ def test_engine_scans_every_text_file_and_skips_binaries(tree, fake):
     )
     result = SecretsEngine().run(ctx)
     assert result.status.value == "ok"
-    assert sorted(i.path for i in data_of(result).issues) == ["Makefile", "notes/utf16.txt"]
+    assert sorted(i.path for i in data_of(result).issues) == [
+        "Makefile",
+        "img.bin",
+        "node_modules/x/index.js",
+        "notes/utf16.txt",
+    ]
+    assert data_of(result).files == ["Makefile", "img.bin", "notes/utf16.txt"]
     assert token not in repr(result.data)
 
 
@@ -147,7 +156,7 @@ def test_engine_baseline_holds_base_side_results(pull_request, fake):
 
 
 def test_engine_reports_nothing_to_scan_as_skipped(tree):
-    assert SecretsEngine().run(tree({"vendor/a.py": "x = 1\n"})).status.value == "skipped"
+    assert SecretsEngine().run(tree({})).status.value == "skipped"
 
 
 def test_unreadable_file_is_a_failure(tree, monkeypatch):
@@ -217,3 +226,230 @@ def test_tests_hold_heuristic_results_to_medium_but_not_live_tokens(fake):
     assert one("tests/settings.py", f'PASSWORD = "{value}"\n').level is Level.MEDIUM
     assert one("pkg/testdata/server.key", fake.pem()).level is Level.HIGH
     assert one("tests/api.py", f'T = "{fake.checksummed("ghp")}"\n').level is Level.CRITICAL
+
+
+def test_translations_routes_and_references_are_not_secrets():
+    # The names are filled in here so that this file does not look like a finding itself.
+    for path, text in (
+        (
+            "locales/ja.json",
+            '{"forgot{0}": "\u30d1\u30b9\u30ef\u30fc\u30c9\u3092\u304a\u5fd8\u308c\u3067\u3059\u304b\uff1f"}',
+        ),
+        (
+            "src/texts.ts",
+            'const zh = { {0}: "\u5bc6\u7801\u957f\u5ea6\u4e0d\u80fd\u5c11\u4e8e8\u4e2a\u5b57\u7b26" };',
+        ),
+        ("src/i18n/de.ts", 'export default { {0}: "Pflichtfeld!123" };'),
+        ("deploy.yaml", "token_ref: 9fceb02d0ae598e95dc970b74767f19372d61af8\n"),
+        ("src/routes.ts", "const {0}Route = 'auth/reset-password/:id?';"),
+        ("src/flow.py", '{0}_NOT_CHANGED = "__**password_not_changed**__"'),
+        ("src/http.ts", "const authKeyKind = 'x-api-key;q=0.9';"),
+    ):
+        assert scan_text(path, text.replace("{0}", "password")) == [], path
+
+
+def test_examples_and_documentation_comments_only_warn(fake):
+    text = f'SECRET_KEY = "{fake.random(24, seed=3)}"\n'
+    comment = f'/**\n * "access_token": "{fake.random(24, seed=3)}"\n */\n'
+    assert one("examples/shop/config.py", text).level is Level.MEDIUM
+    assert one("src/auth/github.js", comment).level is Level.MEDIUM
+    assert one("src/config.py", text).level is Level.HIGH
+
+
+def test_annotated_and_escaped_assignments_are_seen(fake):
+    value = fake.random(24, seed=3)
+    for path, text in (
+        ("app/db.py", f'def connect(password: str = "{value}"): ...\n'),
+        ("app/db.ts", f"const token: string | null = '{value}';\n"),
+        ("n.ipynb", f'{{"source": ["password = \\"{value}\\"\\n"]}}'),
+    ):
+        issue = one(path, text)
+        assert (issue.rule, issue.level) == ("credential-assignment", Level.HIGH)
+        assert value not in redact(text)
+
+
+# -- verified formats, whatever surrounds them -------------------------------
+
+
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda t: b"# \0\n" + t.encode(),
+        lambda t: t.encode("utf-16-le"),
+        lambda t: t.encode("utf-16-be"),
+        lambda t: t.encode("utf-16"),
+        lambda t: t.encode("utf-32"),
+        lambda t: t.encode("utf-32-be"),
+        lambda t: b"\xff\xfe" + t.encode(),  # the mark of an encoding that is not used
+        lambda t: bytes(range(256)) + t.encode() + b"\0\x01",
+    ],
+    ids=["nul", "utf16le", "utf16be", "utf16", "utf32", "utf32be", "wrong-bom", "binary"],
+)
+def test_encoding_does_not_hide_verified_secrets(fake, encode):
+    for text in (f"GH={fake.checksummed('ghp')}\n", fake.pem()):
+        (issue,) = scan_bytes(".env", encode(text))
+        assert (issue.level, issue.proof) == (Level.CRITICAL, "verified-secret")
+
+
+def test_binary_noise_gives_no_unverified_results(fake):
+    data = b"\x00\x01\x02" + f'password = "{fake.random(24)}" AKIA{"B" * 16}'.encode()
+    assert scan_bytes("a.bin", data) == []
+
+
+@pytest.mark.parametrize("prefix", ["# ", "// ", " * ", "+", "> ", "    //", "-- "])
+def test_key_block_in_a_comment_or_patch_is_verified(fake, prefix):
+    # Enough seeds for lines that start with the base64 digits `+` and `/`.
+    for seed in range(40):
+        text = "".join(f"{prefix}{line}\n" for line in fake.pem(seed=seed).splitlines())
+        assert one("deploy/notes.cfg", text).proof == "verified-secret", (prefix, seed)
+
+
+def test_oversized_file_is_searched_for_verified_formats(tree, fake):
+    token = fake.checksummed("ghp")
+    padding = "x " * (secrets.MAX_SCAN_BYTES // 2)
+    ctx = tree(
+        {"data.json": f'{{"a": "{token}", "password": "{fake.random(24)}", "p": "{padding}"}}'}
+    )
+    data = data_of(SecretsEngine().run(ctx))
+    assert [i.rule for i in data.issues] == ["github-token"]
+    assert token not in repr(data)
+    assert [(n.code, n.path) for n in ctx.notes] == [("SECRETS_LARGE_FILE", "data.json")]
+
+
+def test_excluded_paths_are_searched_for_verified_formats(tree, fake):
+    password = f'password = "{fake.random(24)}"\n'
+    ctx = tree(
+        {
+            "build/c.env": f"GH={fake.checksummed('ghp')}\n{password}",
+            "vendor/pkg/server.key": fake.pem(),
+        }
+    )
+    data = data_of(SecretsEngine().run(ctx))
+    # Packages bring the key pairs of their own tests: worth a look, not a block.
+    found = [(i.path, i.rule, i.level) for i in data.issues]
+    assert found == [
+        ("build/c.env", "github-token", Level.CRITICAL),
+        ("vendor/pkg/server.key", "private-key", Level.HIGH),
+    ]
+    assert data.files == []
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        'S = "x\\n{0}"\n',
+        'S = "\\x0a{0}"\n',
+        "u = 'https://x.invalid/?t%3D{0}&a=1'\n",
+        'T = "{1}" "{2}"\n',
+        'T = ("{1}"\n     "{2}")\n',
+        'const t = "{1}" + "{2}";\n',
+        "const t = ['{1}', '{2}'].join('');\n",
+        '{{"source": ["t = \\"{1}\\" + \\"{2}\\"\\n"]}}\n',
+    ],
+)
+@pytest.mark.parametrize("prefix", ["ghp", "npm"])
+def test_escapes_and_split_literals_do_not_hide_a_token(fake, template, prefix):
+    token = fake.checksummed(prefix)
+    text = template.format(token, token[:15], token[15:])
+    issue = one("app/config.py", text)
+    assert (issue.level, issue.proof) == (Level.CRITICAL, "verified-secret")
+    assert token[15:] not in repr(issue)
+
+
+def test_split_values_need_the_right_checksum(fake):
+    token = fake.checksummed("ghp")
+    broken = token[:-1] + ("a" if token[-1] != "a" else "b")
+    assert scan_text("a.py", f'T = "{broken[:15]}" + "{broken[15:]}"\n') == []
+    assert scan_text("a.py", '["ghp_", "' + "a1B2" * 9 + '"]') == []
+
+
+def test_adjacent_tokens_are_told_apart(fake):
+    first, second = fake.checksummed("ghp", 1), fake.checksummed("ghp", 2)
+    assert len(scan_text("a.py", f'T = ["{first}", "{second}"]\n')) == 2
+
+
+def test_filler_with_a_computed_checksum_is_a_placeholder(fake):
+    assert scan_text("a.py", f'T = "{fake.checksummed("ghp", body="a" * 30)}"\n') == []
+
+
+@pytest.mark.parametrize("path", ["tests/a.key", "examples/tls/server.key", "docs/tls.md"])
+def test_key_pairs_of_tests_and_examples_need_a_look_but_do_not_block(fake, path):
+    issue = one(path, fake.pem())
+    assert (issue.level, issue.proof) == (Level.HIGH, "verified-secret")
+
+
+def test_scan_time_does_not_grow_with_hostile_repetition(fake):
+    begin = "-----BEGIN PRIVATE KEY-----"
+    end = begin.replace("BEGIN", "END")
+    hostile = (
+        (begin + "\n") * 40_000,
+        (begin + '"' + " " * 900 + "x" + end) * 2_000,
+        begin + '"' + " " * 19_000 + "x" + end,
+        " ".join(f"AKIA{fake.random(16, i, 'BCDFGHJKLMNPQRST2345')}" for i in range(30_000)),
+        ('ghp_"' + " " * 500) * 5_000,
+        "pypi-AgE" + '"+"A' * 200_000,
+    )
+    started = time.process_time()
+    for text in hostile:
+        assert len(scan_text("a.txt", text)) <= secrets._MAX_MATCHES
+        redact(text)
+    # Seconds of CPU; the quadratic versions of these needed minutes.
+    assert time.process_time() - started < 20
+
+
+# -- names and history -------------------------------------------------------
+
+
+def test_token_in_a_file_name_is_introduced_by_the_change(pull_request, svd, fake):
+    token = fake.checksummed("ghp")
+    ctx = pull_request({"a.txt": "x\n"}, {"a.txt": None, f"{token}.txt": "x\n"})
+    result = svd(ctx, SecretsEngine())
+    assert [f.rule_id for f in result.findings] == ["SVD-001"]
+    kept = pull_request({f"{token}.txt": "x\n"}, {f"{token}.txt": "y\n"})
+    assert svd(kept, SecretsEngine()).findings == []
+
+
+def _history(make_repo, *steps, base=None):
+    repo = make_repo(base or {"README": "x\n"})
+    start = repo.git("rev-parse", "HEAD")
+    for step in steps:
+        repo.commit(step)
+    return repo, build_pr_context(repo.path, start, "HEAD")
+
+
+def test_secret_removed_by_a_later_commit_needs_review(make_repo, svd, fake):
+    token = fake.checksummed("ghp")
+    repo, ctx = _history(make_repo, {"c.env": f"GH={token}\n"}, {"c.env": "GH=\n"})
+    (finding,) = svd(ctx, SecretsEngine()).findings
+    assert (finding.rule_id, finding.path) == ("SVD-002", "c.env")
+    assert repo.git("rev-parse", "HEAD~1")[:12] in finding.message
+    assert token not in finding.model_dump_json()
+
+    _, still_there = _history(
+        lambda files: make_repo(files, name="kept"), {"c.env": f"GH={token}\n"}, {"b.py": "y = 1\n"}
+    )
+    assert [f.rule_id for f in svd(still_there, SecretsEngine()).findings] == ["SVD-001"]
+
+
+def test_history_ignores_values_the_base_already_had(make_repo, svd, fake):
+    line = f"GH={fake.checksummed('ghp')}\n"
+    _, ctx = _history(
+        make_repo, {"b.env": line}, {"b.env": None, "c.py": "x = 1\n"}, base={"a.env": line}
+    )
+    assert svd(ctx, SecretsEngine()).findings == []
+
+
+def test_worktree_removal_of_a_committed_secret_is_seen(make_repo, svd, fake):
+    repo = make_repo({"README": "x\n"})
+    start = repo.git("rev-parse", "HEAD")
+    repo.commit({"c.env": fake.pem()})
+    repo.write("c.env", "\n")
+    ctx = build_pr_context(repo.path, start, None)
+    assert [f.rule_id for f in svd(ctx, SecretsEngine()).findings] == ["SVD-002"]
+
+
+def test_running_out_of_time_is_a_timeout(make_repo, monkeypatch, fake):
+    _, ctx = _history(make_repo, {"c.env": f"GH={fake.checksummed('ghp')}\n"}, {"c.env": "x\n"})
+    ticks = iter(range(0, 10_000, 45))
+    monkeypatch.setattr(secrets.time, "monotonic", lambda: next(ticks))
+    assert SecretsEngine().run(ctx).status.value == "timeout"

@@ -5,7 +5,7 @@ from hypothesis import strategies as st
 
 from caliper.config.loader import load_default_policy, parse_policy
 from caliper.config.models import RULE_CATALOG
-from caliper.core.verdict import decide
+from caliper.core.verdict import PARSE_ERROR, decide
 from caliper.schema.v1_1 import (
     Criticality,
     EnforcementMode,
@@ -164,3 +164,22 @@ def test_triggers_group_by_rule_and_incomplete_rule():
     assert by_rule["COC-001"].count == 2
     assert by_rule["PHR-002"].band is Verdict.INCOMPLETE
     assert "semgrep" in by_rule["ENG-001"].message
+
+
+def _unparsed(criticality: Criticality = Criticality.SECURITY) -> IncompleteCause:
+    return IncompleteCause(engine="parser", code=PARSE_ERROR, criticality=criticality)
+
+
+def test_approval_answers_for_an_unparsed_file_but_not_for_an_engine():
+    alone = decide([], [_unparsed()], POLICY)
+    assert alone.enforcement.exit_code == 3 and alone.waived == ()
+    approved = decide([_finding("COC-001")], [_unparsed()], POLICY, approved=True)
+    assert approved.verdict is Verdict.INCOMPLETE
+    assert approved.enforcement.exit_code == 0 and approved.waived == (_unparsed(),)
+
+    engine_too = decide([], [_unparsed(), _cause()], POLICY, approved=True)
+    assert engine_too.enforcement.exit_code == 3 and engine_too.waived == ()
+    advisory_too = [_unparsed(), _cause(Criticality.ADVISORY)]
+    assert decide([], advisory_too, POLICY, approved=True).enforcement.exit_code == 0
+    blocked = decide([_finding("SVD-001")], [_unparsed()], POLICY, approved=True)
+    assert blocked.enforcement.exit_code == 1

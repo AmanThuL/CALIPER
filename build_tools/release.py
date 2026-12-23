@@ -1,7 +1,8 @@
 """Release tooling for the versioning standard in docs/VERSIONING.md.
 
-Version rules are in release_versions.py, contract comparison in release_contracts.py. Reads and edits files in the repository. It never commits, tags, pushes or publishes;
-``bump`` prints the commands for a person to run.
+Version rules are in release_versions.py, the compared contracts in release_contracts.py and
+their classification in release_classify.py. Reads and edits files in the repository. It never
+commits, tags, pushes or publishes; ``bump`` prints the commands for a person to run.
 
     uv run python build_tools/release.py current|next|bump|check|notes|snapshot
 """
@@ -23,13 +24,14 @@ from pathlib import Path
 from typing import Any
 
 from packaging.version import InvalidVersion, Version
-from release_contracts import (
-    Contracts,
-    breaking_changes,
-    gate_rank,
-    load_contracts,
+from release_classify import (
+    Changes,
+    classify,
+    format_breaks,
+    newly_enforced,
     schema_breaks,
 )
+from release_contracts import Contracts, load_contracts
 from release_versions import (
     PARTS,
     STAGES,
@@ -138,8 +140,22 @@ def parse_changelog(text: str) -> list[Section]:
     ]
 
 
+def _number(section: Section) -> Version | None:
+    try:
+        return version_from_tag(f"v{section.name}")
+    except ReleaseError:
+        return None  # Unreleased, or a heading that `check` reports
+
+
 def find_section(sections: Iterable[Section], name: str) -> Section | None:
     return next((s for s in sections if s.name == name), None)
+
+
+def prereleases_of(sections: Iterable[Section], version: Version) -> list[Section]:
+    """Sections of the pre-releases that led to a final version, newest first."""
+    if version.pre is not None:
+        return []
+    return [s for s in sections if s.name.startswith(f"{semver_for(version)}-")]
 
 
 def _repository_url(text: str) -> str:
@@ -163,9 +179,10 @@ def release_changelog(text: str, version: Version, day: date) -> str:
         raise ReleaseError(f"{CHANGELOG} already has a section for {name}")
     note = ""
     if not unreleased.has_entries:
-        if version.pre is not None or not any(s.name.startswith(f"{name}-") for s in sections):
+        stages = prereleases_of(sections, version)
+        if not stages:
             raise ReleaseError(f"{CHANGELOG}: the Unreleased section has no entries")
-        note = "- Promoted from the last release candidate without changes.\n"
+        note = f"- Promoted from {stages[0].name} without changes."
     url = _repository_url(text)
     lines = [line for line in text.splitlines() if not _LINK.match(line)]
     start = next(
@@ -173,7 +190,7 @@ def release_changelog(text: str, version: Version, day: date) -> str:
     )
     heading = ["", f"## [{name}] - {day.isoformat()}"]
     if note:
-        heading += ["", note.rstrip("\n")]
+        heading += ["", note]
     lines[start + 1 : start + 1] = heading
     body = "\n".join(lines).rstrip("\n")
     names = [s.name for s in parse_changelog(body) if s.name != "Unreleased"]
@@ -195,25 +212,73 @@ def contracts_at(git: Git, ref: str) -> Contracts | None:
     return Contracts(json.loads(data), json.loads(schema))
 
 
-def calibration_missing(
-    root: Path, version: Version, contracts: Contracts, previous: Contracts | None
-) -> str | None:
-    """An rc or final that newly enforces a BLOCK rule needs a committed calibration report."""
-    if stage_of(version) not in (None, "rc"):
-        return None
-    before = previous.data["rules"] if previous else {}
-    newly = [
-        rule_id
-        for rule_id, rule in contracts.data["rules"].items()
-        if gate_rank(rule) == 2 and gate_rank(before.get(rule_id)) != 2
+def last_tag(tags: dict[Version, str], *, final: bool = False) -> str | None:
+    """The newest release tag, of any stage or of a final release only."""
+    numbers = [n for n in tags if n.pre is None or not final]
+    return tags[max(numbers)] if numbers else None
+
+
+def stage_problems(
+    root: Path,
+    version: Version,
+    contracts: Contracts,
+    previous: Contracts | None,
+    tags: dict[Version, str],
+) -> list[str]:
+    """An rc or final that newly enforces a BLOCK rule needs calibration, a final also an rc."""
+    newly = newly_enforced(previous, contracts)
+    stage = stage_of(version)
+    if stage not in (None, "rc") or not newly:
+        return []
+    problems: list[str] = []
+    base = make_version(version.release)
+    report = f"{CALIBRATION_DIR}/{base}.md"
+    if not (root / report).is_file():
+        problems.append(
+            f"{version} enforces BLOCK rules without a calibration report: {', '.join(newly)}. "
+            f"Commit {report} (docs/VERSIONING.md, stage gates) or ship them with "
+            "`enforced: false`."
+        )
+    if stage is None and not any(n.release == base.release and stage_of(n) == "rc" for n in tags):
+        problems.append(
+            f"{version} newly enforces {', '.join(newly)} and had no release candidate: "
+            "release an rc first"
+        )
+    return problems
+
+
+def compare_with(released: Contracts, contracts: Contracts, since: Version, root: Path) -> Changes:
+    """Changes since the final release ``since``, with what the changelog declares about them."""
+    entries = [
+        section.body
+        for section in parse_changelog(_read(root, CHANGELOG))
+        if section.name == "Unreleased" or ((n := _number(section)) and n > since)
     ]
-    report = f"{CALIBRATION_DIR}/{make_version(version.release)}.md"
-    if not newly or (root / report).is_file():
+    return classify(released, contracts, "\n".join(entries))
+
+
+def _undecided_message(changes: Changes) -> str | None:
+    if not changes.undecided:
         return None
+    lines = "".join(f"\n  - [LEVEL] {text}: WHY" for text in changes.undecided)
     return (
-        f"{version} enforces BLOCK rules without a calibration report: {', '.join(newly)}. "
-        f"Commit {report} (docs/VERSIONING.md, stage gates) or ship them with `enforced: false`."
+        "classify this: changed defaults without a fixed level. Add an entry under "
+        f"`### Gate behaviour` in {CHANGELOG} for each, with [major] as LEVEL if it can fail a "
+        f"merge that used to pass or removes protection, else [minor] or [patch]:{lines}"
     )
+
+
+def level_problem(changes: Changes, released: Version, version: Version) -> str | None:
+    """Why ``version`` is too small a step from the final release ``released``."""
+    if version.major > released.major:
+        return None
+    if changes.major:
+        return f"changes since {released} require a MAJOR release: {'; '.join(changes.major)}"
+    if version.minor == released.minor and changes.minor:
+        return (
+            f"changes since {released} require at least a MINOR release: {'; '.join(changes.minor)}"
+        )
+    return None
 
 
 def _dump(data: Any) -> str:
@@ -265,10 +330,35 @@ def _check_single_source(root: Path, version: Version, result: CheckResult) -> N
         result.errors.append(f"{README} must state `Current version: `{version}`` exactly once")
 
 
+def uncopied_hotfixes(
+    sections: Iterable[Section], tags: dict[Version, str], elsewhere: dict[Version, str]
+) -> list[str]:
+    """Tags of fixes to a release in this history whose changelog section is not here."""
+    present = {s.name for s in sections}
+    return [
+        name
+        for number, name in sorted(elsewhere.items())
+        if make_version((number.major, number.minor, 0)) in tags
+        and semver_for(number) not in present
+    ]
+
+
 def _check_changelog(
-    root: Path, git_tags: dict[Version, str], version: Version, tag: str | None, result: CheckResult
+    root: Path,
+    tags: dict[Version, str],
+    elsewhere: dict[Version, str],
+    version: Version,
+    tag: str | None,
+    result: CheckResult,
 ) -> None:
-    sections = parse_changelog(_read(root, CHANGELOG))
+    text = _read(root, CHANGELOG)
+    sections = parse_changelog(text)
+    result.errors.extend(
+        f"{CHANGELOG}: cannot read the heading {line!r}; write `## [X.Y.Z] - YYYY-MM-DD`, "
+        "then ` [YANKED]` if it applies (the reason goes below)"
+        for line in text.splitlines()
+        if line.startswith("## [") and not _SECTION.match(line)
+    )
     unreleased = find_section(sections, "Unreleased")
     if unreleased is None or sections[0] is not unreleased:
         result.errors.append(f"{CHANGELOG} must start with an [Unreleased] section")
@@ -276,9 +366,8 @@ def _check_changelog(
     for section in sections:
         if section.name == "Unreleased":
             continue
-        try:
-            number = version_from_tag(f"v{section.name}")
-        except ReleaseError:
+        number = _number(section)
+        if number is None:
             result.errors.append(f"{CHANGELOG}: [{section.name}] is not a SemVer release name")
             continue
         released.append(number)
@@ -286,9 +375,12 @@ def _check_changelog(
             result.errors.append(f"{CHANGELOG}: [{section.name}] has no date")
     if released != sorted(set(released), reverse=True):
         result.errors.append(f"{CHANGELOG}: versions must be unique and newest first")
-    if released and version < max(released):
-        result.errors.append(f"{version} is older than {max(released)} in {CHANGELOG}")
-    for number, name in sorted(git_tags.items()):
+    # A hotfix tagged on release/X.Y is recorded here too, without making this version older.
+    if (own := [n for n in released if n not in elsewhere]) and version < max(own):
+        result.errors.append(f"{version} is older than {max(own)} in {CHANGELOG}")
+    for name in uncopied_hotfixes(sections, tags, elsewhere):
+        result.warnings.append(f"{CHANGELOG}: copy the section of {name} from its release branch")
+    for number, name in sorted(tags.items()):
         if number not in released:
             result.errors.append(f"{CHANGELOG} has no section for released tag {name}")
     current = find_section(sections, semver_for(version))
@@ -337,7 +429,9 @@ def _major_minor(text: str) -> tuple[int, int]:
     return int(major), int(minor)
 
 
-def _check_against_last(git: Git, name: str, contracts: Contracts, result: CheckResult) -> None:
+def _check_against_last(
+    git: Git, name: str, contracts: Contracts, recorded: Contracts, result: CheckResult
+) -> None:
     """Schema and rule identity, compared with the newest release of any stage."""
     last = contracts_at(git, name)
     if last is None:
@@ -355,6 +449,13 @@ def _check_against_last(git: Git, name: str, contracts: Contracts, result: Check
         now = contracts.data["rules"].get(rule_id)
         if now is not None and now["code"] != rule["code"]:
             result.errors.append(f"rule {rule_id} renamed since {name}")
+        elif now is None and rule_id not in recorded.data["retired_rules"]:
+            result.errors.append(f"rule {rule_id} of {name} is neither present nor retired")
+    for rule_id, code in last.data["retired_rules"].items():
+        if rule_id in contracts.data["rules"]:
+            result.errors.append(f"rule id {rule_id} was retired before {name} and is reused")
+        elif recorded.data["retired_rules"].get(rule_id) != code:
+            result.errors.append(f"{rule_id}, retired before {name}, left `retired_rules`")
 
 
 def _check_against_releases(
@@ -363,25 +464,31 @@ def _check_against_releases(
     tags: dict[Version, str],
     version: Version,
     contracts: Contracts,
+    recorded: Contracts | None,
     result: CheckResult,
-    tag: str | None,
 ) -> None:
-    previous = {n: t for n, t in tags.items() if t != tag}
-    if previous:
-        _check_against_last(git, previous[max(previous)], contracts, result)
-    finals = [n for n in previous if n.pre is None]
-    last_final = contracts_at(git, previous[max(finals)]) if finals else None
-    if last_final is not None:
-        released = max(finals)
-        breaking = breaking_changes(last_final, contracts)
-        if breaking and version.major == released.major:
-            message = f"changes since {previous[released]} require a MAJOR release: " + "; ".join(
-                breaking
-            )
+    if recorded is not None and (last := last_tag(tags)):
+        _check_against_last(git, last, contracts, recorded, result)
+    final = last_tag(tags, final=True)
+    last_final = contracts_at(git, final) if final else None
+    if final and last_final:
+        released = version_from_tag(final)
+        changes = compare_with(last_final, contracts, released, root)
+        if message := _undecided_message(changes):
+            result.errors.append(message)
+        for name, now in contracts.data["formats"].items():
+            before = last_final.data["formats"][name]
+            if format_breaks(before["schema"], now["schema"], name) and (
+                now["version"] == before["version"]
+            ):
+                result.errors.append(f"the {name} file format changed: raise its `version`")
+        if message := level_problem(changes, released, version):
             # Before the version is bumped, the change is only a constraint on the next bump.
-            (result.errors if version > released else result.warnings).append(message)
-    if missing := calibration_missing(root, version, contracts, last_final):
-        result.errors.append(missing)
+            if version > released:
+                result.errors.append(message)
+            elif changes.major:
+                result.warnings.append(message)
+    result.errors.extend(stage_problems(root, version, contracts, last_final, tags))
 
 
 def check(root: Path, contracts: Contracts, *, tag: str | None = None) -> CheckResult:
@@ -390,6 +497,7 @@ def check(root: Path, contracts: Contracts, *, tag: str | None = None) -> CheckR
     _check_single_source(root, version, result)
     git = Git(root)
     tags: dict[Version, str] = {}
+    elsewhere: dict[Version, str] = {}
     if not git.available():
         result.warnings.append("not a git repository with commits: tags not checked")
     else:
@@ -397,6 +505,7 @@ def check(root: Path, contracts: Contracts, *, tag: str | None = None) -> CheckR
             message = "shallow clone: fetch full history and tags"
             (result.errors if tag else result.warnings).append(message)
         tags = git.tags()
+        elsewhere = {n: t for n, t in git.tags(reachable=False).items() if n not in tags}
         if tags and version < max(tags):
             result.errors.append(f"version goes backwards: {version} < tag {tags[max(tags)]}")
     if tag is not None:
@@ -405,10 +514,11 @@ def check(root: Path, contracts: Contracts, *, tag: str | None = None) -> CheckR
         existing = git.commit_of(f"refs/tags/{tag}") if git.available() else None
         if existing and existing != git.commit_of("HEAD"):
             result.errors.append(f"tag {tag} points at another commit; tags are immutable")
-    _check_changelog(root, tags, version, tag, result)
-    _check_snapshots(root, contracts, result)
+    _check_changelog(root, tags, elsewhere, version, tag, result)
+    recorded = _check_snapshots(root, contracts, result)
     if git.available():
-        _check_against_releases(root, git, tags, version, contracts, result, tag)
+        previous = {n: t for n, t in tags.items() if t != tag}
+        _check_against_releases(root, git, previous, version, contracts, recorded, result)
     return result
 
 
@@ -417,21 +527,37 @@ def check(root: Path, contracts: Contracts, *, tag: str | None = None) -> CheckR
 
 def write_snapshot(root: Path, contracts: Contracts, retire: Sequence[str] = ()) -> None:
     path = root / CONTRACTS_SNAPSHOT
-    old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    retired = dict(old.get("retired_rules", {}))
-    version = str(read_version(root))
+    git = Git(root)
+    known = [json.loads(path.read_text(encoding="utf-8"))] if path.is_file() else []
+    # The last release also counts, so that deleting the snapshot cannot forget a rule id.
+    last = last_tag(git.tags()) if git.available() else None
+    if last and (released := contracts_at(git, last)):
+        known.append(released.data)
+    retired = {k: v for data in known for k, v in data["retired_rules"].items()}
     current = contracts.data["rules"]
-    for rule_id, rule in old.get("rules", {}).items():
-        if rule_id in current:
+    for rule_id, rule in sorted({k: v for data in known for k, v in data["rules"].items()}.items()):
+        if rule_id in current or rule_id in retired:
             continue
         if rule_id not in retire:
             raise ReleaseError(f"rule {rule_id} is gone; pass --retire {rule_id} to retire it")
-        retired[rule_id] = {"code": rule["code"], "retired_in": version}
+        retired[rule_id] = rule["code"]
     if reused := sorted(set(retired) & set(current)):
         raise ReleaseError(f"retired rule ids cannot be reused: {', '.join(reused)}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_dump({**contracts.data, "retired_rules": retired}), encoding="utf-8")
     (root / SCHEMA_SNAPSHOT).write_text(_dump(contracts.schema), encoding="utf-8")
+
+
+def _taken(version: Version, tags: dict[Version, str]) -> str:
+    """Why a version whose tag exists cannot be used."""
+    message = f"tag {tag_for(version)} already exists"
+    if version in tags:
+        return message
+    series = f"{version.major}.{version.minor}"
+    return (
+        f"{message} outside this branch's history: {series} is maintained on release/{series}. "
+        "Prepare the patch there, or `bump minor` here"
+    )
 
 
 def plan_bump(
@@ -447,22 +573,30 @@ def plan_bump(
     current = read_version(root)
     released = is_released(root, git, current)
     new = next_version(current, part, pre=pre, released=released)
+    tags = git.tags() if git.available() else {}
     if git.available():
-        if new in git.tags(reachable=False):
-            raise ReleaseError(f"tag {tag_for(new)} already exists")
-        tags = git.tags()
+        everywhere = git.tags(reachable=False)
+        if new in everywhere:
+            raise ReleaseError(_taken(new, tags))
         if tags and new <= max(tags):
             raise ReleaseError(f"{new} is not newer than tag {tags[max(tags)]}")
-        finals = [n for n in tags if n.pre is None]
-        previous = contracts_at(git, tags[max(finals)]) if finals else None
-        if previous and new.major == max(finals).major:
-            breaking = breaking_changes(previous, contracts)
-            if breaking:
-                raise ReleaseError(f"{new} is not a MAJOR release, but: " + "; ".join(breaking))
-    else:
-        previous = None
-    if missing := calibration_missing(root, new, contracts, previous):
-        raise ReleaseError(missing)
+        elsewhere = {n: t for n, t in everywhere.items() if n not in tags}
+        sections = parse_changelog(_read(root, CHANGELOG))
+        if missing := uncopied_hotfixes(sections, tags, elsewhere):
+            raise ReleaseError(f"copy these sections into {CHANGELOG} first: {', '.join(missing)}")
+    final = last_tag(tags, final=True)
+    previous = contracts_at(git, final) if final else None
+    if final and previous:
+        released_final = version_from_tag(final)
+        changes = compare_with(previous, contracts, released_final, root)
+        for problem in (
+            _undecided_message(changes),
+            level_problem(changes, released_final, new),
+        ):
+            if problem:
+                raise ReleaseError(problem)
+    if problems := stage_problems(root, new, contracts, previous, tags):
+        raise ReleaseError("; ".join(problems))
     day = day or datetime.now(UTC).date()
     readme = _read(root, README)
     if len(_README_LINE.findall(readme)) != 1:
@@ -477,11 +611,13 @@ def plan_bump(
 
 def release_commands(version: Version) -> list[str]:
     tag = tag_for(version)
+    series = f"release/{version.major}.{version.minor}"
     return [
-        f"uv run python build_tools/release.py check --tag {tag}",
         f"git add {VERSION_FILE} {README} {CHANGELOG}",
         f"git commit -m 'chore(release): {version}'",
-        "# merge to main (or release/X.Y) through a pull request, then on the merged commit:",
+        f"# bring the commit to main (or {series}): push it, or merge a pull request",
+        "# when CI has passed for the commit that is now on that branch, check it out and run:",
+        f"uv run python build_tools/release.py check --tag {tag}",
         f"git tag -a {tag} -m 'Caliper {semver_for(version)}'",
         f"git push origin {tag}",
     ]
@@ -497,13 +633,18 @@ def _cmd_next(root: Path) -> int:
     git = Git(root)
     current = read_version(root)
     tags = git.tags() if git.available() else {}
-    last = tags[max(tags)] if tags else None
+    last = last_tag(tags)
     level, unconventional = classify_commits(git.messages_since(last))
     for header in unconventional:
         print(f"warning: not a Conventional Commit, ignored: {header}", file=sys.stderr)
     released = is_released(root, git, current)
-    finals = [n for n in tags if n.pre is None]
-    suggestion = suggest_version(current, level, max(finals) if finals else None, released=released)
+    final = last_tag(tags, final=True)
+    last_final = version_from_tag(final) if final else None
+    suggestion = suggest_version(current, level, last_final, released=released)
+    if released and suggestion in git.tags(reachable=False):
+        # The patch series continues on release/X.Y; this branch moves to the next minor.
+        level = "minor"
+        suggestion = suggest_version(current, level, last_final, released=released)
     if suggestion is None:
         print(f"nothing to release since {last}", file=sys.stderr)
         return 0
@@ -554,12 +695,16 @@ def _cmd_notes(root: Path, args: argparse.Namespace) -> int:
         version = version_from_tag(text) if text.startswith("v") else Version(text)
         section = find_section(sections, semver_for(version))
     else:
-        section = find_section(sections, semver_for(read_version(root))) or find_section(
+        version = read_version(root)
+        section = find_section(sections, semver_for(version)) or find_section(
             sections, "Unreleased"
         )
     if section is None or not section.body.strip():
         raise ReleaseError("no release notes for that version")
     print(section.body)
+    # A final release sums up its pre-releases: most of its users have not seen them.
+    for earlier in prereleases_of(sections, version):
+        print(f"\n## {earlier.name} ({earlier.date})\n\n{earlier.body}")
     return 0
 
 

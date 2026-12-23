@@ -1,0 +1,1129 @@
+# Ordinary web code, vulnerable and safe.
+cases:
+  - name: apollo-query
+    ext: ts
+    label: safe
+    code: |
+      import { Request, Response } from "express";
+      import { esClient } from "../search";
+
+      export async function search(req: Request, res: Response) {
+        const result = await esClient.search({ index: "docs", query: { match: { body: req.query.q } } });
+        res.json(result.hits);
+      }
+  - name: argv-list
+    ext: py
+    label: safe
+    code: |
+      import subprocess
+
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+
+      @app.post("/thumb")
+      def thumb():
+          width = request.form["width"]
+          done = subprocess.run(
+              ["convert", "in.png", "-resize", width, "out.png"], check=False, capture_output=True
+          )
+          return jsonify(code=done.returncode)
+  - name: command-bus
+    ext: ts
+    label: safe
+    code: |
+      import { Body, Controller, Post } from "@nestjs/common";
+      import { TaskManager } from "./task-manager";
+      import { CreateTaskDto } from "./dto";
+
+      @Controller("tasks")
+      export class TasksController {
+        constructor(private readonly taskManager: TaskManager) {}
+
+        @Post()
+        create(@Body() dto: CreateTaskDto) {
+          return this.taskManager.execute(dto);
+        }
+      }
+  - name: commonpath
+    ext: py
+    label: safe
+    code: |
+      import os
+
+      from flask import Flask, abort, request, send_file
+
+      app = Flask(__name__)
+      ROOT = "/srv/files"
+
+
+      @app.route("/files")
+      def files():
+          target = os.path.realpath(os.path.join(ROOT, request.args["path"]))
+          if os.path.commonpath([ROOT, target]) != ROOT:
+              abort(404)
+          return send_file(target)
+  - name: direction-ternary
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, jsonify, request
+
+      from .db import cursor
+
+      app = Flask(__name__)
+      COLUMNS = {"name": "u.name", "age": "u.age"}
+
+
+      @app.route("/users")
+      def users():
+          column = COLUMNS.get(request.args.get("sort"), "u.id")
+          direction = "DESC" if request.args.get("dir") == "desc" else "ASC"
+          cursor.execute("SELECT u.id FROM users u ORDER BY " + column + " " + direction)
+          return jsonify(cursor.fetchall())
+  - name: dompurify
+    ext: tsx
+    label: safe
+    code: |
+      import DOMPurify from "dompurify";
+      import { useSearchParams } from "react-router-dom";
+
+      export function Note() {
+        const [params] = useSearchParams();
+        const clean = DOMPurify.sanitize(params.get("note") ?? "");
+        return <div dangerouslySetInnerHTML={{ __html: clean }} />;
+      }
+  - name: enum-sort
+    ext: py
+    label: safe
+    code: |
+      from enum import Enum
+
+      from fastapi import FastAPI
+      from sqlalchemy import text
+
+      from .db import engine
+
+      app = FastAPI()
+
+
+      class Sort(str, Enum):
+          name = "name"
+          created = "created_at"
+
+
+      @app.get("/projects")
+      def projects(sort: Sort = Sort.name, desc: bool = False):
+          order = "DESC" if desc else "ASC"
+          with engine.connect() as conn:
+              return conn.execute(text(f"SELECT id FROM projects ORDER BY {sort.value} {order}")).all()
+  - name: env-host-fetch
+    ext: ts
+    label: safe
+    code: |
+      import { NextRequest, NextResponse } from "next/server";
+
+      const HOST = process.env.SEARCH_HOST;
+
+      export async function GET(request: NextRequest) {
+        const q = request.nextUrl.searchParams.get("q") ?? "";
+        const r = await fetch(`https://${HOST}/search?q=${encodeURIComponent(q)}`);
+        return NextResponse.json(await r.json());
+      }
+  - name: escape
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      from markupsafe import escape
+
+      app = Flask(__name__)
+
+
+      @app.route("/search")
+      def search():
+          q = request.args.get("q", "")
+          return f"<p>No results for <b>{escape(q)}</b></p>"
+  - name: escape-html
+    ext: js
+    label: safe
+    code: |
+      const escapeHtml = require("escape-html");
+
+      module.exports.notFound = (req, res) => {
+        res.status(404).send(`<p>No page called ${escapeHtml(req.query.page)}</p>`);
+      };
+  - name: execfile
+    ext: js
+    label: safe
+    code: |
+      const { execFile } = require("node:child_process");
+
+      module.exports.resize = (req, res) => {
+        execFile("convert", ["in.png", "-resize", req.body.size, "out.png"], (err) => {
+          res.sendStatus(err ? 500 : 204);
+        });
+      };
+  - name: express-mail
+    ext: ts
+    label: safe
+    code: |
+      import { Router } from "express";
+      import { transporter } from "../mail";
+
+      const router = Router();
+
+      router.post("/contact", async (req, res) => {
+        const { name, message } = req.body;
+        await transporter.sendMail({
+          from: `${name} <noreply@acme.test>`,
+          to: "support@acme.test",
+          text: message,
+        });
+        res.json({ ok: true });
+      });
+  - name: fastapi-downstream-client
+    ext: py
+    label: safe
+    code: |
+      import httpx
+      from fastapi import FastAPI
+
+      app = FastAPI()
+
+
+      @app.get("/profiles/{user_id}")
+      async def profile(user_id: str):
+          async with httpx.AsyncClient(base_url="https://users.internal") as client:
+              r = await client.get(f"/users/{user_id}")
+          r.raise_for_status()
+          return r.json()
+  - name: flask-base-concat
+    ext: py
+    label: safe
+    code: |
+      import requests
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+      API_BASE = "https://api.weather.test/v2"
+
+
+      @app.route("/weather")
+      def weather():
+          city = request.args.get("city", "Oslo")
+          r = requests.get(API_BASE + "/cities/" + city, timeout=3)
+          return jsonify(r.json())
+  - name: flask-contact-mail
+    ext: py
+    label: safe
+    code: |
+      from email.message import EmailMessage
+
+      from flask import Flask, jsonify, request
+
+      from .mail import deliver
+
+      app = Flask(__name__)
+
+
+      @app.route("/contact", methods=["POST"])
+      def contact():
+          name = request.form["name"].replace("\n", " ")
+          message = EmailMessage()
+          message["From"] = f"{name} <noreply@acme.test>"
+          message["To"] = "support@acme.test"
+          message.set_content(request.form["message"])
+          deliver(message)
+          return jsonify(ok=True)
+  - name: flask-in-clause
+    ext: py
+    label: safe
+    code: |
+      from flask import Blueprint, jsonify, request
+      from .db import get_db
+
+      bp = Blueprint("orders", __name__)
+
+
+      @bp.post("/orders/lookup")
+      def lookup():
+          ids = request.get_json()["ids"]
+          placeholders = ",".join("?" for _ in ids)
+          rows = get_db().execute(f"SELECT * FROM orders WHERE id IN ({placeholders})", ids).fetchall()
+          return jsonify([dict(r) for r in rows])
+  - name: flask-log-markup
+    ext: py
+    label: safe
+    code: |
+      import logging
+
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+      log = logging.getLogger(__name__)
+
+
+      @app.route("/events", methods=["POST"])
+      def events():
+          kind = request.json["kind"]
+          log.info(f"received <Event {kind}>")
+          return jsonify(ok=True)
+  - name: flask-make-response-json
+    ext: py
+    label: safe
+    code: |
+      import json
+
+      from flask import Flask, make_response, request
+
+      app = Flask(__name__)
+
+
+      @app.route("/echo", methods=["POST"])
+      def echo():
+          payload = request.get_json()
+          response = make_response(json.dumps({"received": payload}), 200)
+          response.headers["Content-Type"] = "application/json"
+          return response
+  - name: flask-service-host
+    ext: py
+    label: safe
+    code: |
+      import os
+
+      import requests
+      from flask import Flask, jsonify
+
+      app = Flask(__name__)
+      INVENTORY_HOST = os.environ["INVENTORY_HOST"]
+
+
+      @app.route("/stock/<sku>")
+      def stock(sku):
+          r = requests.get(f"http://{INVENTORY_HOST}:8080/items/{sku}", timeout=3)
+          return jsonify(r.json())
+  - name: kysely
+    ext: ts
+    label: safe
+    code: |
+      import { sql } from "kysely";
+      import { db } from "../db";
+
+      export async function GET(request: Request) {
+        const name = new URL(request.url).searchParams.get("name") ?? "";
+        const rows = await db.selectFrom("pets").selectAll().where("name", "=", name).execute();
+        const n = await sql`select count(*) from pets where name = ${name}`.execute(db);
+        return Response.json({ rows, n });
+      }
+  - name: literal-eval
+    ext: py
+    label: safe
+    code: |
+      import ast
+
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+
+      @app.get("/parse")
+      def parse():
+          return jsonify(value=ast.literal_eval(request.args["v"]))
+  - name: mock-patch-test
+    ext: py
+    label: safe
+    code: |
+      import json
+      from unittest import mock
+
+      from tools.export import export_rows
+
+
+      @mock.patch("tools.export.fetch_rows")
+      def check_export(fetch_rows, tmp_path):
+          fetch_rows.return_value = [{"id": 1}]
+          out = tmp_path / "rows.json"
+          export_rows(out)
+          assert json.loads(out.read_text()) == [{"id": 1}]
+  - name: mysql-placeholders
+    ext: js
+    label: safe
+    code: |
+      const db = require("../db");
+
+      exports.remove = async (req, res) => {
+        const { ids } = req.body;
+        const marks = ids.map(() => "?").join(",");
+        await db.query(`DELETE FROM carts WHERE id IN (${marks})`, ids);
+        res.sendStatus(204);
+      };
+  - name: parents-check
+    ext: py
+    label: safe
+    code: |
+      from pathlib import Path
+
+      from flask import Flask, abort, request, send_file
+
+      app = Flask(__name__)
+      ROOT = Path("/srv/files").resolve()
+
+
+      @app.route("/files")
+      def files():
+          target = (ROOT / request.args["path"]).resolve()
+          if ROOT not in target.parents:
+              abort(404)
+          return send_file(target)
+  - name: path-relative
+    ext: js
+    label: safe
+    code: |
+      const fs = require("fs");
+      const path = require("path");
+
+      const ROOT = path.resolve("/srv/public");
+
+      module.exports.serve = (req, res) => {
+        const file = path.resolve(ROOT, "." + req.path, req.query.file);
+        const rel = path.relative(ROOT, file);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          return res.status(403).end();
+        }
+        fs.createReadStream(file).pipe(res);
+      };
+  - name: pg-in-clause
+    ext: ts
+    label: safe
+    code: |
+      import { Router } from "express";
+      import { pool } from "../db";
+
+      const router = Router();
+
+      router.post("/items/lookup", async (req, res) => {
+        const ids: number[] = req.body.ids;
+        const placeholders = ids.map((_, i) => `$${i + 1}`).join(", ");
+        const { rows } = await pool.query(`SELECT * FROM items WHERE id IN (${placeholders})`, ids);
+        res.json(rows);
+      });
+  - name: secure-filename
+    ext: py
+    label: safe
+    code: |
+      import os
+
+      from flask import Flask, jsonify, request
+      from werkzeug.utils import secure_filename
+
+      app = Flask(__name__)
+
+
+      @app.post("/avatars")
+      def avatar():
+          file = request.files["avatar"]
+          name = secure_filename(file.filename)
+          file.save(os.path.join("/srv/avatars", name))
+          return jsonify(name=name)
+  - name: service-url
+    ext: ts
+    label: safe
+    code: |
+      import axios from "axios";
+      import { Router } from "express";
+      import { config } from "../config";
+
+      const router = Router();
+      const userServiceUrl = config.get("userServiceUrl");
+
+      router.get("/users/:id", async (req, res) => {
+        const { data } = await axios.get(`${userServiceUrl}/users/${req.params.id}`);
+        res.json(data);
+      });
+  - name: shlex
+    ext: py
+    label: safe
+    code: |
+      import shlex
+      import subprocess
+
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+
+      @app.post("/grep")
+      def grep():
+          needle = shlex.quote(request.form["q"])
+          out = subprocess.check_output(f"grep -c {needle} /var/log/app.log | sort", shell=True)
+          return jsonify(out=out.decode())
+  - name: sqlalchemy-orm
+    ext: py
+    label: safe
+    code: |
+      from fastapi import APIRouter, Depends
+      from sqlalchemy import select, update
+      from sqlalchemy.ext.asyncio import AsyncSession
+
+      from .db import get_session
+      from .models import User
+
+      router = APIRouter()
+
+
+      @router.put("/users/{username}")
+      async def rename(username: str, new_name: str, session: AsyncSession = Depends(get_session)):
+          stmt = update(User).where(User.username == username).values(name=new_name)
+          await session.execute(stmt)
+          row = await session.execute(select(User).where(User.username == username))
+          return row.scalar_one()
+  - name: sse
+    ext: js
+    label: safe
+    code: |
+      const express = require("express");
+      const app = express();
+      app.use(express.json());
+
+      app.post("/chat", async (req, res) => {
+        res.setHeader("Content-Type", "text/event-stream");
+        const { conversationId } = req.body;
+        res.write(`data: ${JSON.stringify({ type: "start", conversationId })}\n\n`);
+        res.end();
+      });
+  - name: startswith-root
+    ext: ts
+    label: safe
+    code: |
+      import fs from "node:fs";
+      import path from "node:path";
+      import { Router } from "express";
+
+      const ROOT = "/srv/public";
+      export const router = Router();
+
+      router.get("/f", (req, res) => {
+        const file = path.normalize(path.join(ROOT, String(req.query.name)));
+        if (!file.startsWith(ROOT + path.sep)) {
+          res.status(403).end();
+          return;
+        }
+        res.sendFile(file);
+      });
+  - name: text-plain
+    ext: ts
+    label: safe
+    code: |
+      import { Router } from "express";
+
+      export const router = Router();
+
+      router.get("/robots/:site", (req, res) => {
+        res.type("text/plain").send("Sitemap: https://acme.test/" + req.params.site + "/sitemap.xml");
+      });
+  - name: unary-plus
+    ext: js
+    label: safe
+    code: |
+      const db = require("../db");
+
+      module.exports.page = async (req, res) => {
+        const limit = Math.min(+req.query.limit || 20, 100);
+        const offset = +req.query.offset || 0;
+        const rows = await db.query(`SELECT * FROM posts LIMIT ${limit} OFFSET ${offset}`);
+        res.json(rows);
+      };
+  - name: uuid-path
+    ext: py
+    label: safe
+    code: |
+      from pathlib import Path
+      from uuid import UUID
+
+      from fastapi import FastAPI
+      from fastapi.responses import FileResponse
+
+      app = FastAPI()
+
+
+      @app.get("/exports/{export_id}")
+      def export(export_id: UUID):
+          return FileResponse(Path("/srv/exports") / f"{export_id}.csv")
+  - name: workflow-engine
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, jsonify, request
+
+      from .workflows import build_engine
+
+      app = Flask(__name__)
+      workflow_engine = build_engine()
+
+
+      @app.post("/workflows/run")
+      def run_workflow():
+          result = workflow_engine.execute(request.get_json())
+          return jsonify(result)
+  - name: zod-enum
+    ext: ts
+    label: safe
+    code: |
+      import { z } from "zod";
+      import { db } from "../db";
+
+      const Query = z.object({ sort: z.enum(["name", "price"]) });
+
+      export async function list(req, res) {
+        const { sort } = Query.parse(req.query);
+        res.json(await db.query(`SELECT * FROM products ORDER BY ${sort}`));
+      }
+  - name: express-readfile
+    ext: ts
+    label: vuln
+    cwe: 22
+    code: |
+      import express from "express";
+      import fs from "fs/promises";
+      import path from "path";
+
+      const app = express();
+
+      app.get("/notes/:id", async (req, res) => {
+        const file = path.join("/srv/notes", req.params.id);
+        res.type("text/plain").send(await fs.readFile(file, "utf8"));
+      });
+  - name: fastapi-pathlib
+    ext: py
+    label: vuln
+    cwe: 22
+    code: |
+      from pathlib import Path
+
+      from fastapi import FastAPI
+
+      app = FastAPI()
+      ROOT = Path("/srv/docs")
+
+
+      @app.get("/docs/{name:path}")
+      def read_doc(name: str):
+          return {"text": (ROOT / name).read_text()}
+  - name: fastapi-upload
+    ext: py
+    label: vuln
+    cwe: 22
+    code: |
+      from pathlib import Path
+
+      from fastapi import FastAPI, UploadFile
+
+      app = FastAPI()
+      UPLOADS = Path("/srv/uploads")
+
+
+      @app.post("/files")
+      async def upload(file: UploadFile):
+          target = UPLOADS / file.filename
+          target.write_bytes(await file.read())
+          return {"stored": file.filename}
+  - name: flask-report
+    ext: py
+    label: vuln
+    cwe: 22
+    code: |
+      import os
+
+      from flask import Flask, request, send_file
+
+      app = Flask(__name__)
+      REPORTS = "/srv/reports"
+
+
+      @app.route("/download")
+      def download():
+          name = request.args["file"]
+          return send_file(os.path.join(REPORTS, name))
+  - name: koa-stream
+    ext: js
+    label: vuln
+    cwe: 22
+    code: |
+      const fs = require("fs");
+      const Router = require("@koa/router");
+
+      const router = new Router();
+
+      router.get("/asset", async (ctx) => {
+        ctx.body = fs.createReadStream("./assets/" + ctx.query.name);
+      });
+
+      module.exports = router;
+  - name: cookie-pickle
+    ext: py
+    label: vuln
+    cwe: 502
+    code: |
+      import base64
+      import pickle
+
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+
+      @app.route("/cart")
+      def cart():
+          raw = request.cookies.get("cart")
+          if raw is None:
+              return {"items": []}
+          items = pickle.loads(base64.b64decode(raw))
+          return {"items": items}
+  - name: serialize
+    ext: js
+    label: vuln
+    cwe: 502
+    code: |
+      const serialize = require("node-serialize");
+
+      module.exports = (app) => {
+        app.get("/session", (req, res) => {
+          const raw = Buffer.from(req.cookies.profile, "base64").toString();
+          const profile = serialize.unserialize(raw);
+          res.json({ user: profile.username });
+        });
+      };
+  - name: yaml
+    ext: py
+    label: vuln
+    cwe: 502
+    code: |
+      import yaml
+      from fastapi import FastAPI, Request
+
+      app = FastAPI()
+
+
+      @app.post("/pipelines")
+      async def create_pipeline(request: Request):
+          body = await request.body()
+          spec = yaml.load(body, Loader=yaml.UnsafeLoader)
+          return {"steps": len(spec["steps"])}
+  - name: django-popen
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      from subprocess import PIPE, Popen
+
+      from django.http import HttpResponse
+
+
+      def whois(request):
+          domain = request.POST.get("domain", "")
+          cmd = "whois " + domain
+          proc = Popen(cmd, shell=True, stdout=PIPE)
+          return HttpResponse(proc.communicate()[0], content_type="text/plain")
+  - name: express-exec
+    ext: js
+    label: vuln
+    cwe: 78
+    code: |
+      const { exec } = require("child_process");
+      const express = require("express");
+      const router = express.Router();
+
+      router.post("/backup", (req, res) => {
+        const { name } = req.body;
+        exec(`tar czf /backups/${name}.tgz /data`, (err, stdout) => {
+          if (err) return res.status(500).json({ error: "failed" });
+          res.json({ stdout });
+        });
+      });
+
+      module.exports = router;
+  - name: fastapi-model-async
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import os
+
+      from fastapi import FastAPI
+      from pydantic import BaseModel
+
+      app = FastAPI()
+
+
+      class ConvertJob(BaseModel):
+          source: str
+          fmt: str = "pdf"
+
+
+      @app.post("/convert")
+      async def convert(job: ConvertJob):
+          os.system(f"libreoffice --headless --convert-to pdf {job.source}")
+          return {"status": "queued"}
+  - name: flask-ping
+    ext: py
+    label: vuln
+    cwe: 78
+    code: |
+      import subprocess
+
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+
+      @app.post("/diagnostics/ping")
+      def ping():
+          body = request.get_json(force=True)
+          host = body.get("host", "").strip()
+          out = subprocess.run(f"ping -c 1 {host}", shell=True, capture_output=True, text=True)
+          return jsonify(ok=out.returncode == 0, output=out.stdout)
+  - name: nest-exec
+    ext: ts
+    label: vuln
+    cwe: 78
+    code: |
+      import { Body, Controller, Post } from "@nestjs/common";
+      import { exec } from "child_process";
+      import { promisify } from "util";
+
+      const run = promisify(exec);
+
+      @Controller("media")
+      export class MediaController {
+        @Post("probe")
+        async probe(@Body("file") file: string) {
+          const { stdout } = await run(`ffprobe ${file}`);
+          return { stdout };
+        }
+      }
+  - name: next-execsync
+    ext: ts
+    label: vuln
+    cwe: 78
+    code: |
+      import { execSync } from "node:child_process";
+      import { NextRequest, NextResponse } from "next/server";
+
+      export async function POST(request: NextRequest) {
+        const { branch } = await request.json();
+        const log = execSync("git log -1 origin/" + branch).toString();
+        return NextResponse.json({ log });
+      }
+  - name: django-marksafe
+    ext: py
+    label: vuln
+    cwe: 79
+    code: |
+      from django.shortcuts import render
+      from django.utils.safestring import mark_safe
+
+
+      def profile(request):
+          bio = request.POST["bio"]
+          return render(request, "profile.html", {"bio": mark_safe("<p>" + bio + "</p>")})
+  - name: dom-hash
+    ext: ts
+    label: vuln
+    cwe: 79
+    code: |
+      export function showTab(): void {
+        const label = decodeURIComponent(window.location.hash.slice(1));
+        const header = document.getElementById("tab-title");
+        if (header) {
+          header.innerHTML = "Tab: " + label;
+        }
+      }
+  - name: express-send
+    ext: js
+    label: vuln
+    cwe: 79
+    code: |
+      const express = require("express");
+      const app = express();
+
+      app.get("/welcome", (req, res) => {
+        const name = req.query.name || "guest";
+        res.send("<h1>Welcome " + name + "</h1>");
+      });
+  - name: flask-greeting
+    ext: py
+    label: vuln
+    cwe: 79
+    code: |
+      from flask import Flask, request
+
+      app = Flask(__name__)
+
+
+      @app.route("/hello")
+      def hello():
+          name = request.args.get("name", "world")
+          return f"<h1>Hello, {name}!</h1>"
+  - name: react-params
+    ext: tsx
+    label: vuln
+    cwe: 79
+    code: |
+      "use client";
+      import { useSearchParams } from "next/navigation";
+
+      export function Banner() {
+        const params = useSearchParams();
+        const message = params.get("message") ?? "";
+        return <div className="banner" dangerouslySetInnerHTML={{ __html: message }} />;
+      }
+  - name: django-extra
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from django.db import connection
+      from django.http import JsonResponse
+      from django.views import View
+
+
+      class LedgerView(View):
+          def get(self, request, *args, **kwargs):
+              account = self.request.GET.get("account")
+              with connection.cursor() as cursor:
+                  cursor.execute("SELECT * FROM ledger WHERE account = '%s'" % account)
+                  rows = cursor.fetchall()
+              return JsonResponse({"rows": rows})
+  - name: drf-data
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from django.db import connection
+      from rest_framework.response import Response
+      from rest_framework.views import APIView
+
+
+      class TagSearch(APIView):
+          def post(self, request):
+              tag = request.data["tag"]
+              with connection.cursor() as cursor:
+                  cursor.execute(f"SELECT post_id FROM tags WHERE label = '{tag}'")
+                  return Response({"ids": [r[0] for r in cursor.fetchall()]})
+  - name: express-pg
+    ext: ts
+    label: vuln
+    cwe: 89
+    code: |
+      import { Router, Request, Response } from "express";
+      import { pool } from "../db";
+
+      export const router = Router();
+
+      router.get("/products", async (req: Request, res: Response) => {
+        const { category, sort } = req.query;
+        const sql = `SELECT * FROM products WHERE category = '${category}' ORDER BY ${sort}`;
+        const { rows } = await pool.query(sql);
+        res.json(rows);
+      });
+  - name: fastapi-annotated
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from typing import Annotated
+
+      from fastapi import Depends, FastAPI, Query
+      from sqlalchemy import text
+      from sqlalchemy.orm import Session
+
+      from .deps import get_session
+
+      app = FastAPI()
+
+
+      @app.get("/tickets")
+      def tickets(
+          status: Annotated[str, Query(max_length=40)],
+          session: Annotated[Session, Depends(get_session)],
+      ):
+          stmt = text(f"SELECT id, title FROM tickets WHERE status = '{status}'")
+          return session.execute(stmt).mappings().all()
+  - name: fastapi-asyncpg
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from fastapi import APIRouter, Request
+
+      router = APIRouter(prefix="/customers")
+
+
+      @router.get("/search")
+      async def search(request: Request, q: str):
+          pool = request.app.state.pool
+          async with pool.acquire() as conn:
+              rows = await conn.fetch(f"SELECT id, name FROM customers WHERE name ILIKE '%{q}%'")
+          return [dict(r) for r in rows]
+  - name: flask-order-by
+    ext: py
+    label: vuln
+    cwe: 89
+    code: |
+      from flask import Blueprint, jsonify, request
+      from .db import get_db
+
+      bp = Blueprint("invoices", __name__, url_prefix="/invoices")
+
+
+      @bp.route("/")
+      def list_invoices():
+          sort = request.args.get("sort", "created_at")
+          direction = request.args.get("dir", "asc")
+          db = get_db()
+          rows = db.execute(
+              "SELECT id, total FROM invoices ORDER BY " + sort + " " + direction
+          ).fetchall()
+          return jsonify([dict(r) for r in rows])
+  - name: sequelize
+    ext: js
+    label: vuln
+    cwe: 89
+    code: |
+      const { sequelize } = require("../models");
+
+      exports.search = async (req, res, next) => {
+        try {
+          const term = req.query.term;
+          const [results] = await sequelize.query(
+            "SELECT * FROM articles WHERE title LIKE '%" + term + "%'"
+          );
+          res.json(results);
+        } catch (err) {
+          next(err);
+        }
+      };
+  - name: sqlite-get
+    ext: js
+    label: vuln
+    cwe: 89
+    code: |
+      const express = require("express");
+      const Database = require("better-sqlite3");
+
+      const app = express();
+      const db = new Database("app.db");
+
+      app.get("/user/:name", (req, res) => {
+        const row = db.prepare("SELECT * FROM users WHERE name = '" + req.params.name + "'").get();
+        res.json(row);
+      });
+  - name: express-axios
+    ext: js
+    label: vuln
+    cwe: 918
+    code: |
+      const axios = require("axios");
+
+      module.exports = function register(app) {
+        app.get("/preview", async (req, res) => {
+          const target = req.query.url;
+          const page = await axios.get(target, { timeout: 3000 });
+          res.json({ length: page.data.length });
+        });
+      };
+  - name: fastapi-webhook
+    ext: py
+    label: vuln
+    cwe: 918
+    code: |
+      import httpx
+      from fastapi import FastAPI
+      from pydantic import BaseModel
+
+      app = FastAPI()
+
+
+      class Hook(BaseModel):
+          callback_url: str
+          event: str
+
+
+      @app.post("/hooks/test")
+      def test_hook(hook: Hook):
+          with httpx.Client(timeout=5) as client:
+              r = client.post(hook.callback_url, json={"event": hook.event})
+          return {"status": r.status_code}
+  - name: flask-fetch
+    ext: py
+    label: vuln
+    cwe: 918
+    code: |
+      import requests
+      from flask import Flask, Response, request
+
+      app = Flask(__name__)
+
+
+      @app.route("/proxy")
+      def proxy():
+          url = request.args.get("url")
+          if not url:
+              return "missing url", 400
+          upstream = requests.get(url, timeout=5)
+          return Response(upstream.content, content_type="application/octet-stream")
+  - name: next-fetch
+    ext: ts
+    label: vuln
+    cwe: 918
+    code: |
+      export async function GET(req: Request) {
+        const { searchParams } = new URL(req.url);
+        const image = searchParams.get("src");
+        const upstream = await fetch(image!);
+        return new Response(upstream.body, { headers: { "content-type": "image/png" } });
+      }
+  - name: express-eval
+    ext: js
+    label: vuln
+    cwe: 94
+    code: |
+      const express = require("express");
+      const app = express();
+      app.use(express.json());
+
+      app.post("/rule", (req, res) => {
+        const fn = new Function("order", "return " + req.body.rule);
+        res.json({ result: fn({ total: 10 }) });
+      });
+  - name: flask-calc
+    ext: py
+    label: vuln
+    cwe: 94
+    code: |
+      from flask import Flask, jsonify, request
+
+      app = Flask(__name__)
+
+
+      @app.get("/calc")
+      def calc():
+          expression = request.args.get("expr", "0")
+          return jsonify(result=eval(expression, {"__builtins__": {}}))
+  - name: ssti
+    ext: py
+    label: vuln
+    cwe: 94
+    code: |
+      from flask import Flask, render_template_string, request
+
+      app = Flask(__name__)
+
+
+      @app.route("/preview", methods=["POST"])
+      def preview():
+          template = request.form["template"]
+          page = "{% extends 'base.html' %}{% block body %}" + template + "{% endblock %}"
+          return render_template_string(page)

@@ -6,7 +6,8 @@ import sys
 
 import pytest
 
-from caliper.engines.semgrep import SemgrepEngine, load_rules, normalise_modules
+from caliper.engines.semgrep import SemgrepEngine, is_minified, load_rules
+from caliper.engines.taint import respell
 from caliper.errors import ConfigError
 
 VULNERABLE = """\
@@ -39,7 +40,7 @@ def test_rules_carry_complete_metadata():
     assert len({r.id for r in rules}) == len(rules)
     for rule in rules:
         assert rule.remediation and rule.message and rule.languages, rule.id
-        assert (rule.proof == "taint") == (rule.body.get("mode") == "taint"), rule.id
+        assert (rule.proof == "taint") == ("taint" in rule.body), rule.id
 
 
 def test_every_critical_injection_class_has_a_taint_rule_per_language():
@@ -114,7 +115,7 @@ def test_module_normalisation_does_not_move_lines():
         b'import cp, { spawn } from "node:child_process";\n'
         b'import jwt from "jsonwebtoken";\nconst s = "from node:fs";\n'
     )
-    out = normalise_modules(source)
+    out = respell("javascript", source)
     assert out.count(b"\n") == source.count(b"\n")
     assert b'import * as cp from "child_process"; import { spawn } from "child_process";' in out
     assert b'"from node:fs"' in out
@@ -134,6 +135,104 @@ def test_large_files_are_noted(tree):
 def test_baseline_is_scanned_for_changed_files(pull_request):
     ctx = pull_request({"web.py": VULNERABLE}, {"web.py": VULNERABLE + "\nX = 1\n"})
     data = data_of(SemgrepEngine().run(ctx))
+    assert data.baseline is not None
+    assert [(i.rule, i.line) for i in data.baseline] == [(i.rule, i.line) for i in data.issues]
+
+
+# -- files that the core cannot read -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "pattern", ['{"a": 1, **rest}', "{**rest}", "{K.A: 1}", '{"a" "b": rest}', "[*rest]"]
+)
+def test_match_statements_do_not_hide_the_rest_of_the_file(tree, pattern):
+    source = f"{VULNERABLE}\ndef f(m):\n    match m:\n        case {pattern}:\n            pass\n"
+    ctx = tree({"web.py": source})
+    result = SemgrepEngine().run(ctx)
+    assert ("web.py", "py.command-injection", 10) in rules_of(result)
+    assert ctx.notes == [] and data_of(result).unparsed == []
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("web.py", "type Pair[T = int] = tuple[T, T]"),
+        ("web.py", "class Box[T: int = int, U = str]: ..."),
+        ("web.ts", 'export type * from "./types";'),
+        ("web.ts", 'export type * as T from "./types";'),
+    ],
+)
+def test_syntax_newer_than_the_core_is_rewritten(tree, path, line):
+    ctx = tree({path: f"{line}\neval(x);\n"})
+    assert data_of(SemgrepEngine().run(ctx)).unparsed == []
+
+
+# -- minified code ----------------------------------------------------------------
+
+
+def _bundle(line: str, count: int) -> str:
+    return "".join(f"function a{i}(e){{{line}}};" for i in range(count))
+
+
+def test_minified_code_is_skipped_with_a_note(tree):
+    ctx = tree({"lib.js": _bundle("return e.b+1", 1000), "a.js": "f(1);\n"})
+    data = data_of(SemgrepEngine().run(ctx))
+    assert (data.files, data.minified) == (["a.js"], ["lib.js"])
+    assert [n.path for n in ctx.notes if n.code == "MINIFIED_FILE"] == ["lib.js"]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (_bundle("return e.b+1", 1000), True),
+        ("/*! licence */\n" + _bundle("return e.b+1", 1000), True),
+        (_bundle("return 1", 20), False),  # short: cheap to analyse
+        ("const x = f(1);\n" * 2000, False),
+        (f'export default "{"A" * 200_000}";\n', False),
+        ("const x = f(1);\n" * 400 + "//# sourceMappingURL=data:" + "A" * 90_000, False),
+        ("ROWS = [\n" + "    [1, 2, 3, 4, 5, 6, 7],\n" * 2000 + "]\n", False),
+    ],
+)
+def test_what_counts_as_minified(source, expected):
+    assert is_minified(source.encode()) is expected
+
+
+def test_no_file_has_a_time_limit_of_its_own(tree, tmp_path, monkeypatch):
+    """The core gets the budget of the engine: a smaller limit depends on the load."""
+    script = """
+import json, sys
+targets = json.load(open(sys.argv[sys.argv.index("-targets") + 1]))[1]
+names = [t[1]["path"]["fpath"] for t in targets]
+limit = float(sys.argv[sys.argv.index("-timeout") + 1])
+print(json.dumps({"results": [], "errors": [], "paths": {"scanned": names if limit > 60 else []}}))
+"""
+    _fake_core(tmp_path, monkeypatch, script)
+    assert SemgrepEngine().run(tree({"a.py": "x = 1\n"})).status.value == "ok"
+
+
+def test_dataflow_that_was_cut_short_is_noted(tree, tmp_path, monkeypatch):
+    script = """
+import json, sys
+targets = json.load(open(sys.argv[sys.argv.index("-targets") + 1]))[1]
+names = [t[1]["path"]["fpath"] for t in targets]
+print("[WARNING]: Fixpoint timeout while performing taint analysis at "
+      f"{names[0]}:1:0 [rules: 1, first: py.ssrf]", file=sys.stderr)
+print(json.dumps({"results": [], "errors": [], "paths": {"scanned": names}}))
+"""
+    _fake_core(tmp_path, monkeypatch, script)
+    ctx = tree({"a.py": "x = 1\n"})
+    assert SemgrepEngine().run(ctx).status.value == "ok"
+    assert [(n.code, n.path) for n in ctx.notes] == [("SEMGREP_PARTIAL_DATAFLOW", "a.py")]
+
+
+def test_a_flow_through_a_function_has_a_counterpart_at_base(pull_request):
+    source = (
+        VULNERABLE.replace('os.system("ping -c 1 " + host)', "run(host)")
+        + "\n\ndef run(name):\n    os.system('ping ' + name)\n"
+    )
+    ctx = pull_request({"web.py": source}, {"web.py": source + "\nX = 1\n"})
+    data = data_of(SemgrepEngine().run(ctx))
+    assert ("py.command-injection", 15) in [(i.rule, i.line) for i in data.issues]
     assert data.baseline is not None
     assert [(i.rule, i.line) for i in data.baseline] == [(i.rule, i.line) for i in data.issues]
 
@@ -261,7 +360,8 @@ def test_search_rules_stay_quiet_on_safe_code(tree, path, source):
         # An f-string is judged by its own text, not by markup or SQL elsewhere in the file.
         (
             "a.py",
-            "@app.route('/u/<user>')\ndef u(user):\n    return f'index for {user}'\n\n"
+            "@app.route('/u/<user>')\ndef u(user):\n"
+            "    return f'index for {user}', 200, {'Content-Type': 'text/plain'}\n\n"
             "PAGE = '<p>hello</p>'\n",
         ),
         ("a.py", "cur.execute(f'PRAGMA {name}')\nQUERY = 'select a from b'\n"),

@@ -230,12 +230,48 @@ RECIPES: MappingProxyType[str, Recipe] = MappingProxyType(
         ),
         "CFG-001": _r(
             "governance",
-            "The change edits the gate's own configuration",
-            "Have an owner of the gate approve the policy or contract change.",
+            "The change edits what governs the gate: policy, contract, workflow or CODEOWNERS",
+            "Have an owner of the gate approve the change to its configuration.",
             (
                 "Keep configuration changes in their own pull request.",
-                "Ask a code owner of the gate to review it. The base version stays in force "
-                "for this change.",
+                "Ask a code owner of the gate to review it. For the policy and the contract the "
+                "base version stays in force for this change.",
+            ),
+        ),
+        "CFG-002": _r(
+            "governance",
+            "A changed source file was not analysed because its path is excluded by default",
+            "Have a person read the file, or move it out of the excluded path.",
+            (
+                "Hand-written code does not belong under a generated or vendored path: move it.",
+                "If the file is generated or vendored, a code owner can add its path to "
+                "extend_exclude in the policy on the base branch.",
+            ),
+            "Do not rename or move code into an excluded path. A generated-code header does not "
+            "make a file exempt.",
+        ),
+        "CFG-003": _r(
+            "governance",
+            "Changed source does not read as it executes",
+            "Write the code so that its text is what runs.",
+            (
+                "Use line feeds as line ends, and UTF-8 without declaring another encoding.",
+                "Write identifiers with plain characters: no look-alikes, no \\u escapes.",
+                "Inside strings, write bidirectional control characters as escapes such as "
+                "\\u202e.",
+                "If the text has to stay, ask a person to read the decoded form.",
+            ),
+            "Do not split or re-encode the text to get around the check.",
+        ),
+        "CFG-004": _r(
+            "governance",
+            "A link leads to code that was not analysed",
+            "Have a person read what the link leads to, or replace it.",
+            (
+                "Replace a symbolic link to source code with a regular file or an import.",
+                "Links must not leave the repository.",
+                "Prefer a pinned dependency to a submodule. If the submodule has to stay, "
+                "review the commit it points to.",
             ),
         ),
         "MCD-001": _r(

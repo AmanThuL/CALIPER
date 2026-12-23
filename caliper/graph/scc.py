@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
@@ -91,18 +92,21 @@ def compare_cycles(
     base = [tuple(sorted(renames.get(m, m) for m in c)) for c in strongly_connected(base_edges)]
     head = strongly_connected(head_edges)
 
-    def continues(one: Cycle, other: Cycle) -> bool:
-        return len(set(one) & set(other)) >= 2
-
+    # Components are disjoint, so a module is in at most one base cycle; two head modules
+    # from the same one are what makes a cycle continue it.
+    origin = {member: n for n, cycle in enumerate(base) for member in cycle}
     new: list[Cycle] = []
     grown: list[Cycle] = []
+    continued: set[int] = set()
     for cycle in head:
-        previous = [old for old in base if continues(cycle, old)]
+        shared = Counter(origin[m] for m in cycle if m in origin)
+        previous = {n for n, count in shared.items() if count >= 2}
+        continued |= previous
         if not previous:
             new.append(cycle)
-        elif not set(cycle) <= set().union(*previous):
+        elif any(origin.get(m) not in previous for m in cycle):
             grown.append(cycle)
-    resolved = [old for old in base if not any(continues(old, cycle) for cycle in head)]
+    resolved = [cycle for n, cycle in enumerate(base) if n not in continued]
     return CycleDelta(new, grown, sorted(resolved))
 
 

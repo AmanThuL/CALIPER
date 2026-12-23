@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from caliper.graph import dead_lines, find_dead_code
 
 
@@ -315,3 +319,72 @@ def test_augmentations_shebangs_and_generator_idioms_are_left_alone(repo):
         project=False,
     )
     assert spans == []
+
+
+PY_HOOKS = {
+    "protocol": "class T:\n    def _repr_html_(self):\n        return '<b>'\n",
+    "metaclass": "class T(metaclass=Reg):\n    def _setup(self):\n        return 1\n",
+    "class-argument": "class T(table=True):\n    def _setup(self):\n        return 1\n",
+    "decorated-class": "@register\nclass T:\n    def _setup(self):\n        return 1\n",
+    "type-alias-doc": 'type X = int\n"""Doc for X."""\n',
+    "receiving-generator": "def f():\n    raise NotImplementedError\n    x = yield\n",
+    "streamlit": "import streamlit as st\n\ndf = 1\ndf\n",
+    "notebook": "# %%\ndf = 1\ndf\n",
+}
+
+
+@pytest.mark.parametrize("source", PY_HOOKS.values(), ids=PY_HOOKS)
+def test_python_code_used_behind_the_scenes_is_not_provable(repo, source):
+    assert not [s for s in dead(repo, {"a.py": source}) if s.provable]
+
+
+def test_plain_python_classes_keep_their_verdict(repo):
+    source = "@dataclass\nclass T:\n    def _setup(self):\n        return 1\n\n\ndf = 1\ndf\n"
+    spans = dead(repo, {"a.py": source})
+    assert {("T._setup", True), ("df", True)} <= summary(spans)
+
+
+def test_script_methods_that_something_else_may_call(repo):
+    def method(before: str = "", name: str = "nightly") -> str:
+        return f"export class A {{\n  {before}private {name}() {{ return 1; }}\n}}\n"
+
+    files = {
+        "own-line.ts": method("@Cron('0 0 * * *')\n  "),
+        "same-line.ts": method("@Cron('0 0 * * *') "),
+        "commented.ts": method("@Cron('0 0 * * *')\n  // every night\n  "),
+        "tested.ts": method(name="checked"),
+        "tested.spec.ts": "new A()['checked']();\n",
+        "by-string.ts": method(name="booted"),
+        "other.ts": "export const b = (a: any) => a['booted']();\n",
+        "dead.ts": method(name="orphan"),
+        "neighbour.ts": "class B {\n  @In() x = 1;\n  private lone() { return 1; }\n}\nnew B();\n",
+    }
+    spans = {s.path: s.provable for s in dead(repo, files) if s.kind == "unused_function"}
+    assert spans == {
+        "own-line.ts": False, "same-line.ts": False, "commented.ts": False, "tested.ts": False,
+        "by-string.ts": False,
+        "dead.ts": True, "neighbour.ts": True,
+    }  # fmt: skip
+
+
+def test_a_const_enum_after_a_jump_is_live(repo):
+    source = "export function f() {\n  return E.A;\n  const enum E { A }\n}\n"
+    assert not [s for s in dead(repo, {"a.ts": source}) if s.provable]
+
+
+def test_a_type_that_only_asserts_is_not_provable(repo):
+    source = "export const a = 1;\ntype _ = Assert<typeof a>;\ntype Unused = 1;\n"
+    spans = dead(repo, {"a.ts": source})
+    assert summary(spans, "unused_type") == {("_", False), ("Unused", True)}
+
+
+def test_many_imports_and_definitions_take_linear_time(repo):
+    names = [f"n{i}" for i in range(20_000)]
+    files = {
+        "a.py": "from m import (\n" + "".join(f"    {n},\n" for n in names) + ")\nn0\n",
+        "b.ts": "".join(f"import {{ {n} }} from 'm';\n" for n in names),
+        "c.ts": "".join(f"export {{ {n} }};\nconst {n} = 1;\n" for n in names),
+    }
+    started = time.process_time()
+    dead(repo, files)
+    assert time.process_time() - started < 20

@@ -15,14 +15,26 @@ shadow mode.
 - 12 metrics and 4 sub-metrics for Python and TypeScript/JavaScript (`docs/METRICS.md`): package
   and Python API hallucination, security findings and secrets, test tampering, import cycles,
   layer contracts, clones, complexity, dead code, smells, type escape hatches, churn and PR scope.
+- Rules that protect the gate itself, all REVIEW: CFG-001 for a change to the policy, the contract,
+  CODEOWNERS, a workflow that calls Caliper or a path in the policy key `governed_paths`; CFG-002
+  for a changed source file that only the built-in exclude list hides from analysis; CFG-003 for
+  source that does not read as it executes; CFG-004 for symlinks and submodules that lead to code
+  nobody analysed.
+- SVD-001 blocks on proven SQL, command and code injection, unsafe deserialisation and verified
+  secrets. Path traversal, SSRF and cross-site scripting are REVIEW, also with a proven path.
+- An engine that feeds a BLOCK rule always fails closed. A policy cannot declare it advisory.
+- Runs limited by `--metrics` say so next to the verdict and enter neither the history nor the
+  shadow log.
 - Report schema `1.1`, with `text`, `json`, `markdown`, `sarif`, `html` and `prometheus` output.
 - MCP server (`caliper mcp`, `caliper-mcp`) with five tools.
-- `caliper init` (starter policy, contract and shadow-mode GitHub workflow), `doctor`, `registry
-  refresh` and `status`, `shadow label`, `export`, `import` and `report`, `dashboard`, `schema`,
-  `version`.
+- `caliper init` (starter policy, contract and shadow-mode GitHub workflow; `--package-spec` writes a
+  pinned source of Caliper into it, which pull requests from forks need), `doctor`, `registry
+  refresh` and `status`, `shadow label` (`--repository` for merged logs), `export`, `import` and
+  `report` (`--policy-digest` selects the runs of one policy), `dashboard`, `schema`, `version`.
 - `install-engines` for pinned, checksum-verified Biome and PMD.
-- A release versioning standard (`docs/VERSIONING.md`) and `build_tools/release.py`, which checks
-  it.
+- A release versioning standard (`docs/VERSIONING.md`) and `build_tools/release.py`, which compares
+  every default and public interface with the last release and refuses a number that is too small.
+- `build_tools/refresh_registry_data.py`, which regenerates the lists of popular packages.
 
 ### Known limitations
 
@@ -30,6 +42,6 @@ shadow mode.
 - The optional CodeQL adapter is not exercised with a real CodeQL installation.
 - Semantic clone detection is limited to an optional structural stage.
 - API symbols are checked for Python only.
-- Not published to PyPI.
+- Not published to PyPI, and no licence has been chosen.
 
 [Unreleased]: https://github.com/AmanThuL/CALIPER/commits/main

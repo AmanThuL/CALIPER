@@ -35,12 +35,16 @@ one to one, and no other forms (`.post`, `.dev`, local segments, epochs) are rel
 
 The primary contract of a gate is its decision. A change is **gate-tightening** when, for the same
 repository, change, policy file and registry answers, it can turn a result that exited 0 under the
-default policy into BLOCK, REVIEW or INCOMPLETE.
+default policy into BLOCK, REVIEW or INCOMPLETE. A change is **protection-removing** when it can
+turn a BLOCK, or an INCOMPLETE that failed closed, into a result that exits 0. Both are breaking:
+the first fails builds that did nothing wrong, the second passes what the gate promised to stop
+and looks like success.
 
 The public contract is:
 
-- default rule bands, enforcement and thresholds, the set of required engines, and fail-open or
-  fail-closed behaviour;
+- the whole default policy (`config/policy.yaml`) as far as it can change a verdict: rule bands,
+  enforcement and thresholds, required engines and their time limits, fail-open or fail-closed
+  behaviour, excluded paths, which metrics read test files; and the same for `languages.yaml`;
 - exit codes, command names, flags and their defaults;
 - rule IDs, their codes, and finding fingerprints;
 - the report schema, the policy and architecture-contract formats, the MCP tools.
@@ -57,12 +61,17 @@ of it.
 | Rule ID retired; finding fingerprint algorithm or a rule's evidence keys changed | MAJOR |
 | Rule raised to REVIEW or BLOCK; BLOCK rule changed from `enforced: false` to `true` | MAJOR |
 | Gating threshold tightened (REVIEW or BLOCK rules, including God Module limits) | MAJOR |
-| Engine newly required; default changed from fail-open to fail-closed or shadow to enforce | MAJOR |
-| BLOCK rule demoted to `warning` or `info` (protection removed) | MAJOR |
-| Dropping a Python version that is still supported upstream | MAJOR |
+| Engine newly required or given less time; default changed from fail-open to fail-closed or shadow to enforce | MAJOR |
+| Default exclude list changed; a metric with gating rules newly reads test files; a language newly analysed | MAJOR |
+| Protection removed: BLOCK rule demoted to `warning` or `info`; security engine no longer required, or made `advisory`; security causes changed to fail-open; default mode changed to shadow; test files no longer read by a metric with a BLOCK rule; a language or file extension no longer analysed | MAJOR |
+| Policy or contract key, or a value it accepts, removed | MAJOR, and a higher `version:` of that file |
+| Engine removed from the policy (policies that name it are rejected) | MAJOR |
+| Dropping a Python version that is still supported upstream (declared, see below) | MAJOR |
 | **New rule**, which MUST arrive as `warning` or `info` | MINOR |
 | BLOCK rule set to `enforced: false`, or REVIEW rule lowered, because of false positives | MINOR |
+| Advisory engine no longer required | MINOR |
 | Gating threshold loosened; any threshold of a non-gating rule | MINOR |
+| Any other default of the policy or of `languages.yaml` | declared, see below |
 | Detection fix: an existing rule now finds what its documented trigger already covers | MINOR |
 | Scoring formula or coefficient changed (scores are advisory) | MINOR |
 | Engine pin changed | MINOR; MAJOR if it makes a rule gate on a new class of code |
@@ -82,13 +91,26 @@ Rules that follow from the table:
 4. Scores from releases with different scoring formulas are not comparable; the changelog MUST say
    so.
 
+**Declared changes.** Some defaults have no fixed level: whether `registry.ttl_days` or a test glob
+can fail a merge depends on the change. `release.py check` fails on every changed or new default
+that it has no rule for and prints the entry to add under `### Gate behaviour` in the changelog:
+
+```
+- [minor] `policy.registry.ttl_days` 7 -> 10: filters of up to ten days are accepted offline.
+```
+
+The level is `[major]` if the change can fail a merge that used to pass or removes protection, else
+`[minor]`, or `[patch]` for a false-positive fix. The values are relative to the last final release,
+so changing the default again needs a new entry. A new policy key therefore cannot slip in unseen.
+
 Why this strictness: a gate that starts failing builds after a routine upgrade gets switched off.
 `~=1.2` must never add a way to fail a merge except by finding what the rules already promised.
 
 ## 5. Rule IDs and fingerprints
 
 - A rule ID is never reused or renumbered and its code is never renamed. A retired ID stays in
-  `build_tools/snapshots/contracts.json` under `retired_rules`.
+  `build_tools/snapshots/contracts.json` under `retired_rules` for good. A rule leaves only
+  through `release.py snapshot --retire ID`, which is a MAJOR change whatever its band.
 - A fingerprint identifies a finding across runs. Shadow labels and dashboards join on it, so
   changing how it is computed is a MAJOR change.
 
@@ -112,14 +134,17 @@ Why this strictness: a gate that starts failing builds after a routine upgrade g
   "package exists". Indexes are rebuilt, not migrated.
 - **Engine lock.** `uv.lock` (Python packages) and `engine/engines.lock.json` (downloaded
   binaries, with SHA-256) are what CI tests. The wheel carries the second and pins Semgrep exactly,
-  but declares only minimum versions of the other Python packages, so each release attaches
-  `caliper-constraints-<version>.txt` with the exact tested pins. Reproducible gating MUST install with it. Every report records the engine
+  but declares only minimum versions of the other Python packages. CI also runs the tests with
+  exactly those minimums. Each release attaches `caliper-constraints-<version>.txt` with the pins
+  of `uv.lock`; reproducible gating MUST install with it. The wheel itself is built with the
+  hash-pinned backend of `build_tools/build-constraints.txt`. Every report records the engine
   versions that ran, and `caliper version` lists the other axes of an installation.
 
 ## 7. Stages and their entry criteria
 
 Stages only move forward: alpha, beta, rc, final. A stage is optional except rc before a release
-that newly enforces a BLOCK rule.
+that newly enforces a BLOCK rule; for such a release `release.py` refuses a final without an rc.
+A PATCH release needs no stages: its entry criterion is that CI and `release.py check` pass.
 
 | Stage | Entry criteria | What may still change |
 | :- | :- | :- |
@@ -153,11 +178,20 @@ current version is a beta, `1.0.0b1`. Its thresholds and scoring coefficients ar
 
 ## 8. Branches, support and hotfixes
 
-- `main` carries the next release. Every change arrives through a pull request.
-- `release/X.Y` is created from tag `vX.Y.0` when `X.Y` needs a fix after `main` has moved on.
-- Hotfix: fix on `main` first, cherry-pick to `release/X.Y`, `release.py bump patch` there, tag
-  there, then copy the changelog section back to `main`. Release tags MUST be on `main` or a
-  `release/X.Y` branch.
+- `main` carries the next release. A change reaches it by a pull request or by a maintainer's
+  direct push. Either way CI runs on the commit, and CI and `release.py check` MUST pass on a commit
+  before it is tagged. A red `main` is repaired before anything else is added.
+- Release tags MUST be on `main` or on the `release/X.Y` branch of their own `X.Y`.
+- `release/X.Y` is created from tag `vX.Y.0` when `X.Y` needs a fix after `main` has moved on. From
+  then on patches of `X.Y` come only from that branch; `main` continues with the next MINOR.
+- Hotfix:
+  1. Fix it on `main`.
+  2. `git cherry-pick` the fix onto `release/X.Y`. If `CHANGELOG.md` conflicts, keep the branch's
+     file and add the entry of the fix under Unreleased.
+  3. On the branch: `release.py bump patch`, commit, push, wait for CI, tag.
+  4. Copy the new changelog section to `main`, above the section of the release it fixes, and take
+     the entry out of Unreleased there. `check` on `main` warns until this is done and `bump`
+     refuses to prepare the next release.
 - Supported: the newest minor of the newest major. The previous major receives fixes for security
   defects and false BLOCKs for six months after the new major. Among pre-releases only the newest
   is supported.
@@ -173,9 +207,9 @@ security defect may shorten the period; the changelog says why.
 - Release tags are annotated, immutable and never moved, deleted or reused. A wrong release is
   fixed by a new version.
 - A release is yanked when it can produce a false BLOCK at scale, passes something its BLOCK rules
-  must stop, or damages data. Publish the fix first; then mark the changelog heading `[YANKED]`
-  with the reason, edit the GitHub Release title to start with `[YANKED]`, and yank the file on
-  PyPI if published. The tag stays.
+  must stop, or damages data. Publish the fix first; then end the changelog heading with
+  `[YANKED]` and give the reason in the first line below it, edit the GitHub Release title to start
+  with `[YANKED]`, and yank the file on PyPI if published. The tag stays.
 
 ## 11. Making a release
 
@@ -188,8 +222,16 @@ uv run python build_tools/release.py check --tag vX.Y.Z
 ```
 
 `bump` edits `_version.py`, the README status line and `CHANGELOG.md` (`--dry-run` shows the diff)
-and prints the commit, tag and push commands. It never runs them. Pushing the tag starts
-`.github/workflows/release.yml`.
+and prints the commit, tag and push commands. It never runs them.
+
+1. `bump`, then commit.
+2. Push the commit to `main` (or `release/X.Y`), or merge it through a pull request.
+3. Wait until CI has passed for the commit that is now on that branch, and run
+   `release.py check --tag vX.Y.Z` on it.
+4. Tag that commit and push the tag.
+
+Pushing the tag starts `.github/workflows/release.yml`. It trusts no earlier run: it repeats every
+CI job and `check --tag` on the tagged commit before it builds, attests and publishes.
 
 `next` reads commit headers: `!` or a `BREAKING CHANGE:` footer is major, `feat` is minor, `fix`,
 `perf` and `revert` are patch. A commit that changes detection without being a feature adds the
@@ -203,14 +245,20 @@ decides.
 - one product version (`_version.py`, README, build configuration) in canonical spelling that
   never goes backwards, and a tag that matches it;
 - a changelog section for the version (or, before release, entries under Unreleased);
-- `build_tools/snapshots/` equal to the report schema and to the rule, engine, exit-code,
-  fingerprint, command-line and MCP-tool contracts in the code (`release.py snapshot` records an
-  intended change, so it appears in review);
+- `build_tools/snapshots/` equal to the contracts in the code: the report schema, rules, the whole
+  default policy and language profiles, file formats, engine versions, exit codes, fingerprints,
+  the options of every installed command under every spelling, and the MCP tools. `release.py
+  snapshot` records an intended change, so it appears in the diff;
 - compared with the last release tag: no report-schema change without a schema version bump and a
-  changelog entry, no renamed or reused rule ID;
-- compared with the last final release: no gate-tightening default, removed field, command, flag
-  or MCP parameter, changed flag default or changed fingerprint without a new MAJOR number;
-- a calibration report before an rc or final that newly enforces a BLOCK rule.
+  changelog entry; no rule ID renamed, reused, dropped without retirement or removed from
+  `retired_rules`;
+- compared with the last final release: a number that fits section 4. Every change above is sorted
+  into MAJOR, MINOR or undeclared; a MAJOR change in a MINOR or PATCH, a MINOR change in a PATCH
+  and any undeclared change is an error. The rules are in `build_tools/release_classify.py`;
+- a calibration report before an rc or final that newly enforces a BLOCK rule, and an rc before
+  that final.
 
-It cannot judge detection fixes, engine behaviour, what a command or tool returns, or whether a
-calibration report's numbers are right. Reviewers check those, using the pull request template.
+It cannot judge detection fixes, the built-in rule files and word lists, engine behaviour, what a
+command or tool returns, whether a declared level is right, or whether a calibration report's
+numbers are. Whoever brings the change to `main` checks those, using the list in the pull request
+template.

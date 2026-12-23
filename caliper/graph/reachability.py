@@ -17,13 +17,14 @@ from __future__ import annotations
 import posixpath
 import re
 import sys
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
 from tree_sitter import Node, Tree
 
 from caliper.graph import syntax
-from caliper.graph.frontend import grammar_for
+from caliper.graph.frontend import grammar_for, is_test_path
 from caliper.graph.ir import ClassIR, FunctionIR, ModuleIR
 from caliper.graph.python_frontend import module_symbols
 
@@ -41,11 +42,8 @@ class DeadSpan:
     whole_lines: bool = True  # False when live code shares the line(s)
 
 
+_NOTEBOOK_CELL = re.compile(rb"^# (?:%%|In\[[\d ]*\]:|COMMAND -{5,})", re.MULTILINE)
 _WORD = re.compile(rb"[A-Za-z_$][A-Za-z0-9_$]*")
-_TEST_FILE = re.compile(
-    r"(^|/)(tests?|__tests__|testing|__mocks__)/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.pyi?$"
-    r"|\.(test|spec|stories)\.[cm]?[jt]sx?$"
-)
 
 _PYTHON_REFS = """
 (identifier) @id
@@ -185,8 +183,31 @@ def _ecma_refs_query(grammar: str) -> str:
 (comment) @comment
 (call_expression function: (identifier) @call)
 (new_expression constructor: (identifier) @call)
-(subscript_expression object: (this) @computed index: (identifier))
+(subscript_expression) @computed
 """
+
+
+_ECMA_WRAPPERS = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "non_null_expression",
+        "type_assertion",
+    }
+)
+
+
+def _may_call_member(access: Node) -> bool:
+    """Whether ``object[index]`` may reach a method by a name computed at run time."""
+    target, index = access.child_by_field_name("object"), access.child_by_field_name("index")
+    if target is None or index is None or index.type in ("string", "number"):
+        return False
+    while target.type in _ECMA_WRAPPERS and target.named_children:
+        # `<T>x` has the type first, `x as T` and `x!` the value.
+        target = target.named_children[-1 if target.type == "type_assertion" else 0]
+    called = access.parent is not None and access.parent.type == "call_expression"
+    return called or target.type == "this"
 
 
 def _collect(module: ModuleIR) -> _Refs:
@@ -225,7 +246,7 @@ def _collect(module: ModuleIR) -> _Refs:
         if b"type:" in comment if module.lang == "python" else b"@" in comment:
             refs.words.update(w.decode() for w in _WORD.findall(comment))
     refs.calls = {word(node) for node in found.get("call", ())}
-    if found.get("computed"):
+    if any(map(_may_call_member, found.get("computed", ()))):
         refs.calls.add("this[]")
     return refs
 
@@ -246,8 +267,11 @@ class _Project:
     taken_from: set[tuple[str, str]] = field(default_factory=set)  # (last module segment, name)
     stems: set[str] = field(default_factory=set)
     names: dict[str, set[str]] = field(default_factory=dict)  # name -> paths that use it
+    tested: set[str] = field(default_factory=set)  # attributes that tests access
 
-    def add(self, module: ModuleIR, refs: _Refs) -> None:
+    def add(self, module: ModuleIR, refs: _Refs, test: bool) -> None:
+        if test:
+            self.tested.update(refs.attributes)
         self.words |= refs.words
         self.attributes.update(refs.attributes)
         self.stems.add(_stem(module.path))
@@ -282,6 +306,28 @@ def _walk_has(node: Node, kinds: frozenset[str]) -> bool:
             return True
         pending.extend(current.named_children)
     return False
+
+
+class _Ranges:
+    """Answers whether a position lies in any of many (start, end) ranges."""
+
+    def __init__(self, ranges: Iterable[tuple[int, int]]) -> None:
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+        for start, end in sorted(ranges):
+            if self.ends and start <= self.ends[-1]:
+                self.ends[-1] = max(self.ends[-1], end)
+            else:
+                self.starts.append(start)
+                self.ends.append(end)
+
+    def contain(self, position: int) -> bool:
+        index = bisect_right(self.starts, position) - 1
+        return index >= 0 and position < self.ends[index]
+
+
+def _lines(nodes: Iterable[Node]) -> set[int]:
+    return {n for node in nodes for n in range(node.start_point[0], node.end_point[0] + 1)}
 
 
 def _span(
@@ -336,10 +382,22 @@ def _is_constant(condition: Node | None) -> bool | None:
 
 
 def _is_yield(statement: Node) -> bool:
-    values = syntax.named(statement)
-    return (
-        statement.type == "expression_statement" and values[:1] != [] and values[0].type == "yield"
-    )
+    """``yield`` or ``x = yield`` as a statement."""
+    values = syntax.named(statement) if statement.type == "expression_statement" else []
+    value: Node | None = values[0] if values else None
+    if value is not None and value.type == "assignment":
+        value = value.child_by_field_name("right")
+    return value is not None and value.type == "yield"
+
+
+def _takes_effect(statement: Node) -> bool:
+    """Whether a JavaScript statement means something although a jump comes before it."""
+    if statement.type in _JS_HOISTED:
+        return True
+    if statement.type == "variable_declaration":
+        return all(d.child_by_field_name("value") is None for d in syntax.named(statement))
+    # A `const enum` is inlined where it is used.
+    return statement.type == "enum_declaration" and syntax.has_token(statement, "const")
 
 
 def _after_jump(module: ModuleIR, block: Node) -> Iterator[DeadSpan]:
@@ -354,15 +412,7 @@ def _after_jump(module: ModuleIR, block: Node) -> Iterator[DeadSpan]:
             # `return; yield` is the idiom that turns a function into an empty generator.
             dead = [s for s in dead if not _is_yield(s)]
         else:
-            dead = [
-                s
-                for s in dead
-                if s.type not in _JS_HOISTED
-                and not (
-                    s.type == "variable_declaration"
-                    and all(d.child_by_field_name("value") is None for d in syntax.named(s))
-                )
-            ]
+            dead = [s for s in dead if not _takes_effect(s)]
         if dead:
             provable, reason = _verdict(
                 [(statement.has_error, "preceding statement did not parse")],
@@ -421,6 +471,7 @@ def _noop(
     block: Node | None,
     guarded: bool,
     test: bool,
+    displayed: bool,
     layouts: dict[int, _Layout],
 ) -> DeadSpan | None:
     children = syntax.named(statement)
@@ -446,8 +497,13 @@ def _noop(
         index = layout.position.get(statement.start_byte, 0)
         if python:
             # Docstrings and attribute docstrings are documentation, not dead code.
-            previous = syntax.named(layout.statements[index - 1]) if index else []
-            if index == 0 or (previous and previous[0].type == "assignment"):
+            if index == 0:
+                return None
+            before = layout.statements[index - 1]
+            described = syntax.named(before)[:1]
+            if before.type == "type_alias_statement" or (
+                described and described[0].type == "assignment"
+            ):
                 return None
         elif index < layout.directives:
             return None  # directive prologue such as "use strict"
@@ -456,6 +512,7 @@ def _noop(
             (value.type in maybe, "attribute access or an overloaded operator may have effects"),
             (guarded, "evaluated inside a try/with that may rely on it raising"),
             (test, "test module: the bare expression may be a type or lazy-evaluation check"),
+            (displayed, "notebooks and Streamlit scripts show the value of a bare expression"),
         ],
         "expression result is discarded and it has no effect",
     )
@@ -482,6 +539,10 @@ def _statements(module: ModuleIR, test: bool) -> Iterator[DeadSpan]:
     open_guard = 0  # furthest end of any guard that starts before the statement
     next_block = next_guard = 0
     layouts: dict[int, _Layout] = {}
+    displayed = module.lang == "python" and (
+        any(item.module.split(".")[0] == "streamlit" for item in module.imports)
+        or _NOTEBOOK_CELL.search(module.source) is not None
+    )
     for statement in sorted(found.get("statement", ()), key=lambda n: n.start_byte):
         start = statement.start_byte
         while next_block < len(blocks) and blocks[next_block][0][0] <= start:
@@ -493,7 +554,7 @@ def _statements(module: ModuleIR, test: bool) -> Iterator[DeadSpan]:
             open_guard = max(open_guard, guards[next_guard][1])
             next_guard += 1
         block = open_blocks[-1] if open_blocks else None
-        span = _noop(module, statement, block, start < open_guard, test, layouts)
+        span = _noop(module, statement, block, start < open_guard, test, displayed, layouts)
         if span is not None:
             yield span
 
@@ -524,7 +585,7 @@ def _python_imports(
         "[(import_statement) (import_from_statement)] @import (try_statement) @try",
         tree.root_node,
     )
-    tries = [syntax.span(t) for t in found.get("try", ())]
+    tries = _Ranges(syntax.span(t) for t in found.get("try", ()))
     stem = _stem(module.path)
     dynamic = refs.calls & {"eval", "exec", "globals", "locals", "vars"}
     for statement in found.get("import", ()):
@@ -539,14 +600,18 @@ def _python_imports(
             and (stem, b[1]) not in project.taken_from
         ]
         source = syntax.text(statement.child_by_field_name("module_name"))
-        guarded = any(low <= statement.start_byte < high for low, high in tries)
+        guarded = tries.contain(statement.start_byte)
+        lines = range(statement.start_point[0] + 1, statement.end_point[0] + 2)
+        kept = any(n in refs.noqa for n in lines)
+        everything = len(unused) == len(bindings)
+        dropped = {b[0].start_byte for b in unused}
+        shared = _lines(b[0] for b in bindings if b[0].start_byte not in dropped)
         for node, bound, imported, _ in unused:
             whole_module = statement.type == "import_statement"
             top = imported.split(".")[0]
             plain_stdlib = top in sys.stdlib_module_names and top not in _SIDE_EFFECT_STDLIB
             submodule = not whole_module and imported in project.stems
             relative_module = source.strip(".") == "" and source != "" and imported.islower()
-            lines = range(statement.start_point[0] + 1, statement.end_point[0] + 2)
             provable, reason = _verdict(
                 [
                     (test, "test module: the import may register fixtures or plugins"),
@@ -555,7 +620,7 @@ def _python_imports(
                         "module only re-exports",
                     ),
                     (bool(dynamic), "module inspects its own namespace dynamically"),
-                    (any(n in refs.noqa for n in lines), "marked noqa, so probably intentional"),
+                    (kept, "marked noqa, so probably intentional"),
                     (guarded, "import inside try may be an availability probe"),
                     ((stem, "*") in project.taken_from, "module is star-imported elsewhere"),
                     (
@@ -570,14 +635,8 @@ def _python_imports(
                 ],
                 "name is never used in this module",
             )
-            everything = len(unused) == len(bindings)
             target = statement if everything else node
-            shares = not everything and any(
-                other[0].start_point[0] <= node.end_point[0]
-                and other[0].end_point[0] >= node.start_point[0]
-                for other in bindings
-                if other not in unused
-            )
+            shares = not shared.isdisjoint(_lines([node]))
             yield _span(
                 module, target, target, "unused_import", bound, provable, reason, not shares
             )
@@ -611,16 +670,33 @@ class _PythonModule:
         tree: Tree = self.module.tree  # type: ignore[assignment]
         query = "[(function_definition) (class_definition)] @def"
         nodes = syntax.captures("python", query, tree.root_node).get("def", [])
-        self.spans = {
-            (syntax.text(n.child_by_field_name("name")), syntax.end_line(n)): syntax.span(n)
-            for n in nodes
+        self.nodes = {
+            (syntax.text(n.child_by_field_name("name")), syntax.end_line(n)): n for n in nodes
         }
+
+    def span(self, item: FunctionIR | ClassIR) -> tuple[int, int]:
+        node = self.nodes.get((item.name, item.end_line))
+        return syntax.span(node) if node is not None else (0, 0)
+
+    def is_managed(self, owner: ClassIR) -> bool:
+        """Whether a metaclass, class arguments or a decorator process a class's members."""
+        node = self.nodes.get((owner.name, owner.end_line))
+        if node is None:
+            return True
+        arguments = node.child_by_field_name("superclasses")
+        if arguments is not None and any(
+            c.type == "keyword_argument" for c in arguments.named_children
+        ):
+            return True
+        outer = node.parent
+        marks = outer.named_children if outer and outer.type == "decorated_definition" else []
+        return not _inert(tuple(syntax.text(m)[1:].strip() for m in marks if m.type == "decorator"))
 
     def is_used(self, item: FunctionIR | ClassIR, parent: str) -> bool:
         name = item.name
         if name in self.exported and not parent:
             return True
-        if self.refs.used_outside(name, *self.spans.get((name, item.end_line), (0, 0))):
+        if self.refs.used_outside(name, *self.span(item)):
             return True
         return parent not in self.functions and self.project.mentions(name, self.module.path)
 
@@ -639,6 +715,7 @@ class _PythonModule:
         reflection = "getattr" in self.refs.calls or "import_module" in self.refs.calls
         hooks = owner is not None and bool(set(owner.bases) - {"object"})
         public_method = owner is not None and owner.is_public and not private
+        protocol = private and item.name.endswith("_")
         return _verdict(
             [
                 (self.test, "test module: may be collected or injected by the test runner"),
@@ -646,6 +723,11 @@ class _PythonModule:
                 (bool(self.refs.calls & _DYNAMIC_NAMESPACE), "module looks names up dynamically"),
                 (reflection and not local, "module uses getattr or dynamic imports"),
                 (hooks, "may override or implement a hook of a base class"),
+                (
+                    owner is not None and self.is_managed(owner),
+                    "the class is processed by a decorator, a metaclass or its base class",
+                ),
+                (protocol, "a name such as _repr_html_ is looked up by a library"),
                 (public_method, "public method"),
             ],
             "nested function is never used by its enclosing function"
@@ -816,15 +898,14 @@ def _ecma_imports(
             if not refs.uses(name) and not (jsx and name in ("React", "h", "Fragment"))
         ]
         everything = len(unused) == len(bindings)
+        shared = _lines(node for node, name in bindings if refs.uses(name))
         for node, name in unused:
             provable, reason = _verdict(
                 [(test, "test module"), (dynamic, "module evaluates code dynamically")],
                 "imported binding is never used",
             )
             target = statement if everything else node
-            shares = not everything and any(
-                other.start_point[0] == node.start_point[0] for other, n in bindings if refs.uses(n)
-            )
+            shares = not everything and not shared.isdisjoint(_lines([node]))
             yield _span(module, target, target, "unused_import", name, provable, reason, not shares)
 
 
@@ -839,21 +920,20 @@ def _module_locals(found: dict[str, list[Node]]) -> Iterator[tuple[Node, Node, s
     exports = found.get("export", ())
     declarations = [(e, e.child_by_field_name("declaration")) for e in exports]
     exported = {syntax.span(d) for _, d in declarations if d is not None}
-    exported_lines = [
-        (syntax.start_line(e), syntax.end_line(e)) for e, d in declarations if d is not None
-    ]
+    exported_lines = _Ranges(
+        (syntax.start_line(e), syntax.end_line(e) + 1) for e, d in declarations if d is not None
+    )
     # `declare global` and `declare module` augment names that other files use.
-    augmented = [syntax.span(a) for a in found.get("ambient", ())]
+    augmented = _Ranges(syntax.span(a) for a in found.get("ambient", ()))
     for node in found.get("declaration", ()):
         name = node.child_by_field_name("name")
         if name is None or syntax.span(node) in exported:
             continue
-        if not any(low <= node.start_byte < high for low, high in augmented):
+        if not augmented.contain(node.start_byte):
             yield node, name, _declaration_kind(node)
     for node in found.get("declarator", ()):
         name = node.child_by_field_name("name")
-        line = syntax.start_line(node)
-        if name is not None and not any(low <= line <= high for low, high in exported_lines):
+        if name is not None and not exported_lines.contain(syntax.start_line(node)):
             yield node, name, "unused_function"
 
 
@@ -882,6 +962,10 @@ def _ecma_declarations(
                     any(c.type == "decorator" for c in node.named_children),
                     "decorator may register it",
                 ),
+                (
+                    kind == "unused_type" and name.startswith("_"),
+                    "the type may only be there to be checked",
+                ),
             ],
             "not exported and referenced nowhere in the module",
         )
@@ -899,7 +983,18 @@ def _is_private_method(node: Node, name: str) -> bool:
     )
 
 
-def _ecma_methods(module: ModuleIR, refs: _Refs, methods: list[Node]) -> Iterator[DeadSpan]:
+def _is_decorated(method: Node) -> bool:
+    """Decorators of a method are siblings before it (TypeScript) or its children."""
+    before = method.prev_named_sibling
+    while before is not None and before.type == "comment":
+        before = before.prev_named_sibling
+    inside = any(child.type == "decorator" for child in method.named_children)
+    return inside or (before is not None and before.type == "decorator")
+
+
+def _ecma_methods(
+    module: ModuleIR, refs: _Refs, project: _Project, methods: list[Node]
+) -> Iterator[DeadSpan]:
     dynamic = bool(refs.calls & {"eval", "Function"}) or "this[]" in refs.calls
     for node in methods:
         name_node = node.child_by_field_name("name")
@@ -909,23 +1004,29 @@ def _ecma_methods(module: ModuleIR, refs: _Refs, methods: list[Node]) -> Iterato
         if not _is_private_method(node, name) or refs.used_outside(name, *syntax.span(node)):
             continue
         provable, reason = _verdict(
-            [(dynamic, "members are accessed dynamically")], "private method is never called"
+            [
+                (dynamic, "members are accessed dynamically"),
+                (_is_decorated(node), "decorator may register it"),
+                (
+                    name in project.words or name in project.tested,
+                    "a test, or an access by string, may use it",
+                ),
+            ],
+            "private method is never called",
         )
         yield _span(module, node, node, "unused_function", name, provable, reason)
 
 
-def _ecma_symbols(module: ModuleIR, refs: _Refs, test: bool) -> Iterator[DeadSpan]:
+def _ecma_symbols(
+    module: ModuleIR, refs: _Refs, project: _Project, test: bool
+) -> Iterator[DeadSpan]:
     found = _ecma_captures(module)
     yield from _ecma_imports(module, refs, found.get("import", []), test)
     yield from _ecma_declarations(module, refs, found, test)
-    yield from _ecma_methods(module, refs, found.get("method", []))
+    yield from _ecma_methods(module, refs, project, found.get("method", []))
 
 
 # -- entry point -------------------------------------------------------------
-
-
-def is_test_path(path: str) -> bool:
-    return _TEST_FILE.search(path) is not None
 
 
 def find_dead_code(
@@ -942,7 +1043,7 @@ def find_dead_code(
     collected: dict[str, _Refs] = {}
     for path, module in universe.items():
         refs = _collect(module)
-        index.add(module, refs)
+        index.add(module, refs, is_test(path))
         if path in targets:
             collected[path] = refs
 
@@ -962,7 +1063,7 @@ def find_dead_code(
             )
             spans.extend(_python_constants(module, refs, index, exported, test))
         else:
-            spans.extend(_ecma_symbols(module, refs, test))
+            spans.extend(_ecma_symbols(module, refs, index, test))
     return sorted(set(spans), key=lambda s: (s.path, s.start_line, s.end_line, s.kind, s.symbol))
 
 

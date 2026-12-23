@@ -37,9 +37,8 @@ class Floc:
             return gap
         functions = over = longest = 0
         findings = []
-        for module in found.modules:
+        for module, judged in judged_functions(ctx, found.modules):
             maximum = limit(ctx, module.path, "floc_max")
-            judged = judged_functions(ctx, module)
             functions += len(judged)
             longest = max([longest, *(j.function.sloc for j in judged)])
             over += sum(1 for j in judged if j.function.sloc > maximum)

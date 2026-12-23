@@ -40,6 +40,7 @@ def test_pr_context_diffs_from_merge_base_and_reads_config_from_base(make_repo) 
             "main.go": "package main\n",
             "vendor/v.py": "x = 1\n",
             "notes.md": "n\n",
+            "dist/site.css": "a{}\n",
         }
     )
     repo.checkout("main")
@@ -76,7 +77,9 @@ def test_pr_context_diffs_from_merge_base_and_reads_config_from_base(make_repo) 
     assert coverage.languages == {"python": 3}
     assert coverage.unsupported_languages == {"go": 1}
     assert coverage.unsupported_files == 1
-    assert coverage.excluded_files == 1
+    assert coverage.excluded_files == 2
+    assert ctx.excluded_changes() == ["dist/site.css", "vendor/v.py"]
+    assert ctx.unannounced_exclusions() == ["vendor/v.py"]
     assert coverage.sloc == 12
     assert {"UNSUPPORTED_LANGUAGE", "EXCLUDED_CHANGE"} <= codes(ctx)
     assert not ctx.parse_failures
@@ -108,6 +111,43 @@ def test_contract_from_base_and_invalid_head_config(make_repo) -> None:
     assert ctx.config.contract_source == "base"
     assert ctx.governance_changes == [".caliper/policy.yaml", "caliper.arch.yaml"]
     assert "INVALID_HEAD_CONFIG" in codes(ctx)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a: 2020-13-45\n", f"a: {'1' * 5000}\n", "a: !!bool maybe\n", "a: !!timestamp x\n"],
+)
+def test_head_config_that_breaks_the_yaml_constructors_is_noted(make_repo, text: str) -> None:
+    repo = make_repo({"x.py": FUNC})
+    repo.write("caliper.policy.yaml", text)
+    ctx = build_pr_context(repo.path)
+    [note] = [n for n in ctx.notes if n.code == "INVALID_HEAD_CONFIG"]
+    assert note.path == "caliper.policy.yaml" and "invalid YAML" in note.message
+
+
+def test_second_policy_file_that_would_break_the_next_gate_is_noted(make_repo) -> None:
+    repo = make_repo({"caliper.policy.yaml": "version: 1\n", "caliper.arch.yaml": "version: 1\n"})
+    repo.write(".caliper/policy.yaml", "version: 1\n")
+    notes = [n for n in build_pr_context(repo.path).notes if n.code == "INVALID_HEAD_CONFIG"]
+    assert [n.path for n in notes] == [".caliper/policy.yaml"]
+    assert "ambiguous policy" in notes[0].message
+
+
+def test_moving_the_policy_file_is_fine(make_repo) -> None:
+    repo = make_repo({"caliper.policy.yaml": "version: 1\n"})
+    (repo.path / ".caliper").mkdir()
+    repo.git("mv", "caliper.policy.yaml", ".caliper/policy.yaml")
+    assert "INVALID_HEAD_CONFIG" not in codes(build_pr_context(repo.path))
+
+
+def test_staged_content_that_was_not_analysed_is_noted(make_repo) -> None:
+    repo = make_repo({"a.py": FUNC})
+    repo.write("a.py", FUNC + "bad()\n")
+    repo.git("add", "a.py")
+    repo.write("a.py", FUNC)
+    ctx = build_pr_context(repo.path)
+    assert ctx.changes == {}
+    assert [n.path for n in ctx.notes if n.code == "STAGED_CONTENT_NOT_ANALYSED"] == ["a.py"]
 
 
 def test_invalid_base_policy_and_explicit_policy_file(make_repo, tmp_path) -> None:

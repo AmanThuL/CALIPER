@@ -21,7 +21,11 @@ older history never has to be read.
 * renames keep identity; lines whose tokens are unchanged are the same lines, so
   re-indenting, re-wrapping, quote style and trailing separators are not rework.
 * a revert removes the reverted lines; what it restores are new lines.
-* lines moved to another place count as removed there and added here.
+* a block that a commit removes in one place and adds in another, in the same file or a
+  different one, was moved: its lines keep their identity. It has to hold at least
+  _MOVE_MIN_CHARS letters and digits, so that boilerplate does not pair up by chance, and
+  each removed line is used once: a second copy is new code. Moves made while resolving a
+  merge count as rework.
 
 Commit dates come from the repository and are not trustworthy evidence; CHR is an
 advisory metric and never gates.
@@ -32,9 +36,11 @@ from __future__ import annotations
 import math
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from itertools import islice
 
 from caliper.errors import GitError
 from caliper.ingest.gitio import REGULAR_MODES, GitRepo
@@ -57,6 +63,10 @@ _ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
 _TOKEN = re.compile(rb"\w+|[^\w\s]")
 # Above this a token comparison is too slow; such a block counts as rewritten.
 _MAX_BLOCK_TOKENS = 4000
+# The threshold of `git diff --color-moved` for a block that is not a coincidence.
+_MOVE_MIN_CHARS = 20
+# A line repeated more often than this is only followed from its first occurrences.
+_MAX_MOVE_CANDIDATES = 64
 _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _SECTION = re.compile(rb"^diff --git ", re.MULTILINE)
 _GENERATED = re.compile(
@@ -140,6 +150,33 @@ class _Line:
 # (line number, line), sorted by number. A re-wrapped line can occupy several numbers.
 _Entries = list[tuple[int, _Line]]
 _State = dict[str, _Entries]
+
+
+@dataclass(frozen=True, slots=True)
+class _Unpaired:
+    """A non-blank line that a hunk removes or adds and that has no counterpart in it."""
+
+    region: tuple[int, int]
+    """File and run of neighbouring unpaired lines; a move does not cross runs."""
+    number: int
+    text: bytes
+    lines: tuple[_Line, ...] = ()
+    """Tracked lines on a removed line."""
+
+
+@dataclass
+class _Applied:
+    """What a diff did to the tracked lines of one file."""
+
+    entries: _Entries = field(default_factory=list)
+    lost: list[_Line] = field(default_factory=list)
+    """Tracked lines that did not survive."""
+    removed: list[_Unpaired] = field(default_factory=list)
+    added: list[_Unpaired] = field(default_factory=list)
+
+    @property
+    def new_numbers(self) -> set[int]:
+        return {line.number for line in self.added}
 
 
 @dataclass(frozen=True)
@@ -399,15 +436,28 @@ def _match(old: Sequence[bytes], new: Sequence[bytes]) -> list[tuple[int, int]]:
     return pairs
 
 
-def _apply(entries: _Entries, hunks: Sequence[_Hunk]) -> tuple[_Entries, list[_Line], set[int]]:
-    """Move tracked lines across a diff.
+def _runs(
+    side: Sequence[bytes],
+    paired: set[int],
+    first: int,
+    file: int,
+    out: list[_Unpaired],
+    inside: dict[int, list[_Line]] | None = None,
+) -> None:
+    """Append the unpaired non-blank lines of one side of a hunk to ``out``."""
+    run = out[-1].region[1] + 1 if out else 0
+    for i, text in enumerate(side):
+        if i in paired:
+            run += 1
+        elif text.strip():
+            held = tuple(inside.get(i, ())) if inside else ()
+            out.append(_Unpaired((file, run), first + i, text, held))
 
-    Returns the tracked lines of the result, those that did not survive, and the
-    numbers of all non-blank result lines that are new.
-    """
-    result: _Entries = []
-    lost: list[_Line] = []
-    added: set[int] = set()
+
+def _apply(entries: _Entries, hunks: Sequence[_Hunk], file: int = 0) -> _Applied:
+    """Move tracked lines across a diff. ``file`` tells the regions of files apart."""
+    done = _Applied()
+    result = done.entries
     cursor = offset = 0
     for hunk in hunks:
         # An empty side is numbered by the line before the insertion or deletion.
@@ -423,21 +473,85 @@ def _apply(entries: _Entries, hunks: Sequence[_Hunk]) -> tuple[_Entries, list[_L
             inside.setdefault(number - old_from, []).append(line)
             cursor += 1
         pairs = _match(hunk.old, hunk.new)
-        matched = {new_index for new_index, _ in pairs}
-        added.update(
-            new_from + i for i, text in enumerate(hunk.new) if i not in matched and text.strip()
-        )
+        _runs(hunk.old, {o for _, o in pairs}, old_from, file, done.removed, inside)
+        _runs(hunk.new, {n for n, _ in pairs}, new_from, file, done.added)
         kept = {(new_from + n, line) for n, o in pairs for line in inside.get(o, ())}
         result.extend(sorted(kept, key=lambda entry: (entry[0], entry[1].born)))
         survivors = {line for _, line in kept}
-        lost.extend(line for held in inside.values() for line in held if line not in survivors)
+        done.lost.extend(line for held in inside.values() for line in held if line not in survivors)
         offset += len(hunk.new) - len(hunk.old)
     result.extend((number + offset, line) for number, line in entries[cursor:])
-    return result, lost, added
+    return done
+
+
+def _moves(
+    removed: Sequence[_Unpaired], added: Sequence[_Unpaired]
+) -> list[tuple[_Unpaired, _Unpaired]]:
+    """(removed, added) pairs of the blocks a commit only moved."""
+    if not removed or not added:
+        return []
+    old = [tuple(_tokens([line.text])[0]) for line in removed]
+    new = [tuple(_tokens([line.text])[0]) for line in added]
+    weights = [sum(len(t) for t in key if _is_word(t)) for key in new]
+    places: dict[tuple[bytes, ...], deque[int]] = {}
+    for i, key in enumerate(old):
+        places.setdefault(key, deque()).append(i)
+    free = [True] * len(old)
+
+    def matches(i: int, j: int, before_i: int, before_j: int) -> bool:
+        """Whether both lines agree and continue the block the other two belong to."""
+        return (
+            0 <= i < len(old)
+            and 0 <= j < len(new)
+            and free[i]
+            and old[i] == new[j]
+            and removed[i].region == removed[before_i].region
+            and added[j].region == added[before_j].region
+        )
+
+    pairs = []
+    start = 0  # first added line that is not part of a move yet
+    j = 0
+    while j < len(new):
+        best = (0, 0)
+        # A block is entered at a line with a word: closing brackets are everywhere.
+        candidates = places.get(new[j], deque()) if weights[j] else deque()
+        while candidates and not free[candidates[0]]:
+            candidates.popleft()
+        for i in islice(candidates, _MAX_MOVE_CANDIDATES):
+            size = int(free[i])
+            while size and matches(i + size, j + size, i, j):
+                size += 1
+            best = max(best, (size, -i))
+        size, i = best[0], -best[1]
+        if sum(weights[j : j + size]) < _MOVE_MIN_CHARS:
+            j += 1
+            continue
+        end = j + size
+        while j > start and matches(i - 1, j - 1, i, j):
+            i, j, size = i - 1, j - 1, size + 1
+        for n in range(size):
+            free[i + n] = False
+            pairs.append((removed[i + n], added[j + n]))
+        start = j = end
+    return pairs
 
 
 def _has_marker(lines: Sequence[bytes]) -> bool:
     return any(_GENERATED.match(line) for line in lines[:_GENERATED_HEADER_LINES])
+
+
+@dataclass
+class _Side:
+    """A merge seen from one parent."""
+
+    view: _State
+    """The parent's tracked lines, at their place in the merge."""
+    added: dict[str, set[int]] = field(default_factory=dict)
+    """Numbers of the lines this parent does not have, per changed file."""
+    left: set[_Line] = field(default_factory=set)
+    """Lines of files that left the measured set, which is not a removal."""
+    touched: set[str] = field(default_factory=set)
 
 
 class _Walk:
@@ -462,73 +576,89 @@ class _Walk:
     def commit(self, commit: _Commit, state: _State, diffs: list[_FileDiff]) -> _State:
         """Apply a root or single-parent commit to ``state`` (consumed)."""
         inputs = [state.pop(d.old_path, []) if d.old_path else [] for d in diffs]
-        for diff, entries in zip(diffs, inputs, strict=True):
+        applied: list[_Applied] = []
+        for index, (diff, entries) in enumerate(zip(diffs, inputs, strict=True)):
             self._note_generated(diff)
-            if diff.new_path is None:
-                if diff.hunks:
-                    self._remove([line for _, line in entries], commit.author_time)
+            if diff.new_path is None and not diff.hunks:
+                applied.append(_Applied())  # the lines left the measured set
                 continue
-            for _, line in entries:
-                line.path = diff.new_path
-            result, lost, added = _apply(entries, diff.hunks)
-            self._remove(lost, commit.author_time)
-            born = self._birth(commit, diff.new_path, added)
-            if merged := sorted(result + born, key=lambda entry: entry[0]):
+            if diff.new_path is not None:
+                for _, line in entries:
+                    line.path = diff.new_path
+            applied.append(_apply(entries, diff.hunks, index))
+
+        moved: set[_Line] = set()
+        arrived: dict[int, set[int]] = {}
+        for source, target in _moves(
+            [line for a in applied for line in a.removed],
+            [line for a in applied for line in a.added],
+        ):
+            index = target.region[0]
+            path = diffs[index].new_path
+            assert path is not None  # only a file that exists has added lines
+            arrived.setdefault(index, set()).add(target.number)
+            for line in source.lines:
+                line.path = path
+                applied[index].entries.append((target.number, line))
+                moved.add(line)
+
+        for index, (diff, done) in enumerate(zip(diffs, applied, strict=True)):
+            self._remove([line for line in done.lost if line not in moved], commit.author_time)
+            if diff.new_path is None:
+                continue
+            new = done.new_numbers - arrived.get(index, set())
+            born = self._birth(commit, diff.new_path, new)
+            if merged := sorted(done.entries + born, key=lambda entry: entry[0]):
                 state[diff.new_path] = merged
         return state
 
     def merge(self, commit: _Commit, parents: list[_State], diffs: list[list[_FileDiff]]) -> _State:
-        views: list[_State] = []
-        fresh: list[dict[str, set[int]]] = []
-        left: set[_Line] = set()
-        touched: set[str] = set()
-        for state, parent_diffs in zip(parents, diffs, strict=True):
-            view = dict(state)
-            added: dict[str, set[int]] = {}
-            inputs = [view.pop(d.old_path, []) if d.old_path else [] for d in parent_diffs]
-            for diff, entries in zip(parent_diffs, inputs, strict=True):
-                self._note_generated(diff)
-                touched.update(p for p in (diff.old_path, diff.new_path) if p)
-                if diff.new_path is None:
-                    if not diff.hunks:
-                        left.update(line for _, line in entries)
-                    continue
-                for _, line in entries:
-                    line.path = diff.new_path
-                view[diff.new_path], _, added[diff.new_path] = _apply(entries, diff.hunks)
-            views.append(view)
-            fresh.append(added)
-
+        sides = [self._side(state, d) for state, d in zip(parents, diffs, strict=True)]
+        touched = set().union(*(side.touched for side in sides))
         # Files that no parent changed since the fork share one list and need no work.
-        result: _State = dict(views[0])
         for path in set().union(*parents):
             held = [state.get(path) for state in parents]
             if any(entries is not held[0] for entries in held):
                 touched.add(path)
-        survivors: set[_Line] = set()
+
+        result: _State = dict(sides[0].view)
+        survivors: set[_Line] = set().union(*(side.left for side in sides))
         for path in sorted(touched):
-            entries: _Entries = []
-            for view in views:
-                own = view.get(path, [])
-                survivors.update(line for _, line in own)
-                entries.extend(own)
+            owned = [entry for side in sides for entry in side.view.get(path, [])]
+            survivors.update(line for _, line in owned)
             # Two lines on one number are the same text added on both sides (a
             # cherry-pick, say); both stay, so that a later rework counts for both.
-            entries = list(dict.fromkeys(entries))
-            if all(path in added for added in fresh):
-                new = set.intersection(*(added[path] for added in fresh))
+            entries: _Entries = list(dict.fromkeys(owned))
+            if all(path in side.added for side in sides):
+                new = set.intersection(*(side.added[path] for side in sides))
                 entries.extend(self._birth(commit, path, new - {n for n, _ in entries}))
             if entries:
                 result[path] = sorted(entries, key=lambda entry: entry[0])
             else:
                 result.pop(path, None)
 
-        for state in parents:
-            for path in touched:
-                for _, line in state.get(path, []):
-                    if line.removed is None and line not in survivors and line not in left:
-                        line.removed = commit.author_time
+        before = (line for state in parents for path in touched for _, line in state.get(path, []))
+        for line in before:
+            if line.removed is None and line not in survivors:
+                line.removed = commit.author_time
         return result
+
+    def _side(self, state: _State, diffs: list[_FileDiff]) -> _Side:
+        """Carry the lines of one parent over to the merge."""
+        side = _Side(dict(state))
+        inputs = [side.view.pop(d.old_path, []) if d.old_path else [] for d in diffs]
+        for diff, entries in zip(diffs, inputs, strict=True):
+            self._note_generated(diff)
+            side.touched.update(p for p in (diff.old_path, diff.new_path) if p)
+            if diff.new_path is None:
+                if not diff.hunks:
+                    side.left.update(line for _, line in entries)
+                continue
+            for _, line in entries:
+                line.path = diff.new_path
+            done = _apply(entries, diff.hunks)
+            side.view[diff.new_path], side.added[diff.new_path] = done.entries, done.new_numbers
+        return side
 
     @staticmethod
     def _remove(lines: Sequence[_Line], when: int) -> None:

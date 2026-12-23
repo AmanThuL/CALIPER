@@ -4,7 +4,9 @@ The ``semgrep-core`` binary of the pinned semgrep package is called directly, no
 ``semgrep`` command line. The core opens no network connection (there is no version check,
 metrics or registry code in it), reads no ``.semgrepignore`` or ``nosemgrep`` comment,
 analyses exactly the files it is given, returns dataflow traces and starts in a fraction
-of the time. It only ever sees private copies of the files under numbered names.
+of the time. It only ever sees private copies of the files under numbered names, respelt by
+:func:`caliper.engines.taint.respell`. What it finds is judged by
+:class:`caliper.engines.taint.review.Review`.
 """
 
 from __future__ import annotations
@@ -16,15 +18,13 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from functools import cache
+from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from caliper.config.loader import data_path
 from caliper.engines.base import (
     EngineResult,
     EngineStatus,
@@ -32,18 +32,26 @@ from caliper.engines.base import (
     engine_home,
     run_process,
 )
-from caliper.engines.secrets import Level, Location, Proof, SecurityData, SecurityIssue, redact
+from caliper.engines.secrets import Level, Location, SecurityData, SecurityIssue, redact
 from caliper.engines.staging import ECMA, stage
-from caliper.errors import ConfigError
+from caliper.engines.taint.respell import respell
+from caliper.engines.taint.review import Match, Review, Reviewed
+from caliper.engines.taint.rules import Rule, load_rules
+from caliper.graph.frontend import grammar_for
+from caliper.graph.ir import Lang
 from caliper.schema.v1_1 import Confidence, Scope
 
 if TYPE_CHECKING:
     from caliper.ingest.context import AnalysisContext
 
-__all__ = ["Rule", "SemgrepEngine", "core_argv", "load_rules", "normalise_modules"]
+__all__ = ["Rule", "SemgrepData", "SemgrepEngine", "core_argv", "is_minified", "load_rules"]
 
 LANGUAGES = ("python", *ECMA)
-_FILE_TIMEOUT_S = 30
+_LANG: dict[str, Lang] = {
+    "python": "python",
+    "javascript": "javascript",
+    "typescript": "typescript",
+}
 # semgrep-core's own threads stall each other in garbage collection on a busy machine, so
 # each process is single threaded and files are sharded across processes.
 _WORKERS = min(4, os.cpu_count() or 1)
@@ -52,110 +60,40 @@ _SNIPPET_CHARS = 200
 _PARSE_ERRORS = frozenset(
     {"Syntax error", "Lexical error", "Other syntax error", "AST builder error", "PartialParsing"}
 )
+_MIGRATION = re.compile(r"(?i)(?:^|/)(?:migrations?|alembic|versions)/")
 
 
-# -- rules -------------------------------------------------------------------
+# Bundlers put a program on a few very long lines. The dataflow analysis of one can take
+# minutes, and what a person would have to read is the source it was built from.
+_LONG_LINE = 500
+_MINIFIED_BYTES = 10_000
+# Compilers append the source map as one long comment.
+_LINE_COMMENT = re.compile(rb"^[ \t]*(?://|#).*$", re.MULTILINE)
+_STRING_TEXT = re.compile(rb"""(["'`])(?:\\.|(?!\1)[^\\\n])*\1""")
 
 
-@dataclass(frozen=True)
-class Rule:
-    id: str
-    languages: frozenset[str]
-    cwe: int
-    level: Level
-    confidence: Confidence
-    proof: Proof
-    remediation: str
-    message: str
-    prefilter: re.Pattern[bytes] | None
-    """A file that does not match cannot contain a source of the rule."""
-    body: dict[str, Any]
+def is_minified(source: bytes) -> bool:
+    """Whether most of the code is on very long lines, apart from strings and comments."""
+    if len(source) < _MINIFIED_BYTES or max(map(len, source.split(b"\n"))) <= _LONG_LINE:
+        return False
+    code = _STRING_TEXT.sub(b"", _LINE_COMMENT.sub(b"", source))
+    lengths = [len(line) for line in code.split(b"\n")]
+    return 2 * sum(n for n in lengths if n > _LONG_LINE) > sum(lengths)
 
 
-# Every source of a taint rule needs one of these strings in the file.
-_SOURCE_HINTS = {
-    "py": rb"\brequest\b|@[\w.]+\.(route|get|post|put|delete|patch)\(|get_(query_|body_)?argument|queryStringParameters|pathParameters",
-    "js": rb"\b(req|request|_req)\b|\bctx\.|@(Query|Param|Body|Headers)\b|\b(GET|POST|PUT|PATCH|DELETE)\b|FormData",
-    "dom": rb"location|document\.|window\.name|URLSearchParams|useSearchParams|\breq\.",
-}
+@dataclass
+class SemgrepData(SecurityData):
+    unparsed: list[str] = field(default_factory=list)
+    """Head files that the core could not parse completely."""
+    long_unparsed: list[str] = field(default_factory=list)
+    """Those of them that were like that at base, and to which the change adds nothing."""
+    minified: list[str] = field(default_factory=list)
+    """Head files that were left out because they are minified."""
 
 
-def _rule(body: dict[str, Any], source: str) -> Rule:
-    try:
-        meta = body["metadata"]
-        taint = body.get("mode") == "taint"
-        cwe = re.fullmatch(r"CWE-(\d+)", meta["cwe"])
-        if cwe is None or meta["proof"] != ("taint" if taint else "pattern"):
-            raise ValueError("inconsistent cwe or proof")
-        languages = frozenset(body["languages"])
-        hint = None
-        if taint:
-            kind = "py" if "python" in languages else "dom" if "dom" in body["id"] else "js"
-            hint = re.compile(_SOURCE_HINTS[kind])
-        return Rule(
-            id=body["id"],
-            languages=languages,
-            cwe=int(cwe[1]),
-            level=Level(meta["severity"]),
-            confidence=Confidence(meta["confidence"]),
-            proof=meta["proof"],
-            remediation=meta["remediation"],
-            message=body["message"],
-            prefilter=hint,
-            body=body,
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigError(f"{source}: invalid rule {body.get('id')!r}: {exc}") from exc
-
-
-@cache
-def load_rules(directory: Path | None = None) -> tuple[Rule, ...]:
-    """The curated rules, sorted by id."""
-    import yaml
-
-    rules: dict[str, Rule] = {}
-    for path in sorted((directory or data_path("rules")).glob("*.yaml")):
-        try:
-            bodies = yaml.safe_load(path.read_bytes())["rules"]
-        except (yaml.YAMLError, KeyError, TypeError) as exc:
-            raise ConfigError(f"{path}: invalid rule file: {exc}") from exc
-        for body in bodies:
-            rule = _rule(body, path.name)
-            if rule.id in rules:
-                raise ConfigError(f"duplicate rule id {rule.id}")
-            rules[rule.id] = rule
-    if not rules:
-        raise ConfigError("no security rules found")
-    return tuple(rules[name] for name in sorted(rules))
-
-
-# -- input preparation -------------------------------------------------------
-
-_SPECIFIER = re.compile(
-    rb"""(\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|\bimport\s+)(["'])(node:[a-z_/]+|fs/promises|fs-extra)\2"""
-)
-_DEFAULT_IMPORT = re.compile(
-    rb"""^([ \t]*)import[ \t]+([A-Za-z_$][\w$]*)([ \t]*,[ \t]*(\{[^}\n]*\}))?[ \t]+from[ \t]+(["'](?:fs|child_process|jsonwebtoken)["'])""",
-    re.MULTILINE,
-)
-
-
-def _specifier(match: re.Match[bytes]) -> bytes:
-    name = match[3].removeprefix(b"node:")
-    if name in (b"fs/promises", b"fs-extra"):
-        name = b"fs"
-    return match[1] + match[2] + name + match[2]
-
-
-def _default_import(match: re.Match[bytes]) -> bytes:
-    indent, name, _, named, module = match.groups()
-    out = indent + b"import * as " + name + b" from " + module
-    return out + (b"; import " + named + b" from " + module if named else b"")
-
-
-def normalise_modules(source: bytes) -> bytes:
-    """Spell JavaScript module imports the way the rules name them. Lines do not move."""
-    return _DEFAULT_IMPORT.sub(_default_import, _SPECIFIER.sub(_specifier, source))
+# The core gives the dataflow of each function a fixed amount of CPU time that no option
+# changes. When that runs out it keeps what it has and says so only on stderr.
+_CUT_SHORT = re.compile(r"Fixpoint timeout while performing taint analysis at ([^\s:]+):")
 
 
 # -- execution ---------------------------------------------------------------
@@ -208,15 +146,17 @@ class _Batch:
     """(staged relative name, language)."""
 
 
-def _batches(files: Iterable[tuple[str, str, bytes]], rules: Sequence[Rule]) -> list[_Batch]:
+def _batches(files: Iterable[tuple[str, str, str, bytes]], rules: Sequence[Rule]) -> list[_Batch]:
     """Group files by the rules that can match them, then split big groups into shards."""
     groups: dict[tuple[str, ...], list[tuple[int, str, str]]] = {}
     chosen: dict[tuple[str, ...], tuple[Rule, ...]] = {}
-    for name, language, content in files:
+    for name, path, language, content in files:
         applicable = tuple(
             r
             for r in rules
-            if language in r.languages and (r.prefilter is None or r.prefilter.search(content))
+            if language in r.languages
+            and (r.prefilter is None or r.prefilter.search(content))
+            and (r.paths is None or path in r.paths)
         )
         key = tuple(r.id for r in applicable)
         chosen[key] = applicable
@@ -257,7 +197,9 @@ def _run_batch(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _Failure(EngineStatus.TIMEOUT, "no time left for semgrep-core")
-    argv = core_argv(binary, rules, targets, min(_FILE_TIMEOUT_S, remaining))
+    # The only limit is the budget of the whole engine. One per file would make the result
+    # depend on how busy the machine is.
+    argv = core_argv(binary, rules, targets, remaining)
     proc = run_process(argv, work, remaining)
     if proc.failure_status is not None:
         raise _Failure(proc.failure_status, f"semgrep-core: {proc.stderr_text[-400:]}")
@@ -270,23 +212,11 @@ def _run_batch(
     return output, proc
 
 
-def _note_unparsed(ctx: AnalysisContext, path: str) -> None:
-    ctx.add_note(
-        "SEMGREP_PARSE_ERROR",
-        "the file does not parse completely; security findings there may be missing",
-        metric="SVD",
-        path=path,
-    )
-
-
 def _check_errors(
-    ctx: AnalysisContext,
-    output: dict[str, Any],
-    proc: ProcResult,
-    batch: _Batch,
-    names: dict[str, str],
-) -> None:
-    """Parse errors become notes naming the file; anything else fails the engine."""
+    output: dict[str, Any], proc: ProcResult, batch: _Batch, names: dict[str, str]
+) -> set[str]:
+    """Paths of files that did not parse completely; anything else fails the engine."""
+    unparsed: set[str] = set()
     failures: list[tuple[EngineStatus, str]] = []
     for error in output["errors"]:
         kind = error.get("error_type")
@@ -294,8 +224,7 @@ def _check_errors(
         location = (error.get("location") or {}).get("path", "")
         path = names.get(location)
         if kind in _PARSE_ERRORS and path is not None:
-            if location.startswith("head/"):
-                _note_unparsed(ctx, path)
+            unparsed.add(path)
             continue
         status = EngineStatus.TIMEOUT if kind == "Timeout" else EngineStatus.CRASHED
         detail = f"{kind} {error.get('rule_id', '')} {path or location}: {error.get('message', '')}"
@@ -309,15 +238,55 @@ def _check_errors(
         raise _Failure(EngineStatus.CRASHED, f"semgrep-core exit {proc.returncode}")
     if missing := {name for name, _ in batch.targets} - set(output["paths"]["scanned"]):
         raise _Failure(EngineStatus.CRASHED, f"files were not scanned: {len(missing)}")
+    return unparsed
 
 
 # -- results -----------------------------------------------------------------
 
 
+def _places(node: Any) -> Iterable[tuple[tuple[int, int], tuple[int, int]]]:
+    """(byte offsets, lines) of every place inside a trace node of semgrep-core's JSON."""
+    if isinstance(node, dict):
+        if "start" in node and "end" in node:
+            start, end = node["start"], node["end"]
+            yield (start["offset"], end["offset"]), (start["line"], end["line"])
+            return
+        node = list(node.values())
+    if isinstance(node, list):
+        for item in node:
+            yield from _places(item)
+
+
+def _match(result: dict[str, Any], rules: dict[str, Rule], names: dict[str, str]) -> Match:
+    extra = result["extra"]
+    found = Match(
+        path=names[result["path"]],
+        rule=rules[result["check_id"].rsplit(":", 1)[-1]],
+        lines=(result["start"]["line"], result["end"]["line"]),
+        names={
+            name: (bound["start"]["offset"], bound["end"]["offset"])
+            for name, bound in extra.get("metavars", {}).items()
+        },
+    )
+    trace = extra.get("dataflow_trace") or {}
+    ends = [list(_places(trace.get(key))) for key in ("taint_source", "taint_sink")]
+    if not all(ends):
+        return found
+    source, sink = ends[0][0], ends[1][-1]
+    via = list(_places(trace.get("intermediate_vars", [])))
+    return replace(
+        found,
+        source=source[0],
+        via=tuple(span for span, _ in via),
+        sink=sink[0],
+        steps=tuple(lines for _, lines in (source, *via, sink)),
+    )
+
+
 class _Source:
     """Redacted source lines of one side of the change."""
 
-    def __init__(self, contents: dict[str, bytes]) -> None:
+    def __init__(self, contents: Mapping[str, bytes]) -> None:
         self._contents = contents
         self._lines: dict[str, list[str]] = {}
 
@@ -331,69 +300,88 @@ class _Source:
         return redact(text)[:_SNIPPET_CHARS]
 
 
-def _spans(node: Any) -> Iterable[tuple[int, int]]:
-    """Line ranges anywhere inside a trace node of semgrep-core's JSON."""
-    if isinstance(node, dict):
-        if "start" in node and "end" in node:
-            yield node["start"]["line"], node["end"]["line"]
-            return
-        node = list(node.values())
-    if isinstance(node, list):
-        for item in node:
-            yield from _spans(item)
-
-
-def _trace(raw: dict[str, Any] | None, path: str, source: _Source) -> tuple[Location, ...]:
-    """Source, intermediate variables and sink; empty unless both ends are known."""
-    if not raw:
-        return ()
-    ends = [list(_spans(raw.get(key))) for key in ("taint_source", "taint_sink")]
-    if not all(ends):
-        return ()
-    steps = [ends[0][0], *_spans(raw.get("intermediate_vars", [])), ends[1][-1]]
-    return tuple(Location(path, a, b, source.line(path, a)) for a, b in steps)
-
-
-def _issues(
-    output: dict[str, Any], rules: dict[str, Rule], names: dict[str, str], source: _Source
-) -> Iterable[tuple[str, SecurityIssue]]:
-    for result in output["results"]:
-        staged = result["path"]
-        path = names[staged]
-        rule = rules[result["check_id"].rsplit(":", 1)[-1]]
-        line, end_line = result["start"]["line"], result["end"]["line"]
-        trace = _trace(result["extra"].get("dataflow_trace"), path, source)
-        yield (
-            staged.partition("/")[0],
-            SecurityIssue(
-                engine="semgrep",
-                rule=rule.id,
-                cwe=rule.cwe,
-                level=rule.level,
-                confidence=rule.confidence,
-                proof="taint" if rule.proof == "taint" and trace else "pattern",
-                path=path,
-                line=line,
-                end_line=end_line,
-                message=rule.message,
-                remediation=rule.remediation,
-                snippet=source.line(path, line, mask_strings=rule.cwe == 798),
-                trace=trace,
-            ),
-        )
+def _issue(reviewed: Reviewed, source: _Source) -> SecurityIssue:
+    match, rule = reviewed.match, reviewed.match.rule
+    line, end_line = match.lines
+    level, confidence = rule.level, rule.confidence
+    if not reviewed.certain and confidence is Confidence.HIGH:
+        confidence = Confidence.MEDIUM
+    # Names of tables cannot be bound, and a migration runs once, for its author.
+    excused = not reviewed.certain or _MIGRATION.search(match.path) is not None
+    if rule.kind == "sql" and rule.proof == "pattern" and excused:
+        level = Level.MEDIUM
+    note = f" This needs a person to decide: {reviewed.note}." if reviewed.note else ""
+    return SecurityIssue(
+        engine="semgrep",
+        rule=rule.id,
+        cwe=rule.cwe,
+        level=level,
+        confidence=confidence,
+        proof="taint" if rule.proof == "taint" and match.steps else "pattern",
+        path=match.path,
+        line=line,
+        end_line=end_line,
+        message=rule.message + note,
+        remediation=rule.remediation,
+        snippet=source.line(match.path, line, mask_strings=rule.cwe == 798),
+        trace=tuple(Location(match.path, a, b, source.line(match.path, a)) for a, b in match.steps),
+    )
 
 
 def _order(issue: SecurityIssue) -> tuple[Any, ...]:
     steps = tuple((s.line, s.end_line) for s in issue.trace)
-    return (issue.path, issue.line, issue.end_line, issue.rule, len(steps), steps, issue.snippet)
+    certain = issue.confidence is Confidence.HIGH
+    place = (issue.path, issue.line, issue.end_line, issue.rule)
+    return (*place, not certain, len(steps), steps, issue.message)
 
 
 def _unique(issues: Iterable[SecurityIssue]) -> list[SecurityIssue]:
-    """One result per rule and sink, the shortest trace winning."""
+    """One result per rule and sink: the most certain one, then the shortest trace."""
     kept: dict[tuple[str, int, int, str], SecurityIssue] = {}
     for issue in sorted(issues, key=_order):
         kept.setdefault((issue.path, issue.line, issue.end_line, issue.rule), issue)
     return list(kept.values())
+
+
+# -- the engine --------------------------------------------------------------
+
+
+@dataclass
+class _Core:
+    """Runs rules over in-memory files."""
+
+    ctx: AnalysisContext
+    binary: Path
+    deadline: float
+    unparsed: set[str] = field(default_factory=set)
+    cut_short: set[str] = field(default_factory=set)
+
+    def run(self, contents: Mapping[str, bytes], rules: Sequence[Rule]) -> list[Match]:
+        with tempfile.TemporaryDirectory(prefix="caliper-semgrep-") as scratch:
+            work = Path(scratch).resolve()
+            names = stage(contents.get, sorted(contents), work)
+            batches = _batches(
+                (
+                    (name, path, str(self.ctx.language(path)), contents[path])
+                    for name, path in names.items()
+                ),
+                rules,
+            )
+            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+                outputs = list(
+                    pool.map(
+                        lambda item: _run_batch(self.binary, work, item[0], item[1], self.deadline),
+                        enumerate(batches),
+                    )
+                )
+        by_id = {r.id: r for r in rules}
+        found = []
+        for batch, (output, proc) in zip(batches, outputs, strict=True):
+            self.unparsed |= _check_errors(output, proc, batch, names)
+            stopped = _CUT_SHORT.findall(proc.stderr_text)
+            self.cut_short |= {names[name] for name in stopped if name in names}
+            found += [_match(result, by_id, names) for result in output["results"]]
+        return found
 
 
 class SemgrepEngine:
@@ -402,12 +390,12 @@ class SemgrepEngine:
     def __init__(self, rules_dir: Path | None = None) -> None:
         self._rules_dir = rules_dir
 
-    def run(self, ctx: AnalysisContext) -> EngineResult[SecurityData]:
+    def run(self, ctx: AnalysisContext) -> EngineResult[SemgrepData]:
         started = time.monotonic()
 
         def result(
-            status: EngineStatus, detail: str = "", data: SecurityData | None = None
-        ) -> EngineResult[SecurityData]:
+            status: EngineStatus, detail: str = "", data: SemgrepData | None = None
+        ) -> EngineResult[SemgrepData]:
             elapsed = int((time.monotonic() - started) * 1000)
             return EngineResult(self.name, version, status, detail[:500], elapsed, data)
 
@@ -425,9 +413,10 @@ class SemgrepEngine:
             return result(EngineStatus.SKIPPED, "no Python, TypeScript or JavaScript file to scan")
         return result(EngineStatus.OK, data=data)
 
-    def _analyse(self, ctx: AnalysisContext, started: float) -> SecurityData | None:
+    def _analyse(self, ctx: AnalysisContext, started: float) -> SemgrepData | None:
         tests = ctx.policy.includes_tests("SVD")
         limit = ctx.policy.limits.max_file_bytes
+        data = SemgrepData()
 
         def load(snapshot: Any, paths: Iterable[str]) -> dict[str, bytes]:
             contents = {}
@@ -435,12 +424,20 @@ class SemgrepEngine:
                 content = snapshot.read(path)
                 if content is None:
                     raise _Failure(EngineStatus.CRASHED, f"cannot read {path!r}")
-                if len(content) <= limit:
-                    contents[path] = content
-                else:
+                if len(content) > limit:
                     ctx.add_note(
                         "SEMGREP_SKIPPED_LARGE_FILE",
                         "not analysed: larger than limits.max_file_bytes",
+                        metric="SVD",
+                        path=path,
+                    )
+                elif not is_minified(content):
+                    contents[path] = content
+                elif snapshot is ctx.head:
+                    data.minified.append(path)
+                    ctx.add_note(
+                        "MINIFIED_FILE",
+                        "minified code was not analysed for security flaws",
                         metric="SVD",
                         path=path,
                     )
@@ -451,23 +448,36 @@ class SemgrepEngine:
             (p for p in ctx.analysed_files(tests=tests) if ctx.language(p) in LANGUAGES),
         )
         if not head:
-            return None
+            return data if data.minified else None
         binary = _core_binary(ctx.repo)
         if binary is None:
             raise _Failure(EngineStatus.MISSING, "semgrep-core not found")
         rules = load_rules(self._rules_dir)
         deadline = started + ctx.policy.engine(self.name).timeout_s
-        data = SecurityData(files=sorted(head))
-        # The core only parses files some rule could match, so check all of them here.
-        for path in data.files:
-            module = ctx.head_module(path)
-            if module is not None and module.has_syntax_error:
-                _note_unparsed(ctx, path)
-        data.issues = self._scan(ctx, binary, rules, "head", head, deadline)
+        data.files = sorted(head)
+        data.issues, core = self._scan(ctx, binary, rules, head, deadline)
+        data.unparsed = sorted(core.unparsed)
+        # The core only parses files that some rule could match, so check all of them here.
+        broken = {p for p in data.files if (m := ctx.head_module(p)) and m.has_syntax_error}
+        for path in sorted(broken | core.unparsed):
+            ctx.add_note(
+                "SEMGREP_PARSE_ERROR",
+                "the file does not parse completely; security findings there may be missing",
+                metric="SVD",
+                path=path,
+            )
+        for path in sorted(core.cut_short):
+            ctx.add_note(
+                "SEMGREP_PARTIAL_DATAFLOW",
+                "a function is too complex to follow completely; security flows there may be missing",
+                metric="SVD",
+                path=path,
+            )
         if ctx.mode is Scope.PR_DIFF and ctx.base is not None:
             data.baseline = []
+            untouched = [p for p in data.unparsed if not ctx.changed_lines(p) and ctx.base_path(p)]
             # Without a result at head there is nothing a baseline could explain away.
-            if data.issues:
+            if data.issues or untouched:
                 before = sorted(
                     c.old_path or c.path
                     for c in ctx.changes.values()
@@ -476,8 +486,9 @@ class SemgrepEngine:
                 base = load(ctx.base, (p for p in before if ctx.language(p) in LANGUAGES))
                 # A counterpart at base is matched by rule, so other rules cannot matter.
                 fired = {issue.rule for issue in data.issues}
-                matching = [r for r in rules if r.id in fired]
-                data.baseline = self._scan(ctx, binary, matching, "base", base, deadline)
+                matching = [r for r in rules if untouched or r.id in fired]
+                data.baseline, earlier = self._scan(ctx, binary, matching, base, deadline)
+                data.long_unparsed = [p for p in untouched if ctx.base_path(p) in earlier.unparsed]
         return data
 
     def _scan(
@@ -485,35 +496,15 @@ class SemgrepEngine:
         ctx: AnalysisContext,
         binary: Path,
         rules: Sequence[Rule],
-        side: str,
         contents: dict[str, bytes],
         deadline: float,
-    ) -> list[SecurityIssue]:
+    ) -> tuple[list[SecurityIssue], _Core]:
+        core = _Core(ctx, binary, deadline)
         if not contents:
-            return []
-        with tempfile.TemporaryDirectory(prefix="caliper-semgrep-") as scratch:
-            work = Path(scratch).resolve()
-            prepared = {
-                p: normalise_modules(c) if ctx.language(p) in ECMA else c
-                for p, c in contents.items()
-            }
-            staged = stage(prepared.get, sorted(prepared), work / side)
-            names = {f"{side}/{name}": path for name, path in staged.items()}
-            batches = _batches(
-                ((name, str(ctx.language(path)), prepared[path]) for name, path in names.items()),
-                rules,
-            )
-            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-                outputs = list(
-                    pool.map(
-                        lambda item: _run_batch(binary, work, item[0], item[1], deadline),
-                        enumerate(batches),
-                    )
-                )
-        by_id = {r.id: r for r in rules}
+            return [], core
+        languages = {path: str(ctx.language(path)) for path in contents}
+        grammars = {p: grammar_for(p, _LANG[languages[p]]) for p in contents}
+        prepared = {path: respell(grammars[path], data) for path, data in contents.items()}
         source = _Source(contents)
-        issues = []
-        for batch, (output, proc) in zip(batches, outputs, strict=True):
-            _check_errors(ctx, output, proc, batch, names)
-            issues += (issue for _, issue in _issues(output, by_id, names, source))
-        return _unique(issues)
+        results = Review(prepared, grammars, core.run).results(rules)
+        return _unique(_issue(reviewed, source) for reviewed in results), core

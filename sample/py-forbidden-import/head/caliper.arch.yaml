@@ -1,0 +1,9 @@
+version: 1
+layers:
+  - name: infrastructure
+    paths: ["shop/db/**"]
+    may_import: [domain]
+  - name: domain
+    paths: ["shop/domain/**"]
+    may_import: []
+    severity: block

@@ -71,6 +71,9 @@ _RULES = (
     RuleSpec("AEI-002", "UNSCOPED_CHANGE", "AEI"),
     RuleSpec("ENG-001", "ENGINE_FAILURE", ""),
     RuleSpec("CFG-001", "GOVERNANCE_CHANGE", ""),
+    RuleSpec("CFG-002", "EXCLUDED_SOURCE", ""),
+    RuleSpec("CFG-003", "OBSCURED_SOURCE", ""),
+    RuleSpec("CFG-004", "UNREVIEWED_LINK", ""),
     RuleSpec("MCD-001", "NEW_CYCLE", "MCD"),
     RuleSpec("MCD-002", "EXISTING_CYCLE", "MCD"),
     RuleSpec("COC-001", "COMPLEX_FUNCTION", "CoC", ("max_cognitive",)),
@@ -263,6 +266,8 @@ class Policy(_Config):
     limits: Limits = Field(default_factory=Limits)
     exclude: tuple[Glob, ...] = ()
     extend_exclude: tuple[Glob, ...] = ()
+    governed_paths: tuple[Glob, ...] = ()
+    """Further files whose change raises CFG-001, besides the ones Caliper knows."""
     test_globs: tuple[Glob, ...] = ()
     """Extra test-file globs, added to the per-language ones."""
     include_tests: dict[str, bool]
@@ -367,6 +372,8 @@ class LanguageConfig(_Config):
     extensions: tuple[str, ...] = ()
     filenames: tuple[Glob, ...] = ()
     """Globs matched against the file name, for extensionless files."""
+    interpreters: tuple[str, ...] = ()
+    """Programs that run the language, for extensionless files with a ``#!`` line."""
     matrix: dict[str, Applicability]
     thresholds: LanguageThresholds
     test_globs: tuple[Glob, ...] = ()
@@ -388,6 +395,7 @@ class Languages(_Config):
     languages: dict[str, LanguageConfig]
     other_extensions: tuple[str, ...] = ()
     """Source extensions outside the matrix, reported as unsupported ``other``."""
+    other_interpreters: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _unique(self) -> Languages:
@@ -411,6 +419,13 @@ class Languages(_Config):
             if any(match_glob(name, pattern) for pattern in language.filenames):
                 return key
         return OTHER_LANGUAGE if suffix in self.other_extensions else None
+
+    def of_interpreter(self, name: str) -> str | None:
+        """Language key of the program named by a ``#!`` line, ``other`` or None."""
+        for key, language in self.languages.items():
+            if name in language.interpreters:
+                return key
+        return OTHER_LANGUAGE if name in self.other_interpreters else None
 
     def is_active(self, key: str | None) -> bool:
         language = self.languages.get(key or "")

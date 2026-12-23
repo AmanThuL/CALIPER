@@ -32,13 +32,13 @@ Every threshold and scoring coefficient in `docs/METRICS.md` is a Caliper heuris
 | [CASTLE](https://ssvlab.github.io/lucasccordeiro/papers/tase2025.pdf) (TASE 2025) | Published benchmark | 250 cases over 25 CWEs | Intended calibration corpus for SVD. Not yet run | - |
 | [CyberSecEval](https://arxiv.org/abs/2312.04724) (2023) | Published benchmark | Insecure code rates by CWE | CWE coverage reference | - |
 | [Asleep at the Keyboard?](https://arxiv.org/abs/2108.09293) (IEEE S&P 2022) | Published finding | About 40 % of Copilot programs in CWE scenarios were vulnerable | Treat generated code as untrusted | - |
-| [Reward Hacking Benchmark](https://arxiv.org/html/2605.02964v1) (2026) | Published benchmark | Agents tamper with tests; exploit rates up to 13.9 % | TIR and blocking confirmed oracle hacks | Definition of "confirmed", TIR penalties |
+| [Reward Hacking Benchmark](https://arxiv.org/html/2605.02964v1) (2026) | Published benchmark | Six kinds of exploit by agents; reinforcement learning raises their rate to up to 13.9 % | TIR and blocking confirmed oracle hacks | Definition of "confirmed", TIR penalties |
 | [AIDev](https://arxiv.org/abs/2602.09185) (2026) | Published dataset | 33,596 agent pull requests | Intended backtest corpus. Not yet run | - |
 | [Rejection of agentic fix PRs](https://arxiv.org/html/2606.13468v1) (2026) | Published finding | 46.41 % of bug-fix PRs rejected | Pre-commit self-audit over MCP | - |
 | [Claude Code pull requests](https://arxiv.org/abs/2509.14745) (2025) | Published finding | 567 agent pull requests studied | PRV scope diagnostics | 30 changed files, test ratio 0.1 |
 | [How AI coding agents communicate](https://arxiv.org/html/2602.17084v1) (2026) | Published finding | Description and Conventional Commit habits of five agents | PRV title check | - |
 | [GitClear AI code quality research](https://www.gitclear.com/press_mentions) (2024-2026) | Published finding (industry) | Rising churn and copy-paste | CHR (longitudinal only) and clone tracking | 3 % baseline, CHR slope, 60 duplicated lines |
-| [HyClone](https://www.alphaxiv.org/abs/2508.01357) (2025) | Published finding (Python) | Semantic clone detection by LLM screening and execution | The 1.25 weight for semantic clone lines | The optional stage is a syntax-tree similarity check (off by default), not HyClone's method |
+| [HyClone](https://www.alphaxiv.org/abs/2508.01357) (2025) | Published finding (Python) | Semantic clone detection by LLM screening and execution | The idea of a separate stage for semantic clones | The 1.25 weight for their lines. The optional stage is a syntax-tree similarity check (off by default), not HyClone's method |
 
 DEP, GM, FLOC and NCS follow classical coupling and size heuristics. TSI follows ordinary
 type-safety governance.

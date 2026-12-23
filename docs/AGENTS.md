@@ -22,9 +22,12 @@ and Codex is in the README. The tools may only access the root directory: the on
 
 - No tool accepts a policy, a contract, an approval or shadow mode: the agent cannot loosen the
   gate that judges it.
-- Responses are capped (40 findings, 60,000 characters). Identical inputs are answered from a
-  cache for 5 minutes; incomplete runs are not cached.
-- `metrics` narrows a run. The verdict then covers only those metrics.
+- Responses are capped (40 findings, 60,000 characters). Every call is a new run: an answer also
+  depends on installed libraries and registries, which change without an edit.
+- `metrics` narrows a run. The verdict then covers only those metrics, and its first line says so
+  (`PASS for CoC only`). Finish with a run without it.
+- To stay fast, this server names Python APIs that do not seem to exist but does not confirm them.
+  They are listed as open suspects and `PHR` gets no score. The gate in CI confirms them.
 - `caliper mcp --offline` disables live registry lookups.
 
 ## Instructions for the agent

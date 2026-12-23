@@ -56,6 +56,8 @@ class Alert(_Record):
 
 class ShadowRun(_Record):
     type: Literal["run"] = "run"
+    repo: ShortText = ""
+    """Repository name: pull request numbers repeat across repositories."""
     pr: PrId
     head: ShortText
     base: ShortText | None = None
@@ -70,6 +72,7 @@ class ShadowRun(_Record):
 
 class ShadowLabel(_Record):
     type: Literal["label"] = "label"
+    repo: ShortText = ""
     pr: PrId
     rule_id: RuleId
     label: Label
@@ -103,6 +106,7 @@ def default_shadow_path(repo: Path | str) -> Path:
 
 def run_record(report: Report, pr: str) -> ShadowRun:
     return ShadowRun(
+        repo=report.repo,
         pr=pr,
         head=report.head,
         base=report.base,
@@ -163,10 +167,15 @@ class ShadowLog:
         fingerprint: str | None = None,
         path: str | None = None,
         at: str | None = None,
+        repo: str = "",
     ) -> None:
-        """Record a reviewer judgement, dated now unless ``at`` (ISO 8601 UTC) is given."""
+        """Record a reviewer judgement, dated now unless ``at`` (ISO 8601 UTC) is given.
+
+        ``repo`` is the repository name that the runs of ``pr`` were recorded with.
+        """
         try:
             record = ShadowLabel(
+                repo=repo,
                 pr=pr,
                 rule_id=rule_id,
                 label=label,

@@ -22,6 +22,9 @@ from caliper.schema.v1_1 import (
     Verdict,
 )
 
+PARSE_ERROR = "PARSE_ERROR"
+"""Cause code of a file that no parser could read but a person can."""
+
 _BANDS = {Severity.BLOCK: Verdict.BLOCK, Severity.REVIEW: Verdict.REVIEW}
 _CAUSE_RULES = {"ENGINE_FAILURE": "ENG-001", "REGISTRY_UNAVAILABLE": "PHR-002"}
 
@@ -31,6 +34,8 @@ class Decision:
     verdict: Verdict
     enforcement: Enforcement
     triggers: list[Trigger]
+    waived: tuple[IncompleteCause, ...] = ()
+    """Causes that would fail closed and that the human approval answers for."""
 
 
 def finding_band(finding: Finding) -> Verdict:
@@ -111,6 +116,10 @@ def decide(
     ``verdict`` is the full precedence result. ``effective_verdict`` counts unenforced
     BLOCK rules as REVIEW. A fail-open INCOMPLETE does not fail the run by itself, but
     it never hides a REVIEW finding that was collected next to it.
+
+    ``approved`` answers for REVIEW findings and, if nothing else fails closed, for files
+    that could not be parsed: a person can read those. It never stands in for an engine
+    that did not run.
     """
     causes = list(incomplete)
     triggers = sorted(
@@ -123,13 +132,15 @@ def decide(
         if t.band is not Verdict.INCOMPLETE
     )
     effective = Verdict.highest([found, Verdict.INCOMPLETE] if causes else [found])
+    closed = tuple(c for c in causes if _fails_closed(c, policy))
+    waived = closed if approved and all(c.code == PARSE_ERROR for c in closed) else ()
     mode = EnforcementMode.SHADOW if shadow else policy.enforcement.mode
 
     if mode is EnforcementMode.SHADOW:
         exit_code = ExitCode.PASS
     elif effective is Verdict.BLOCK:
         exit_code = ExitCode.BLOCK
-    elif any(_fails_closed(c, policy) for c in causes):
+    elif closed and not waived:
         exit_code = ExitCode.INCOMPLETE
     elif found is Verdict.REVIEW and not approved:
         exit_code = ExitCode.REVIEW
@@ -143,4 +154,4 @@ def decide(
         approved=approved,
         unenforced_rules=[t.rule_id for t in triggers if not t.enforced],
     )
-    return Decision(verdict, enforcement, triggers)
+    return Decision(verdict, enforcement, triggers, waived)

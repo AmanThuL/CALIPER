@@ -1,8 +1,12 @@
-"""Keep the machine out of reports.
+"""Keep the machine and the secrets of the analysed code out of reports.
 
 A report names its repository, not where it is checked out, and carries no path of the
 user, of Caliper's installation or of its scratch directories: reports are shared, and the
 same change must give the same report on every machine.
+
+Any metric may quote a line that holds a secret, and a report outlives the force-push that
+removes the commit. Every output is made from the redacted report, so secrets are hidden
+here, once for all metrics and formats.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from caliper.engines.base import engine_home
+from caliper.engines.secrets import redact, redact_tokens
 from caliper.errors import CaliperError
 from caliper.ingest.gitio import GitRepo
 from caliper.schema.v1_1 import Report
@@ -64,7 +69,7 @@ def _spellings(path: Path | str) -> list[str]:
 
 
 def redactor(repo: Path, *, machine: bool = True) -> Callable[[str], str]:
-    """A text filter for paths below ``repo`` and Caliper's scratch directories.
+    """A text filter for paths below ``repo``, Caliper's scratch directories and secrets.
 
     With ``machine`` it also hides the engine directory and the home directory.
     """
@@ -86,7 +91,7 @@ def redactor(repo: Path, *, machine: bool = True) -> Callable[[str], str]:
     def apply(text: str) -> str:
         for pattern, replacement in rules:
             text = pattern.sub(replacement, text)
-        return text
+        return redact_tokens(text)
 
     return apply
 
@@ -97,22 +102,36 @@ def _walk(value: Any, clean: Callable[[str], str]) -> Any:
     if isinstance(value, list):
         return [_walk(item, clean) for item in value]
     if isinstance(value, dict):
-        return {key: _walk(item, clean) for key, item in value.items()}
+        return {clean(key): _walk(item, clean) for key, item in value.items()}
     return value
 
 
 def redact_report(report: Report, repo: Path) -> Report:
     everything, checkout = redactor(repo), redactor(repo, machine=False)
+
+    def quoting(item: dict[str, Any]) -> dict[str, Any]:
+        """A finding or trigger. It quotes source, so what surrounds a secret counts too."""
+        evidence = item.pop("evidence", None)
+        item = _walk(item, everything)
+        item["message"] = redact(item["message"])
+        if item.get("symbol"):
+            item["symbol"] = redact(item["symbol"])
+        if evidence is not None:
+            # A snippet is source text of the repository. Elsewhere only paths that Caliper
+            # itself could have put in are replaced.
+            item["evidence"] = {
+                key: _walk(value, redact if key == "snippet" else lambda t: redact(checkout(t)))
+                for key, value in evidence.items()
+            }
+        return item
+
     data = report.model_dump(mode="json")
-    evidence = [finding.pop("evidence", {}) for finding in data["findings"]]
+    quotes = [holder.pop("findings") for holder in (data, *data["metrics"].values())]
+    triggers = data.pop("triggers")
     data = _walk(data, everything)
-    for finding, original in zip(data["findings"], evidence, strict=True):
-        # A snippet is source text of the repository, quoted as it is. Elsewhere only
-        # what Caliper itself could have put in is replaced.
-        finding["evidence"] = {
-            key: item if key == "snippet" else _walk(item, checkout)
-            for key, item in original.items()
-        }
+    for holder, findings in zip((data, *data["metrics"].values()), quotes, strict=True):
+        holder["findings"] = [quoting(f) for f in findings]
+    data["triggers"] = [quoting(t) for t in triggers]
     config = data["config"]
     for key in ("policy_path", "contract_path"):
         # A file given from outside the repository is identified by its name.

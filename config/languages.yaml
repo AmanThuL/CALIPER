@@ -7,6 +7,8 @@
 # status: `active` languages are analysed. Files of `deferred` languages are counted and
 # reported as unsupported.
 #
+# A file without an extension takes its language from the interpreter its #! line names.
+#
 # Threshold limits are exclusive: a metric flags a value strictly greater than the limit.
 version: 1
 
@@ -15,7 +17,8 @@ languages:
     display: "Python"
     tier: 1
     status: active
-    extensions: [".py", ".pyi"]
+    extensions: [".py", ".pyi", ".pyw"]
+    interpreters: [python, pythonw, pypy, uv]
     matrix:
       {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
        CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
@@ -27,6 +30,7 @@ languages:
     tier: 1
     status: active
     extensions: [".ts", ".tsx", ".mts", ".cts"]
+    interpreters: [deno, bun, tsx, ts-node]
     matrix:
       {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
        CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
@@ -38,6 +42,7 @@ languages:
     tier: 1
     status: active
     extensions: [".js", ".jsx", ".mjs", ".cjs"]
+    interpreters: [node, nodejs]
     matrix:
       {CoC: O, SC: O, MCD: O, DEP: O, GM: O, AEI: O,
        CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
@@ -137,6 +142,7 @@ languages:
     tier: 3
     status: deferred
     extensions: [".sh", ".bash", ".zsh"]
+    interpreters: [sh, bash, zsh, dash, ksh]
     matrix:
       {CoC: "Δ", SC: O, MCD: "—", DEP: "—", GM: "—", AEI: "Δ",
        CHR: O, GCR: "Δ", SSD: O, PHR: "—", SVD: O, TIR: "—",
@@ -168,6 +174,8 @@ languages:
     test_globs: ["*.tftest.hcl"]
 
 # Source code outside the matrix, reported as unsupported language "other".
-other_extensions: [".clj", ".dart", ".erl", ".ex", ".exs", ".groovy", ".hs", ".jl", ".lua",
-                   ".m", ".ml", ".mm", ".nim", ".php", ".pl", ".ps1", ".r", ".rb", ".scala",
-                   ".sol", ".svelte", ".swift", ".vue", ".zig"]
+other_extensions: [".clj", ".dart", ".erl", ".ex", ".exs", ".groovy", ".hs", ".ipynb", ".jl",
+                   ".lua", ".m", ".ml", ".mm", ".nim", ".php", ".pl", ".ps1", ".pxd", ".pyx",
+                   ".r", ".rb", ".scala", ".sol", ".svelte", ".swift", ".vue", ".zig"]
+other_interpreters: [awk, gawk, groovy, julia, lua, osascript, perl, php, pwsh, rscript, ruby,
+                     tclsh, wish]

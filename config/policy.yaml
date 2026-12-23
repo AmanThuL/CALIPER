@@ -33,7 +33,10 @@ rules:
   AEI-002: {band: warning}           # file modified outside the declared task scope
   # Pipeline
   ENG-001: {band: INCOMPLETE}        # required engine missing, crashed or timed out
-  CFG-001: {band: REVIEW}            # change edits Caliper policy or contract
+  CFG-001: {band: REVIEW}            # change edits what governs this gate
+  CFG-002: {band: REVIEW}            # changed source file only the built-in list excludes
+  CFG-003: {band: REVIEW}            # changed source that does not read as it executes
+  CFG-004: {band: REVIEW}            # link or submodule to code that was not analysed
   # Structure
   MCD-001: {band: REVIEW}            # net new import cycle
   MCD-002: {band: info}              # existing cycle
@@ -59,7 +62,9 @@ rules:
   PRV-003: {band: info}              # little test code relative to production code
 
 # required: a failure makes the run INCOMPLETE. criticality: `security` causes fail
-# closed, `advisory` causes fail open (see enforcement).
+# closed, `advisory` causes fail open (see enforcement). An engine that a BLOCK rule
+# depends on is always treated as `security`: import_graph becomes so when the contract
+# has a rule with `severity: block`.
 engines:
   ruff: {required: true, criticality: advisory, timeout_s: 60}
   pyright: {required: true, criticality: advisory, timeout_s: 120}
@@ -157,7 +162,9 @@ advisory_weights:
 limits:
   max_file_bytes: 2000000     # larger source files are reported as skipped
 
-# Never analysed. Use extend_exclude in a repository policy to add to this list.
+# Never analysed. Use extend_exclude in a repository policy to add to this list. A changed
+# source file that only this list excludes raises CFG-002; repeat its pattern in
+# extend_exclude to say that the exclusion is intended.
 exclude:
   - "**/.git/**"
   - "**/.venv/**"
@@ -173,6 +180,9 @@ exclude:
   - "*_pb2_grpc.py"
   - "*.generated.*"
 extend_exclude: []
+# Globs of further files that govern this gate (a reusable workflow, a wrapper script).
+# Policy, contract, CODEOWNERS and workflows that call Caliper are always included.
+governed_paths: []
 test_globs: []                # added to the per-language globs in languages.yaml
 
 # Whether test files are part of each metric's input.

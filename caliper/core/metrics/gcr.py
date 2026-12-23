@@ -13,11 +13,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from caliper.core import scoring
-from caliper.engines.reachability import ReachabilityReport
+from caliper.engines.reachability import ReachabilityReport, touch_test
 from caliper.engines.staging import ECMA, source_files
 from caliper.engines.vulture import DeadRange, VultureReport
 from caliper.graph.ir import ModuleIR
 from caliper.graph.reachability import DeadSpan, dead_lines
+from caliper.graph.syntax import meets
 from caliper.schema.v1_1 import (
     Confidence,
     Finding,
@@ -94,8 +95,20 @@ def _new_dead_lines(
     return new
 
 
-def _overlaps(lines: set[int], start: int, end: int) -> bool:
-    return any(start <= n <= end for n in lines)
+def _covered(ranges: list[DeadRange], spans: dict[str, list[DeadSpan]]) -> set[DeadRange]:
+    """Ranges that lie inside a provable span."""
+    inside = set()
+    for path, items in _by_path(ranges).items():
+        around = sorted(
+            ((s.start_line, s.end_line) for s in spans.get(path, ()) if s.provable), reverse=True
+        )
+        furthest = 0
+        for item in sorted(items, key=lambda r: r.start_line):
+            while around and around[-1][0] <= item.start_line:
+                furthest = max(furthest, around.pop()[1])
+            if item.end_line <= furthest:
+                inside.add(item)
+    return inside
 
 
 def _span_finding(ctx: AnalysisContext, span: DeadSpan) -> Finding:
@@ -119,10 +132,9 @@ def _gate_finding(
     ctx: AnalysisContext, new: dict[str, set[int]], spans: Iterable[DeadSpan], threshold: int
 ) -> Finding:
     total = sum(map(len, new.values()))
+    ordered = {path: sorted(lines) for path, lines in new.items()}
     involved = [
-        s
-        for s in spans
-        if s.provable and _overlaps(new.get(s.path, set()), s.start_line, s.end_line)
+        s for s in spans if s.provable and meets(ordered.get(s.path, ()), s.start_line, s.end_line)
     ]
     path = max(sorted(new), key=lambda p: len(new[p]))
     start, end = min(new[path]), max(new[path])
@@ -201,16 +213,11 @@ class GcrMetric:
         modules = {p: m for p in paths if (m := ctx.head_module(p)) is not None}
         ranges = [r for r in vulture.spans if r.path in modules]
         spans = [_as_comment(s) for s in reach.spans if s.path in modules]
+        covered = _covered(ranges, _by_path(spans))
         spans += [
             DeadSpan(r.path, r.start_line, r.end_line, "unreachable_code", "", True, r.reason)
             for r in ranges
-            if not any(
-                s.provable
-                and s.path == r.path
-                and s.start_line <= r.start_line
-                and r.end_line <= s.end_line
-                for s in spans
-            )
+            if r not in covered
         ]
         spans_in, ranges_in = _by_path(spans), _by_path(ranges)
         dead = {p: _dead(m, spans_in.get(p, []), ranges_in.get(p, [])) for p, m in modules.items()}
@@ -240,13 +247,15 @@ class GcrMetric:
             if gated:
                 findings.append(_gate_finding(ctx, new, spans, threshold))
             # Introduced by the change, and not already reported by the gate rule.
+            ordered = {path: sorted(lines) for path, lines in new.items()}
+            touched = touch_test(ctx)
             listed = [
                 s
                 for s in spans
                 if (
-                    not gated and _overlaps(new.get(s.path, set()), s.start_line, s.end_line)
+                    not gated and meets(ordered.get(s.path, ()), s.start_line, s.end_line)
                     if s.provable
-                    else ctx.touches(s.path, s.start_line, s.end_line)
+                    else touched(s)
                 )
             ]
         listed = sorted(listed, key=lambda s: (not s.provable, s.path, s.start_line, s.kind))

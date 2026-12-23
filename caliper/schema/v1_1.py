@@ -291,7 +291,8 @@ class IncompleteCause(_Model):
 
     engine: str
     code: str
-    """``ENGINE_FAILURE`` (ENG-001) or ``REGISTRY_UNAVAILABLE`` (PHR-002)."""
+    """``ENGINE_FAILURE`` (ENG-001), ``REGISTRY_UNAVAILABLE`` (PHR-002) or ``PARSE_ERROR``:
+    a file could not be parsed, which a human approval can answer for."""
     criticality: Criticality
     detail: str = ""
 
@@ -413,6 +414,8 @@ class Coverage(_Model):
     unsupported_files: int = 0
     skipped_files: list[str] = Field(default_factory=list)
     """Supported files that were too large to parse, or failed to parse."""
+    links: int = 0
+    """Symbolic links and submodules in scope. They are never followed."""
     sloc: int = 0
     languages: dict[str, int] = Field(default_factory=dict)
     """Analysed file count per active language."""

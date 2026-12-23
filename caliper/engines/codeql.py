@@ -5,7 +5,8 @@ for the analysed head, typically by an earlier CI step. Without it the binary ru
 when the policy makes ``codeql`` required. Otherwise the engine is skipped.
 
 CodeQL results have no base-side run here, so in a pull request they are filtered to
-changed lines only. Suppressions recorded in the SARIF are ignored.
+changed lines only. Suppressions recorded in the SARIF are ignored. Results in files that
+the policy excludes are dropped and counted in a note, as such files are for every engine.
 """
 
 from __future__ import annotations
@@ -37,6 +38,9 @@ SARIF_ENV = "CALIPER_CODEQL_SARIF"
 _MAX_SARIF_BYTES = 50_000_000
 _CWE_TAG = re.compile(r"external/cwe/cwe-0*(\d+)$")
 _TOP_CWES = (89, 78, 94, 22, 918, 79, 502)
+# Classes whose precision was measured to be high enough to block, see docs/METRICS.md. A
+# result of another class asks for review however precise its query claims to be.
+_BLOCKING_CWES = frozenset({77, 78, 89, 94, 95, 96, 502, 564, 1336})
 _SUITES = {
     "python": "codeql/python-queries:codeql-suites/python-security-extended.qls",
     "javascript": "codeql/javascript-queries:codeql-suites/javascript-security-extended.qls",
@@ -86,6 +90,8 @@ class _Reader:
         self.ctx = ctx
         self.files = frozenset(ctx.head.files())
         self.renames = renames
+        self.excluded: dict[str, int] = {}
+        """Results per file that is not to be analysed."""
         self._lines: dict[str, list[str]] = {}
 
     def location(self, node: dict[str, Any]) -> Location | None:
@@ -136,12 +142,18 @@ def _results(run: dict[str, Any], reader: _Reader) -> Iterator[SecurityIssue]:
                 metric="SVD",
             )
             continue
+        if reader.ctx.is_excluded(sink.path):
+            reader.excluded[sink.path] = reader.excluded.get(sink.path, 0) + 1
+            continue
         trace: tuple[Location, ...] = ()
         flows = result.get("codeFlows") or []
         if flows:
             steps = flows[0]["threadFlows"][0]["locations"]
             found = (reader.location(s.get("location") or {}) for s in steps)
             trace = tuple(s for s in found if s is not None)
+        confidence = _PRECISION.get(properties.get("precision", ""), Confidence.MEDIUM)
+        if confidence is Confidence.HIGH and cwe not in _BLOCKING_CWES:
+            confidence = Confidence.MEDIUM
         message = (result.get("message") or {}).get("text", rule_id)
         summary = (rule.get("shortDescription") or {}).get("text", rule_id)
         yield SecurityIssue(
@@ -149,7 +161,7 @@ def _results(run: dict[str, Any], reader: _Reader) -> Iterator[SecurityIssue]:
             rule=rule_id,
             cwe=cwe,
             level=_level(float(score)),
-            confidence=_PRECISION.get(properties.get("precision", ""), Confidence.MEDIUM),
+            confidence=confidence,
             proof="taint" if len(trace) >= 2 else "pattern",
             path=sink.path,
             line=sink.line,
@@ -180,6 +192,13 @@ def parse_sarif(
                 if revision and ctx.head.label != WORKTREE_LABEL and revision != ctx.head.label:
                     raise _Unusable(f"SARIF is for revision {revision[:12]}, not the head")
             issues += _results(run, reader)
+        for path, count in sorted(reader.excluded.items()):
+            ctx.add_note(
+                "CODEQL_EXCLUDED_RESULT",
+                f"{count} CodeQL result(s) in an excluded file were ignored",
+                metric="SVD",
+                path=path,
+            )
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise _Unusable(f"unreadable SARIF: {type(exc).__name__}: {exc}") from exc
     return sorted(issues, key=lambda i: (i.path, i.line, i.rule, i.snippet))

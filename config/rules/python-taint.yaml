@@ -1,12 +1,18 @@
-# Caliper's own Python taint rules (critical and high classes).
+# Caliper's own Python taint rules.
 #
 # A match is a source-to-sink dataflow inside one function. Calls to unknown functions do
 # not carry taint (`taint_assume_safe_functions`): any of them may validate or escape its
 # argument, and a false BLOCK costs more than a missed flow. Calls that are known to keep
 # attacker control are listed as propagators.
+#
+# There are deliberately no guards here. Whether a check such as `if x not in ALLOWED:` is
+# enforced, whether SQL text is involved and who controls the host of a URL is decided from
+# the syntax tree in caliper/engines/taint, by the rule's `kind`.
+#
+# Confidence decides the band: `high` blocks, `medium` asks for review. Path traversal, SSRF
+# and XSS stay at medium until measured precision supports more; see docs/METRICS.md.
 rules:
   - id: py.sql-injection
-    mode: taint
     languages: [python]
     severity: ERROR
     message: Request data is concatenated into an SQL statement.
@@ -15,6 +21,7 @@ rules:
       severity: critical
       confidence: high
       proof: taint
+      kind: sql
       remediation: >-
         Pass values as bound parameters, e.g. cursor.execute("... WHERE id = %s", (value,)).
         Identifiers that cannot be bound must come from an allowlist.
@@ -23,206 +30,197 @@ rules:
       taint_assume_safe_booleans: true
       taint_assume_safe_numbers: true
       taint_assume_safe_indexes: true
-    pattern-sources: &remote
-      # Flask
-      - patterns:
-          - pattern: flask.request.$ATTR
-          - metavariable-regex:
-              metavariable: $ATTR
-              regex: ^(args|form|values|json|data|cookies|headers|files|view_args|query_string|stream)$
-      - pattern: flask.request.get_json(...)
-      - pattern: flask.request.get_data(...)
-      # Django, Starlette, FastAPI, aiohttp: an object called `request`
-      - patterns:
-          - pattern-either:
-              - pattern: $REQ.GET
-              - pattern: $REQ.POST
-              - pattern: $REQ.COOKIES
-              - pattern: $REQ.FILES
-              - pattern: $REQ.body
-              - pattern: $REQ.headers
-              - pattern: $REQ.query_params
-              - pattern: $REQ.path_params
-              - pattern: $REQ.match_info
-              - pattern: $REQ.json()
-              - pattern: $REQ.form()
-          - metavariable-regex:
-              metavariable: $REQ
-              regex: ^(self\.)?request$
-      # Tornado
-      - pattern: self.get_argument(...)
-      - pattern: self.get_query_argument(...)
-      - pattern: self.get_body_argument(...)
-      # AWS Lambda proxy events
-      - patterns:
-          - pattern-either:
-              - pattern: $EVENT["queryStringParameters"]
-              - pattern: $EVENT["pathParameters"]
-              - pattern: $EVENT.get("queryStringParameters", ...)
-              - pattern: $EVENT.get("pathParameters", ...)
-          - metavariable-regex: {metavariable: $EVENT, regex: ^event$}
-      # Path and query parameters of Flask / FastAPI route handlers that are strings.
-      # Injected dependencies and typed (int, UUID, ...) parameters are not sources.
-      - patterns:
-          - pattern-either:
-              - pattern-inside: |
-                  @$APP.$ROUTE($PATH, ...)
-                  def $F(...):
-                      ...
-              - pattern-inside: |
-                  @$APP.$ROUTE($PATH, ...)
-                  async def $F(...):
-                      ...
-          - metavariable-regex: {metavariable: $ROUTE, regex: ^(route|get|post|put|delete|patch)$}
-          # Converters that admit only numbers, UUIDs or a fixed set of words.
-          - metavariable-regex: {metavariable: $PATH, regex: '^(?!.*<(int|float|uuid|any)[:(])'}
-          - pattern-not-inside: |
-              @$APP2.$ROUTE2("=~/<any\(/", ...)
-              def $F(...):
-                  ...
-          - pattern-either:
-              - pattern: |
-                  def $F(..., $P: str, ...):
-                      ...
-              - pattern: |
-                  def $F(..., $P: str = $D, ...):
-                      ...
-              - pattern: |
-                  def $F(..., $P: Optional[str], ...):
-                      ...
-              - pattern: |
-                  def $F(..., $P: Optional[str] = $D, ...):
-                      ...
-              - pattern: |
-                  def $F(..., $P: str | None, ...):
-                      ...
-              - pattern: |
-                  def $F(..., $P: str | None = $D, ...):
-                      ...
-              - patterns:
-                  - pattern: |
-                      def $F(..., $P, ...):
-                          ...
-                  - pattern-not: |
-                      def $F(..., $P: $T, ...):
-                          ...
-                  - pattern-not: |
-                      def $F(..., $P: $T = $D, ...):
-                          ...
-                  - pattern-not: |
-                      def $F(..., $P=Depends(...), ...):
-                          ...
-                  - pattern-not: |
-                      def $F(..., $P=fastapi.Depends(...), ...):
-                          ...
-          - focus-metavariable: $P
-      # String fields of a request body model declared in the same file
-      - patterns:
-          - pattern-inside: |
-              class $MODEL(pydantic.BaseModel):
-                  ...
-                  $FIELD: str
-                  ...
-              ...
-          - pattern-inside: |
-              @$APP.$ROUTE(...)
-              def $F(..., $P: $MODEL, ...):
-                  ...
-          - pattern: $P.$FIELD
-    pattern-sanitizers: &guards
-      # A value that was put to a membership, format or validator test counts as validated
-      # from there on. Presence tests (`if not x`) do not count.
-      - by-side-effect: true
-        patterns:
-          - pattern-either: &checks
-              - pattern: $X not in $A
-              - pattern: $X in $A
-              - pattern: '"..." in $X'
-              - pattern: $X.isalnum()
-              - pattern: $X.isalpha()
-              - pattern: $X.isdigit()
-              - pattern: $X.isnumeric()
-              - pattern: $X.isidentifier()
-              - pattern: $X.startswith($PREFIX)
-              - pattern: $X.is_relative_to($BASE)
-              - pattern: $X.relative_to($BASE)
-              - pattern: re.fullmatch($RE, $X, ...)
-              - pattern: re.match($RE, $X, ...)
-              - pattern: $RE.fullmatch($X)
-              - pattern: $RE.match($X)
-              - patterns:
-                  - pattern: $CHECK($X, ...)
-                  - metavariable-regex:
-                      metavariable: $CHECK
-                      regex: (?i)^([\w.$]*\.)?_{0,2}(is_?(valid|safe|allowed|permitted|trusted)\w*|validate\w*|verify\w*|check_?(?!_?output|_?call)\w*|(ensure|assert)_?(safe|valid|allowed)\w*|\w+_?is_?(valid|safe|allowed)|url_has_allowed_host_and_scheme)$
-          - focus-metavariable: $X
-      - pattern: '$X if $X in $A else $B'
-    pattern-propagators: &flow
-      - patterns:
-          - pattern: $TO
-          - pattern-either:
-              - pattern: $X.$METHOD(...)
-              - pattern: str($X, ...)
-              - pattern: bytes($X, ...)
-              - pattern: repr($X)
-              - pattern: $SEP.join($X)
-              - pattern: $TEMPLATE.format(..., $X, ...)
-              - pattern: $TEMPLATE.format(..., $KEY=$X, ...)
-              - pattern: list($X)
-              - pattern: tuple($X)
-              - pattern: dict($X)
-              - pattern: sorted($X, ...)
-              - pattern: next($X, ...)
-              - pattern: json.loads($X, ...)
-              - pattern: json.dumps($X, ...)
-              - pattern: base64.b64decode($X, ...)
-              - pattern: base64.urlsafe_b64decode($X, ...)
-              - pattern: bytes.fromhex($X)
-              - pattern: zlib.decompress($X, ...)
-              - pattern: io.BytesIO($X)
-              - pattern: io.StringIO($X)
-              - pattern: urllib.parse.unquote($X, ...)
-              - pattern: urllib.parse.unquote_plus($X, ...)
-              - pattern: urllib.parse.urljoin($B, $X)
-              - pattern: urllib.parse.urljoin($X, $B)
-              - pattern: os.path.join(..., $X, ...)
-              - pattern: os.path.abspath($X)
-              - pattern: os.path.realpath($X)
-              - pattern: os.path.normpath($X)
-              - pattern: os.path.expanduser($X)
-              - pattern: pathlib.Path(..., $X, ...)
-          # The captured expression must be the preserving call itself, not one that
-          # merely contains a method call.
-          - metavariable-regex:
-              metavariable: $TO
-              regex: '(?s)(?:^(?:str|bytes|bytearray|repr|format|list|tuple|dict|sorted|reversed|next|(?:os\.path\.)?(?:join|abspath|realpath|normpath|expanduser)|(?:pathlib\.)?(?:Pure)?Path|(?:json\.)?(?:loads|dumps)|(?:base64\.)?(?:urlsafe_)?b64decode|bytes\.fromhex|(?:zlib\.)?decompress|(?:io\.)?(?:BytesIO|StringIO)|(?:urllib\.parse\.)?(?:unquote|unquote_plus|urljoin))\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)$|^.*\.\s*(?:strip|lstrip|rstrip|lower|upper|casefold|title|capitalize|split|rsplit|splitlines|partition|rpartition|replace|removeprefix|removesuffix|decode|encode|join|format|format_map|translate|zfill|get|getlist|pop|copy|items|values|keys|read|readline|readlines|getvalue|resolve|with_suffix|with_name|joinpath|absolute|expanduser|as_posix)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)$)'
-        from: $X
-        to: $TO
-      - {pattern: $L.append($X), from: $X, to: $L, by-side-effect: true}
-      - {pattern: $L.extend($X), from: $X, to: $L, by-side-effect: true}
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: $CUR.execute($Q, ...)
-              - pattern: $CUR.executemany($Q, ...)
-              - pattern: $CUR.executescript($Q)
-          - metavariable-regex:
-              metavariable: $CUR
-              regex: (?i)^(c|.*(cur|conn|db|database|session|engine|sql|pool|trans|tx).*)$
-          - focus-metavariable: $Q
-      - patterns:
-          - pattern-either:
-              - pattern: sqlalchemy.text($Q)
-              - pattern: sqlalchemy.sql.text($Q)
-              - pattern: $MODEL.objects.raw($Q, ...)
-              - pattern: $QS.extra(..., where=$Q, ...)
-              - pattern: django.db.models.expressions.RawSQL($Q, ...)
-              - pattern: pandas.read_sql($Q, ...)
-              - pattern: pandas.read_sql_query($Q, ...)
-          - focus-metavariable: $Q
+    taint:
+      sources: &remote
+        # Flask, Quart, Sanic, Django, Django REST framework, Starlette, FastAPI, aiohttp
+        - any:
+            - flask.request.$ATTR
+            - pattern: $REQ.$ATTR
+              where: &request
+                - {metavariable: $REQ, regex: '^(self\.)?request$'}
+          where:
+            - metavariable: $ATTR
+              regex: ^(args|form|values|json|data|cookies|headers|files|view_args|query_string|stream|GET|POST|COOKIES|FILES|body|query_params|path_params|match_info)$
+        - any:
+            - flask.request.get_json(...)
+            - flask.request.get_data(...)
+            - pattern: $REQ.$READ(...)
+              where:
+                - {metavariable: $REQ, regex: '^(self\.)?request$'}
+                - {metavariable: $READ, regex: '^(json|form|body|text|post|read|get_json|get_data)$'}
+        - any:
+            - $WS.receive_text()
+            - $WS.receive_json()
+            - $WS.receive_bytes()
+        # Tornado
+        - any:
+            - self.get_argument(...)
+            - self.get_query_argument(...)
+            - self.get_body_argument(...)
+        # AWS Lambda proxy events
+        - any:
+            - $EVENT["queryStringParameters"]
+            - $EVENT["pathParameters"]
+            - $EVENT.get("queryStringParameters", ...)
+            - $EVENT.get("pathParameters", ...)
+            - all:
+                - inside: "def $H($EVENT, $CONTEXT, ...): ..."
+                - any:
+                    - $EVENT["body"]
+                    - $EVENT.get("body", ...)
+          where:
+            - {metavariable: $EVENT, regex: ^event$}
+        # String parameters of route handlers. The adapter drops those whose converter admits
+        # only numbers or a fixed set of words, and decorators that are not routes.
+        - all:
+            - any: &handler
+                - inside: |
+                    @$APP.$ROUTE(...)
+                    def $F(...):
+                        ...
+                - inside: |
+                    @$APP.$ROUTE(...)
+                    async def $F(...):
+                        ...
+            - any:
+                - pattern: |
+                    def $F(..., $P: $T, ...):
+                        ...
+                  where: &text-type
+                    - metavariable: $T
+                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?[Ll]ist\[str\]|(typing\.)?Annotated\[\s*(str|Optional\[str\]|List\[str\])\b(?!.*\b(Depends|Security)\b).*\])$
+                - pattern: |
+                    def $F(..., $P: $T = $D, ...):
+                        ...
+                  where:
+                    - metavariable: $T
+                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?[Ll]ist\[str\]|(typing\.)?Annotated\[\s*(str|Optional\[str\]|List\[str\])\b(?!.*\b(Depends|Security)\b).*\])$
+                    - metavariable: $D
+                      regex: ^(?!(\w+\.)?(Depends|Security)\()
+                - all:
+                    - pattern: |
+                        def $F(..., $P, ...):
+                            ...
+                    - not: |
+                        def $F(..., $P: $T, ...):
+                            ...
+                    - not: |
+                        def $F(..., $P: $T = $D, ...):
+                            ...
+                    - not: |
+                        def $F(..., $P=Depends(...), ...):
+                            ...
+                    - not: |
+                        def $F(..., $P=fastapi.Depends(...), ...):
+                            ...
+          where:
+            - &route {metavariable: $ROUTE, regex: ^(route|get|post|put|delete|patch|websocket|api_route)$}
+            - focus: $P
+        # Fields of a request body model. The adapter looks up the type of the field.
+        - all:
+            - any: *handler
+            - inside: |
+                def $F(..., $BODY: $MODEL, ...):
+                    ...
+            - $BODY.$FIELD
+          where:
+            - *route
+            - {metavariable: $MODEL, regex: '^(?!(Request|WebSocket|Response|UploadFile)$)[A-Z]\w*$'}
+        # The name of an uploaded file
+        - all:
+            - any: *handler
+            - inside: |
+                def $F(..., $UPLOAD: $FILE, ...):
+                    ...
+            - $UPLOAD.filename
+          where:
+            - *route
+            - {metavariable: $FILE, regex: '\bUploadFile\b'}
+      propagators: &flow
+        - any:
+            - pattern: $X.$METHOD(...)
+              where:
+                - metavariable: $METHOD
+                  regex: ^(strip|lstrip|rstrip|lower|upper|casefold|title|capitalize|split|rsplit|splitlines|partition|rpartition|replace|removeprefix|removesuffix|decode|encode|join|format|format_map|translate|zfill|get|getlist|getall|to_dict|urlencode|pop|copy|items|values|keys|dict|model_dump|read|readline|readlines|getvalue|resolve|with_suffix|with_name|joinpath|absolute|expanduser|as_posix)$
+            - str($X, ...)
+            - bytes($X, ...)
+            - bytearray($X, ...)
+            - repr($X)
+            - $SEP.join($X)
+            - $TEMPLATE.format(..., $X, ...)
+            - $TEMPLATE.format(..., $KEY=$X, ...)
+            - $TEMPLATE.format_map($X)
+            - $BASE.joinpath(..., $X, ...)
+            - $BASE.with_name($X)
+            - list($X)
+            - tuple($X)
+            - dict($X)
+            - sorted($X, ...)
+            - reversed($X)
+            - next($X, ...)
+            - json.loads($X, ...)
+            - json.dumps($X, ...)
+            - base64.b64decode($X, ...)
+            - base64.urlsafe_b64decode($X, ...)
+            - bytes.fromhex($X)
+            - zlib.decompress($X, ...)
+            - io.BytesIO($X)
+            - io.StringIO($X)
+            - urllib.parse.unquote($X, ...)
+            - urllib.parse.unquote_plus($X, ...)
+            - urllib.parse.urljoin($B, $X)
+            - urllib.parse.urljoin($X, $B)
+            - os.path.join(..., $X, ...)
+            - os.path.abspath($X)
+            - os.path.realpath($X)
+            - os.path.normpath($X)
+            - os.path.expanduser($X)
+            - pathlib.Path(..., $X, ...)
+          as: $TO
+          from: $X
+          to: $TO
+        # The engine loses the item of a comprehension in these forms.
+        - any:
+            - '[f"...{$ITEM}..." for $ITEM in $X]'
+            - '(f"...{$ITEM}..." for $ITEM in $X)'
+            - '$SEP.join(f"...{$ITEM}..." for $ITEM in $X)'
+            - '[$ITEM.strip() for $ITEM in $X]'
+            - '$SEP.join($ITEM.strip() for $ITEM in $X)'
+          as: $TO
+          from: $X
+          to: $TO
+        - {pattern: $L.append($X), from: $X, to: $L, by-side-effect: true}
+        - {pattern: $L.extend($X), from: $X, to: $L, by-side-effect: true}
+      sanitizers: &harmless
+        # The value is replaced, or can only be one from the collection.
+        - $X if $X in $A else $B
+        - $B if $X not in $A else $X
+        - '[$X for $X in $L if $X in $A]'
+        - $X - $Y
+        - $X // $Y
+        - $X ** $Y
+        # Quotes every item
+        - shlex.join(...)
+      sinks: &sql
+        - any:
+            - $DB.$M($Q, ...)
+            - $DB.$M(query=$Q, ...)
+          where:
+            - metavariable: $M
+              regex: ^(execute|executemany|executescript|fetch|fetchrow|fetchval|fetch_all|fetch_one|fetch_val|iterate)$
+            - focus: $Q
+        - any:
+            - sqlalchemy.text($Q)
+            - sqlalchemy.sql.text($Q)
+            - $ENTITY.objects.raw($Q, ...)
+            - $QS.extra(..., where=$Q, ...)
+            - django.db.models.expressions.RawSQL($Q, ...)
+            - pandas.read_sql($Q, ...)
+            - pandas.read_sql_query($Q, ...)
+          where:
+            - focus: $Q
 
   - id: py.command-injection
-    mode: taint
     languages: [python]
     severity: ERROR
     message: Request data reaches a shell command.
@@ -231,30 +229,31 @@ rules:
       severity: critical
       confidence: high
       proof: taint
+      kind: shell
       remediation: >-
         Call subprocess with an argument list and without shell=True. Where a shell is
         unavoidable, quote every value with shlex.quote or restrict it to an allowlist.
     options: *options
-    pattern-sources: *remote
-    pattern-sanitizers: *guards
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: os.system($C)
-              - pattern: os.popen($C, ...)
-              - pattern: subprocess.getoutput($C, ...)
-              - pattern: subprocess.getstatusoutput($C, ...)
-              - pattern: subprocess.$F($C, ..., shell=True, ...)
-              - pattern: asyncio.create_subprocess_shell($C, ...)
-              - pattern: '$SSH.exec_command($C, ...)'
-              - pattern: >-
-                  subprocess.$F(["=~/^(.*/)?(sh|bash|zsh|cmd|cmd\.exe|powershell|pwsh)$/",
-                  "=~/^(-c|/c|-Command)$/", $C, ...], ...)
-          - focus-metavariable: $C
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers: *harmless
+      sinks: &shell
+        - any:
+            - os.system($C)
+            - os.popen($C, ...)
+            - subprocess.getoutput($C, ...)
+            - subprocess.getstatusoutput($C, ...)
+            - subprocess.$F($C, ..., shell=True, ...)
+            - asyncio.create_subprocess_shell($C, ...)
+            - $SSH.exec_command($C, ...)
+            - >-
+              subprocess.$F(["=~/^(.*\/)?(sh|bash|zsh|dash|cmd|cmd\.exe|powershell|pwsh)$/",
+              "=~/^(-l?c|\/c|-Command)$/", $C, ...], ...)
+          where:
+            - focus: $C
 
   - id: py.code-injection
-    mode: taint
     languages: [python]
     severity: ERROR
     message: Request data is evaluated as code or as a server-side template.
@@ -263,252 +262,28 @@ rules:
       severity: critical
       confidence: high
       proof: taint
+      kind: code
       remediation: >-
         Do not evaluate input. Use ast.literal_eval or a lookup table, and pass values to
         templates as variables instead of building the template from them.
     options: *options
-    pattern-sources: *remote
-    pattern-sanitizers: *guards
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: eval($X, ...)
-              - pattern: exec($X, ...)
-              - pattern: flask.render_template_string($X, ...)
-              - pattern: jinja2.Template($X, ...)
-              - patterns:
-                  - pattern: $ENV.from_string($X)
-                  - metavariable-regex: {metavariable: $ENV, regex: '(?i).*(env|jinja)'}
-          - focus-metavariable: $X
-
-  - id: py.path-traversal
-    mode: taint
-    languages: [python]
-    severity: ERROR
-    message: Request data is used in a filesystem path without confinement.
-    metadata:
-      cwe: CWE-22
-      severity: critical
-      confidence: high
-      proof: taint
-      remediation: >-
-        Reduce the value to a file name (werkzeug secure_filename, os.path.basename) or
-        resolve it and require Path.is_relative_to(base_directory).
-    options: *options
-    pattern-sources: *remote
-    pattern-sanitizers:
-      - by-side-effect: true
-        patterns:
-          - pattern-either: *checks
-          - focus-metavariable: $X
-      - pattern: '$X if $X in $A else $B'
-      - pattern: os.path.basename(...)
-      - pattern: pathlib.Path(...).name
-      - pattern: pathlib.Path(...).stem
-      - pattern: pathlib.PurePath(...).name
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: open($P, ...)
-              - pattern: io.open($P, ...)
-              - pattern: codecs.open($P, ...)
-              - pattern: aiofiles.open($P, ...)
-              - pattern: os.remove($P)
-              - pattern: os.unlink($P)
-              - pattern: os.rmdir($P)
-              - pattern: os.listdir($P)
-              - pattern: os.scandir($P)
-              - pattern: os.makedirs($P, ...)
-              - pattern: os.rename($P, ...)
-              - pattern: os.rename($SRC, $P)
-              - pattern: shutil.rmtree($P, ...)
-              - pattern: shutil.copy($P, ...)
-              - pattern: shutil.copyfile($P, ...)
-              - pattern: shutil.copyfile($SRC, $P)
-              - pattern: shutil.move($P, ...)
-              - pattern: shutil.move($SRC, $P)
-              - pattern: flask.send_file($P, ...)
-              - pattern: fastapi.responses.FileResponse($P, ...)
-              - pattern: starlette.responses.FileResponse($P, ...)
-              - pattern: $P.read_text(...)
-              - pattern: $P.read_bytes()
-              - pattern: $P.write_text(...)
-              - pattern: $P.write_bytes(...)
-              - patterns:
-                  - pattern: $UPLOAD.save($P)
-                  - metavariable-regex:
-                      metavariable: $UPLOAD
-                      regex: (?i).*(file|upload|attachment|image|photo|avatar|document|^f$)
-          - focus-metavariable: $P
-
-  - id: py.ssrf
-    mode: taint
-    languages: [python]
-    severity: ERROR
-    message: Request data controls the destination of an outbound request.
-    metadata:
-      cwe: CWE-918
-      severity: critical
-      confidence: high
-      proof: taint
-      remediation: >-
-        Keep scheme and host constant, or parse the URL and compare its hostname against
-        an allowlist before the request. Disable redirects when the host is checked.
-    options: *options
-    pattern-sources: *remote
-    pattern-sanitizers:
-      # Kept apart: in one list with `$X not in $A` the engine keeps only one of the
-      # two bindings of the same comparison.
-      - by-side-effect: true
-        patterns:
-          - pattern-either:
-              - pattern: urllib.parse.urlparse($X).$PART not in $A
-              - pattern: urllib.parse.urlparse($X).$PART in $A
-              - pattern: urllib.parse.urlparse($X).$PART != $A
-              - pattern: urllib.parse.urlparse($X).$PART == $A
-              - pattern: urllib.parse.urlsplit($X).$PART not in $A
-              - pattern: |
-                  $P = urllib.parse.urlparse($X)
-                  ...
-                  if <... $P.hostname ...>:
-                      ...
-              - pattern: |
-                  $P = urllib.parse.urlparse($X)
-                  ...
-                  if <... $P.netloc ...>:
-                      ...
-          - focus-metavariable: $X
-      - by-side-effect: true
-        patterns:
-          - pattern-either:
-              - patterns:
-                  - pattern: $X not in $A
-                  - metavariable-regex: {metavariable: $X, regex: '(?s)^(?!.*(urlparse|urlsplit|new URL)\b)'}
-              - patterns:
-                  - pattern: $X in $A
-                  - metavariable-regex: {metavariable: $X, regex: '(?s)^(?!.*(urlparse|urlsplit|new URL)\b)'}
-              - pattern: $X.startswith($PREFIX)
-              - pattern: re.fullmatch($RE, $X, ...)
-              - patterns:
-                  - pattern: $CHECK($X, ...)
-                  - metavariable-regex:
-                      metavariable: $CHECK
-                      regex: (?i)^([\w.$]*\.)?_{0,2}(is_?(valid|safe|allowed|permitted|trusted)\w*|validate\w*|verify\w*|check_?(?!_?output|_?call)\w*|(ensure|assert)_?(safe|valid|allowed)\w*|\w+_?is_?(valid|safe|allowed)|url_has_allowed_host_and_scheme)$
-          - focus-metavariable: $X
-      - pattern: '$X if $X in $A else $B'
-      # A literal host (or a configured base URL) followed by a separator leaves only the
-      # path or query to the caller.
-      - pattern-regex: '[rRbB]?[fF]["'']https?://[^/"''{}]+[/?][^"'']*["'']'
-      - pattern-regex: >-
-          [fF]["']\{\s*(?:(?:self|cls|settings|config|cfg|app\.config)\b[\w.\[\]"']*|[A-Z][A-Z0-9_]{2,}|\w*(?:BASE|base_url|api_url|API_URL)\w*)\s*\}/[^"']*["']
-      - pattern: '"=~/^https?:\/\/[^\/]+[\/?]/" + $X'
-      - pattern: '"=~/^https?:\/\/[^\/%]+[\/?]/" % $X'
-      - pattern: '"=~/^https?:\/\/[^\/{]+[\/?]/".format(...)'
-      - patterns:
-          - pattern: $BASE + $X
-          - metavariable-regex:
-              metavariable: $BASE
-              regex: ^((self|settings|config|cfg)\.[\w.]+|[A-Z][A-Z0-9_]{2,})$
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: requests.$M($U, ...)
-              - pattern: httpx.$M($U, ...)
-          - metavariable-regex:
-              metavariable: $M
-              regex: ^(get|post|put|patch|delete|head|options|stream)$
-          - focus-metavariable: $U
-      - patterns:
-          - pattern-either:
-              - pattern: requests.request($V, $U, ...)
-              - pattern: httpx.request($V, $U, ...)
-              - pattern: urllib.request.urlopen($U, ...)
-              - pattern: urllib.request.urlretrieve($U, ...)
-              - pattern: urllib.request.Request($U, ...)
-          - focus-metavariable: $U
-      - patterns:
-          - pattern-either:
-              - pattern-inside: |
-                  $CLIENT = $CTOR(...)
-                  ...
-              - pattern-inside: |
-                  with $CTOR(...) as $CLIENT:
-                      ...
-              - pattern-inside: |
-                  async with $CTOR(...) as $CLIENT:
-                      ...
-          - metavariable-regex:
-              metavariable: $CTOR
-              regex: ^(httpx\.(Async)?Client|requests\.(Session|session)|aiohttp\.ClientSession)$
-          - pattern: $CLIENT.$M($U, ...)
-          - metavariable-regex:
-              metavariable: $M
-              regex: ^(get|post|put|patch|delete|head|options|stream)$
-          - focus-metavariable: $U
-
-  - id: py.xss
-    mode: taint
-    languages: [python]
-    severity: ERROR
-    message: Request data is written into an HTML response without escaping.
-    metadata:
-      cwe: CWE-79
-      severity: critical
-      confidence: high
-      proof: taint
-      remediation: >-
-        Render with an autoescaping template and pass the value as a variable, or apply
-        markupsafe.escape before building markup.
-    options: *options
-    pattern-sources: *remote
-    pattern-sanitizers: *guards
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: flask.make_response($X, ...)
-              - pattern: markupsafe.Markup($X)
-              - pattern: flask.Markup($X)
-              - pattern: django.utils.safestring.mark_safe($X)
-              - pattern: fastapi.responses.HTMLResponse($X, ...)
-              - pattern: starlette.responses.HTMLResponse($X, ...)
-              - patterns:
-                  - pattern: django.http.HttpResponse($X, ...)
-                  - pattern-not: django.http.HttpResponse($X, ..., content_type=$T, ...)
-          - pattern-not: flask.make_response(flask.jsonify(...), ...)
-          - focus-metavariable: $X
-      # A Flask view that returns markup built from strings.
-      - patterns:
-          - pattern-inside: |
-              @$APP.route(...)
-              def $F(...):
-                  ...
-          - pattern-either:
-              - patterns:
-                  - pattern: f"...{$X}..."
-                  - pattern-regex: '(?i)[rb]?f[rb]?(?:"""(?:(?!""")[\s\S])*?<[A-Za-z!/](?:(?!""")[\s\S])*"""|''''''(?:(?!'''''')[\s\S])*?<[A-Za-z!/](?:(?!'''''')[\s\S])*''''''|"(?:[^"\n\\]|\\.)*?<[A-Za-z!/](?:[^"\n\\]|\\.)*"|''(?:[^''\n\\]|\\.)*?<[A-Za-z!/](?:[^''\n\\]|\\.)*'')'
-              - pattern: '"=~/<[A-Za-z!\/]/" + $X'
-              - pattern: '$X + "=~/<[A-Za-z!\/]/"'
-              - pattern: '"=~/<[A-Za-z!\/]/" % $X'
-              - pattern: '"=~/<[A-Za-z!\/]/".format(..., $X, ...)'
-          - focus-metavariable: $X
-      # A Flask view that returns a request value as the whole body.
-      - patterns:
-          - pattern-inside: |
-              @$APP.route(...)
-              def $F(...):
-                  ...
-          - pattern-either:
-              - pattern: return flask.request.args.get(...)
-              - pattern: return flask.request.form.get(...)
-              - pattern: return flask.request.args[$K]
-              - pattern: return flask.request.form[$K]
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers: *harmless
+      sinks: &code
+        - any:
+            - eval($X, ...)
+            - exec($X, ...)
+            - flask.render_template_string($X, ...)
+            - jinja2.Template($X, ...)
+            - pattern: $ENV.from_string($X)
+              where:
+                - {metavariable: $ENV, regex: '(?i).*(env|jinja)'}
+          where:
+            - focus: $X
 
   - id: py.unsafe-deserialization
-    mode: taint
     languages: [python]
     severity: ERROR
     message: Request data is deserialised by a format that can construct arbitrary objects.
@@ -517,39 +292,206 @@ rules:
       severity: critical
       confidence: high
       proof: taint
+      kind: data
       remediation: >-
         Parse untrusted input with json or yaml.safe_load. Never unpickle data a client
         can influence; torch.load needs weights_only=True.
     options: *options
-    pattern-sources: *remote
-    pattern-sanitizers: *guards
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: pickle.loads($X, ...)
-              - pattern: pickle.load($X, ...)
-              - pattern: cPickle.loads($X, ...)
-              - pattern: cPickle.load($X, ...)
-              - pattern: dill.loads($X, ...)
-              - pattern: dill.load($X, ...)
-              - pattern: marshal.loads($X)
-              - pattern: marshal.load($X)
-              - pattern: jsonpickle.decode($X, ...)
-              - pattern: yaml.unsafe_load($X)
-              - pattern: yaml.full_load($X)
-              - pattern: yaml.load($X)
-              - pattern: yaml.load($X, Loader=yaml.Loader)
-              - pattern: yaml.load($X, Loader=yaml.FullLoader)
-              - pattern: yaml.load($X, Loader=yaml.UnsafeLoader)
-              - pattern: yaml.load($X, yaml.Loader)
-              - patterns:
-                  - pattern: torch.load($X, ...)
-                  - pattern-not: torch.load($X, ..., weights_only=True, ...)
-          - focus-metavariable: $X
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers: *harmless
+      sinks: &objects
+        - any:
+            - pickle.loads($X, ...)
+            - pickle.load($X, ...)
+            - cPickle.loads($X, ...)
+            - cPickle.load($X, ...)
+            - dill.loads($X, ...)
+            - dill.load($X, ...)
+            - cloudpickle.loads($X, ...)
+            - marshal.loads($X)
+            - marshal.load($X)
+            - jsonpickle.decode($X, ...)
+            - yaml.unsafe_load($X)
+            - yaml.full_load($X)
+            - yaml.load($X)
+            - yaml.load($X, Loader=yaml.Loader)
+            - yaml.load($X, Loader=yaml.FullLoader)
+            - yaml.load($X, Loader=yaml.UnsafeLoader)
+            - yaml.load($X, yaml.Loader)
+            - all:
+                - torch.load($X, ...)
+                - not: torch.load($X, ..., weights_only=True, ...)
+          where:
+            - focus: $X
+
+  - id: py.path-traversal
+    languages: [python]
+    severity: ERROR
+    message: Request data is used in a filesystem path without confinement.
+    metadata:
+      cwe: CWE-22
+      severity: critical
+      confidence: medium
+      proof: taint
+      kind: path
+      remediation: >-
+        Reduce the value to a file name (werkzeug secure_filename, os.path.basename) or
+        resolve it and require Path.is_relative_to(base_directory).
+    options: *options
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers:
+        - $X if $X in $A else $B
+        - $B if $X not in $A else $X
+        - '[$X for $X in $L if $X in $A]'
+        - os.path.basename(...)
+        - pathlib.Path(...).name
+        - pathlib.Path(...).stem
+        - pathlib.Path(...).suffix
+        - pathlib.PurePath(...).name
+      sinks:
+        - any:
+            - open($P, ...)
+            - io.open($P, ...)
+            - codecs.open($P, ...)
+            - aiofiles.open($P, ...)
+            - os.remove($P)
+            - os.unlink($P)
+            - os.rmdir($P)
+            - os.listdir($P)
+            - os.scandir($P)
+            - os.makedirs($P, ...)
+            - os.rename($P, ...)
+            - os.rename($SRC, $P)
+            - shutil.rmtree($P, ...)
+            - shutil.copy($P, ...)
+            - shutil.copyfile($P, ...)
+            - shutil.copyfile($SRC, $P)
+            - shutil.move($P, ...)
+            - shutil.move($SRC, $P)
+            - flask.send_file($P, ...)
+            - fastapi.responses.FileResponse($P, ...)
+            - starlette.responses.FileResponse($P, ...)
+            - $P.read_text(...)
+            - $P.read_bytes()
+            - $P.write_text(...)
+            - $P.write_bytes(...)
+            - pattern: $UPLOAD.save($P)
+              where:
+                - metavariable: $UPLOAD
+                  regex: (?i).*(file|upload|attachment|image|photo|avatar|document|^f$)
+          where:
+            - focus: $P
+
+  - id: py.ssrf
+    languages: [python]
+    severity: ERROR
+    message: Request data controls the destination of an outbound request.
+    metadata:
+      cwe: CWE-918
+      severity: critical
+      confidence: medium
+      proof: taint
+      kind: url
+      remediation: >-
+        Keep scheme and host constant, or parse the URL and compare its hostname against
+        an allowlist before the request. Disable redirects when the host is checked.
+    options: *options
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers: *harmless
+      sinks:
+        - any:
+            - requests.$M($U, ...)
+            - httpx.$M($U, ...)
+            - all:
+                - any:
+                    - inside: |
+                        $CLIENT = $CTOR(...)
+                        ...
+                    - inside: |
+                        with $CTOR(...) as $CLIENT:
+                            ...
+                    - inside: |
+                        async with $CTOR(...) as $CLIENT:
+                            ...
+                - $CLIENT.$M($U, ...)
+              where:
+                - metavariable: $CTOR
+                  regex: ^(httpx\.(Async)?Client|requests\.(Session|session)|aiohttp\.ClientSession)$
+          where:
+            - {metavariable: $M, regex: ^(get|post|put|patch|delete|head|options|stream)$}
+            - focus: $U
+        - any:
+            - requests.request($V, $U, ...)
+            - httpx.request($V, $U, ...)
+            - urllib.request.urlopen($U, ...)
+            - urllib.request.urlretrieve($U, ...)
+            - urllib.request.Request($U, ...)
+          where:
+            - focus: $U
+
+  - id: py.xss
+    languages: [python]
+    severity: ERROR
+    message: Request data is written into an HTML response without escaping.
+    metadata:
+      cwe: CWE-79
+      severity: critical
+      confidence: medium
+      proof: taint
+      kind: markup
+      remediation: >-
+        Render with an autoescaping template and pass the value as a variable, or apply
+        markupsafe.escape before building markup.
+    options: *options
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers:
+        - $X if $X in $A else $B
+        - $B if $X not in $A else $X
+        # An object is sent as JSON, and code injection has its own rule.
+        - json.loads(...)
+        - eval(...)
+      sinks:
+        - any:
+            - markupsafe.Markup($X)
+            - flask.Markup($X)
+            - django.utils.safestring.mark_safe($X)
+            - fastapi.responses.HTMLResponse($X, ...)
+            - fastapi.responses.HTMLResponse(content=$X, ...)
+            - starlette.responses.HTMLResponse($X, ...)
+            - flask.make_response($X, ...)
+            - django.http.HttpResponse($X, ...)
+          where:
+            - focus: $X
+        # What a handler returns is HTML in Flask, and in FastAPI if the route says so.
+        - all:
+            - any:
+                - inside: |
+                    @$APP.route(...)
+                    def $F(...):
+                        ...
+                - inside: |
+                    @$APP.$VERB(..., response_class=$HTML, ...)
+                    def $F(...):
+                        ...
+                - inside: |
+                    @$APP.$VERB(..., response_class=$HTML, ...)
+                    async def $F(...):
+                        ...
+            - any:
+                - return $REPLY
+                - return $REPLY, $STATUS
+          where:
+            - focus: $REPLY
 
   - id: py.open-redirect
-    mode: taint
     languages: [python]
     severity: WARNING
     message: Request data controls a redirect target.
@@ -558,25 +500,21 @@ rules:
       severity: high
       confidence: medium
       proof: taint
+      kind: redirect
       remediation: >-
         Redirect to a route name or check the target with an allowlist of hosts
         (django url_has_allowed_host_and_scheme or equivalent).
     options: *options
-    pattern-sources: *remote
-    pattern-sanitizers:
-      - by-side-effect: true
-        patterns:
-          - pattern-either: *checks
-          - focus-metavariable: $X
-      - pattern-regex: '[rR]?[fF]["''](?:https?://[^/"''{}]+)?/(?![{/])[^"'']*["'']'
-      - pattern: '"=~/^(https?:\/\/[^\/]+)?\/./" + $X'
-    pattern-propagators: *flow
-    pattern-sinks:
-      - patterns:
-          - pattern-either:
-              - pattern: flask.redirect($X, ...)
-              - pattern: django.shortcuts.redirect($X, ...)
-              - pattern: django.http.HttpResponseRedirect($X, ...)
-              - pattern: fastapi.responses.RedirectResponse($X, ...)
-              - pattern: starlette.responses.RedirectResponse($X, ...)
-          - focus-metavariable: $X
+    taint:
+      sources: *remote
+      propagators: *flow
+      sanitizers: *harmless
+      sinks:
+        - any:
+            - flask.redirect($X, ...)
+            - django.shortcuts.redirect($X, ...)
+            - django.http.HttpResponseRedirect($X, ...)
+            - fastapi.responses.RedirectResponse($X, ...)
+            - starlette.responses.RedirectResponse($X, ...)
+          where:
+            - focus: $X

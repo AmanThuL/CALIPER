@@ -57,7 +57,8 @@ def test_plan_files(tmp_path) -> None:
     assert read_plan_file(tmp_path / "p.json") == ("x.py",)
     assert read_plan_file(tmp_path / "p.md") == ("y.py",)
     assert read_plan_file(tmp_path / "p.txt") == ("w/", "z.py")
-    for name in ("bad.md", "bad.yaml", "missing.md"):
+    (tmp_path / "date.yaml").write_text("scope: 2020-13-45\n")
+    for name in ("bad.md", "bad.yaml", "date.yaml", "missing.md"):
         with pytest.raises(UsageError):
             read_plan_file(tmp_path / name)
 

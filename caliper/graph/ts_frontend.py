@@ -4,8 +4,8 @@ A function is reported when it has a name: its own, or the variable, property,
 field or assignment target it is bound to. An anonymous function is reported (as
 ``<callee>.<callback>``) only when no enclosing function is reported and it has
 non-zero cognitive complexity, so that top-level request handlers cannot escape
-the complexity gate. Test-suite callbacks (``describe``) and purely declarative
-IIFE wrappers are transparent: their contents are reported individually.
+the complexity gate. In test files, suite callbacks (``describe``), and everywhere purely
+declarative IIFE wrappers, are transparent: their contents are reported individually.
 
 ``public_symbols`` is the module's export surface (ES and CommonJS), with
 ``default`` for the default export.
@@ -13,6 +13,8 @@ IIFE wrappers are transparent: their contents are reported individually.
 
 from __future__ import annotations
 
+import re
+import sys
 from dataclasses import dataclass, replace
 from functools import cache
 
@@ -44,6 +46,13 @@ _TRANSPARENT_EXPRESSIONS = frozenset(
         "await_expression",
     }
 )
+
+_ESCAPE = re.compile(
+    r"\\(?:x(?P<hex>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|u\{(?P<long>[0-9a-fA-F]{1,8})\}"
+    r"|(?P<octal>[0-7]{1,3})|(?P<line>\r\n|[\n\r\u2028\u2029])|(?P<other>.))",
+    re.DOTALL,
+)
+_SINGLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
 
 
 @cache
@@ -111,15 +120,27 @@ def _unquoted(node: Node | None) -> str:
     return value
 
 
+def _decoded(match: re.Match[str]) -> str:
+    digits = match["hex"] or match["short"] or match["long"]
+    if digits:
+        code = int(digits, 16)
+        # Half of a surrogate pair is no text of its own, and no path holds one.
+        return match[0] if code > sys.maxunicode or 0xD800 <= code < 0xE000 else chr(code)
+    if match["octal"]:
+        return chr(int(match["octal"], 8))
+    if match["line"]:
+        return ""
+    return _SINGLE_ESCAPES.get(match["other"], match["other"])
+
+
 def _literal(node: Node) -> str | None:
-    """The value of a string argument without substitutions."""
-    if node.type == "string":
-        return _unquoted(node)
-    if node.type == "template_string":
-        if any(c.type == "template_substitution" for c in node.named_children):
-            return None
-        return _unquoted(node)
-    return None
+    """The value of a string argument without substitutions, escapes decoded."""
+    if node.type not in ("string", "template_string") or any(
+        c.type == "template_substitution" for c in node.named_children
+    ):
+        return None
+    value = _unquoted(node)
+    return _ESCAPE.sub(_decoded, value) if "\\" in value else value
 
 
 def _unwrap(node: Node | None) -> Node | None:
@@ -246,8 +267,10 @@ def _parameter_count(node: Node) -> int:
 
 
 class _Extractor:
-    def __init__(self, source: bytes) -> None:
+    def __init__(self, source: bytes, test: bool) -> None:
+        self.test = test
         self.imports: list[ImportIR] = []
+        self.requirers: set[str] = set()  # names bound to a ``require`` function
         self.functions: list[_Record] = []
         self.classes: list[_Record] = []
         self.bindings: dict[tuple[int, int], _Binding] = {}
@@ -330,6 +353,11 @@ class _Extractor:
             return False
         if value.type == "call_expression":
             self.required[syntax.span(value)] = _required_names(pattern)
+        if pattern.type == "identifier" and (
+            (value.type == "call_expression" and _makes_require(value))
+            or (value.type == "identifier" and syntax.text(value) == "require")
+        ):
+            self.requirers.add(syntax.text(pattern))
         if pattern.type != "identifier":
             return False
         return self.bind(node, scope, syntax.text(pattern), "value")
@@ -397,10 +425,10 @@ class _Extractor:
                 names = ("*",)
             if namespace is not None and top:
                 self.public.update(_unquoted(c) for c in syntax.named(namespace))
-            type_only = syntax.has_token(node, "type") or (
+            type_only = _exports_types(node) or (
                 bool(specifiers) and all(typed for _, _, typed in specifiers)
             )
-            self.add_import(node, scope, _unquoted(source), names, type_only)
+            self.add_import(node, scope, _literal(source) or "", names, type_only)
             return
         self.exported.update(local for local, _, _ in specifiers)
         default = syntax.has_token(node, "default")
@@ -479,23 +507,21 @@ class _Extractor:
                     names.append(local)
                     typed.append(is_type)
         type_only = syntax.has_token(node, "type") or (bool(typed) and all(typed))
-        self.add_import(node, scope, _unquoted(source), tuple(names), type_only)
+        self.add_import(node, scope, _literal(source) or "", tuple(names), type_only)
 
     def call(self, node: Node, scope: _Scope) -> None:
         function = node.child_by_field_name("function")
         arguments = node.child_by_field_name("arguments")
         if function is None or arguments is None:
             return
-        if function.type == "import" or (
-            function.type == "identifier" and syntax.text(function) == "require"
-        ):
+        callee = _called(function)
+        if callee.type == "import" or self.requires(callee):
             values = syntax.named(arguments)
             module = _literal(values[0]) if values else None
             if module is not None:
                 names = self.required.get(syntax.span(node), ())
                 self.add_import(node, scope, module, names, False)
             return
-        callee = _unwrap_parentheses(function)
         if callee.type in _FUNCTIONS:
             self.callbacks[syntax.span(callee)] = "<iife>"
             body = callee.child_by_field_name("body")
@@ -504,7 +530,7 @@ class _Extractor:
             return
         if arguments.type != "arguments":
             return
-        suite = _root_identifier(function) in _SUITES
+        suite = self.test and _root_identifier(function) in _SUITES
         label = _callee_label(function)
         for argument in syntax.named(arguments):
             if argument.type in _FUNCTIONS:
@@ -513,6 +539,15 @@ class _Extractor:
                 self.callbacks[syntax.span(argument)] = (
                     f"{label}.<callback>" if label else "<callback>"
                 )
+
+    def requires(self, callee: Node) -> bool:
+        """Whether a callee is CommonJS ``require``, under any of its usual spellings."""
+        if callee.type == "call_expression":
+            return _makes_require(callee)
+        name = syntax.text(callee)
+        return callee.type in ("identifier", "member_expression") and (
+            name in ("require", "module.require") or name in self.requirers
+        )
 
     def member_decorators(self, body: Node) -> None:
         pending: list[str] = []
@@ -587,6 +622,11 @@ class _Extractor:
         return top in self.exported or top.startswith(("exports.", "module.exports"))
 
 
+def _exports_types(node: Node) -> bool:
+    # The grammar predates `export type * from`, and puts the keyword in an error node.
+    return any(c.type == "type" or (c.is_error and syntax.text(c) == "type") for c in node.children)
+
+
 def _restricted(node: Node) -> bool:
     return any(
         c.type == "accessibility_modifier" and syntax.text(c) in ("private", "protected")
@@ -594,13 +634,20 @@ def _restricted(node: Node) -> bool:
     )
 
 
-def _unwrap_parentheses(node: Node) -> Node:
-    while node.type == "parenthesized_expression":
+def _called(node: Node) -> Node:
+    """The function a callee expression evaluates to: ``f`` in ``(f)()`` and ``(0, f)()``."""
+    while node.type in ("parenthesized_expression", "sequence_expression"):
         children = syntax.named(node)
         if not children:
             break
-        node = children[0]
+        node = children[-1]
     return node
+
+
+def _makes_require(call: Node) -> bool:
+    """``createRequire(import.meta.url)``, however the function was imported."""
+    callee = syntax.text(call.child_by_field_name("function"))
+    return callee == "createRequire" or callee.endswith(".createRequire")
 
 
 def _bases(node: Node) -> tuple[str, ...]:
@@ -618,7 +665,7 @@ def _bases(node: Node) -> tuple[str, ...]:
     return tuple(bases)
 
 
-def analyze(tree: Tree, source: bytes, grammar: str) -> Parts:
+def analyze(tree: Tree, source: bytes, grammar: str, *, test: bool = False) -> Parts:
     root = tree.root_node
     found = syntax.captures(grammar, _query(grammar), root)
     noncode = [syntax.span(c) for c in found.get("comment", ())]
@@ -629,7 +676,7 @@ def analyze(tree: Tree, source: bytes, grammar: str) -> Parts:
     lines = syntax.code_lines(source, noncode)
     ordered_lines = sorted(lines)
 
-    extractor = _Extractor(source)
+    extractor = _Extractor(source, test)
     for node, _ in syntax.ordered(found, "node"):
         extractor.visit(node)
 

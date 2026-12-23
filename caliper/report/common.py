@@ -9,14 +9,24 @@ from __future__ import annotations
 import os
 import tempfile
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from caliper.schema.v1_1 import Finding, Report, Severity, Verdict
+from caliper.core.verdict import PARSE_ERROR
+from caliper.schema.v1_1 import (
+    Criticality,
+    EnforcementMode,
+    Finding,
+    MetricStatus,
+    Report,
+    Severity,
+    Verdict,
+)
 
 # Control, format (includes bidi overrides and zero-width), surrogate, private, line and
 # paragraph separators.
 _HIDDEN = frozenset({"Cc", "Cf", "Cs", "Co", "Zl", "Zp"})
+_MAX_EXCLUDED = 15
 
 
 def visible(text: str, *, newlines: bool = False) -> str:
@@ -75,26 +85,110 @@ def short_ref(ref: str) -> str:
     return ref[:12] if len(ref) >= 40 else ref
 
 
-def next_step(report: Report) -> str:
-    """What the reader should do now, in one or two sentences."""
-    effective = report.enforcement.effective_verdict
-    if report.verdict is Verdict.BLOCK and effective is Verdict.BLOCK:
-        step = "Fix the blocking findings, then run the gate again. They cannot be approved away."
-    elif report.verdict is Verdict.INCOMPLETE:
+_NO_METRIC = "no metric"
+
+
+def restricted_to(report: Report) -> str:
+    """The metrics a run was limited to, empty for the full gate."""
+    if not any(note.code == "METRICS_RESTRICTED" for note in report.notes):
+        return ""
+    ran = [a for a, m in report.metrics.items() if m.status is not MetricStatus.NOT_RUN]
+    return ", ".join(ran) or _NO_METRIC
+
+
+def headline(report: Report) -> str:
+    """The verdict with what it does not cover, so that it cannot be quoted without it."""
+    names = restricted_to(report)
+    if not names:
+        return report.verdict.value
+    return f"{report.verdict.value} for {names}" + (" only" if names != _NO_METRIC else "")
+
+
+def excluded_line(report: Report, quote: Callable[[str], str]) -> str:
+    """The changed files that were excluded from analysis, empty when there are none."""
+    paths = sorted({n.path for n in report.notes if n.code == "EXCLUDED_CHANGE" and n.path})
+    if not paths:
+        return ""
+    names = ", ".join(quote(p) for p in paths[:_MAX_EXCLUDED])
+    more = len(paths) - _MAX_EXCLUDED
+    return names + (f" (+{more} more)" if more > 0 else "")
+
+
+def open_suspects(report: Report) -> list[str]:
+    """What an engine suspected but this profile did not confirm."""
+    return [n.message for n in report.notes if n.code == "SUSPECTS_UNCONFIRMED"]
+
+
+def _incomplete_steps(report: Report, quote: Callable[[str], str]) -> list[str]:
+    steps = []
+    unparsed = [c for c in report.incomplete if c.code == PARSE_ERROR]
+    oversized = [c for c in report.incomplete if c.engine == "parser" and c not in unparsed]
+    accepted = any(n.code == "PARSE_ERROR_APPROVED" for n in report.notes)
+    for cause in unparsed:
+        text = f"Caliper could not parse every file ({quote(cause.detail)})"
+        if cause.criticality is not Criticality.SECURITY:
+            steps.append(f"{text}; what these files contain is not verified.")
+        elif accepted:
+            steps.append(f"{text}. The human approval covers these files.")
+        else:
+            steps.append(
+                f"{text}. Fix the syntax error. If the file is valid, or broken on purpose, a "
+                "person has to read it and approve the change."
+            )
+    steps += [
+        f"A file is too large to analyse ({quote(cause.detail)}). Split it, or raise the limit "
+        "in the policy on the base branch."
+        for cause in oversized
+    ]
+    if len(unparsed) + len(oversized) < len(report.incomplete):
         step = (
             "Part of the analysis did not run, so this change is not verified. "
             "Fix the failing engine (`caliper doctor`) and run the gate again."
         )
-    elif effective is Verdict.REVIEW:
         if report.enforcement.approved:
-            step = "A human has signed off the review findings."
-        else:
-            step = "A senior engineer or code owner has to review and approve this change."
-    else:
-        step = "No blocking or review findings. Continue with the normal merge process."
-    if report.enforcement.mode.value == "shadow" and report.verdict is not Verdict.PASS:
-        step += " Shadow mode: nothing is enforced yet."
-    return step
+            step += " An approval does not replace it."
+        steps.append(step)
+    return steps
+
+
+def next_step(report: Report, quote: Callable[[str], str] = one_line) -> str:
+    """What the reader should do now. Every reason that applies is named.
+
+    ``quote`` renders the file names and symbols in it, which come from the change.
+    """
+    enforcement = report.enforcement
+    blocked = enforcement.effective_verdict is Verdict.BLOCK
+    steps = []
+    if blocked:
+        steps.append(
+            "Fix the blocking findings, then run the gate again. They cannot be approved away."
+        )
+    steps += _incomplete_steps(report, quote)
+    # An unenforced BLOCK rule counts as REVIEW.
+    needs_review = any(
+        t.band is Verdict.REVIEW or (t.band is Verdict.BLOCK and not t.enforced)
+        for t in report.triggers
+    )
+    if needs_review and not blocked:
+        steps.append(
+            "A human has signed off the review findings."
+            if enforcement.approved
+            else "A senior engineer or code owner has to review and approve this change."
+        )
+    names, suspects = restricted_to(report), open_suspects(report)
+    if suspects:
+        steps.append(
+            f"Check {quote('; '.join(suspects))}: Caliper suspects that this does not exist, "
+            "but does not confirm it here. The gate in CI does, and asks for review then."
+        )
+    if names:
+        ran = "No metric ran." if names == _NO_METRIC else f"Only {names} ran."
+        steps.append(f"{ran} Run the full gate before you rely on this verdict.")
+    if not steps:
+        steps.append("No blocking or review findings. Continue with the normal merge process.")
+    if enforcement.mode is EnforcementMode.SHADOW and report.verdict is not Verdict.PASS:
+        steps.append("Shadow mode: nothing is enforced yet.")
+    return " ".join(steps)
 
 
 def write_atomic(path: Path, text: str) -> None:

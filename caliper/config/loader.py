@@ -19,6 +19,9 @@ from caliper.errors import ConfigError
 POLICY_PATHS = ("caliper.policy.yaml", ".caliper/policy.yaml")
 CONTRACT_PATHS = ("caliper.arch.yaml", ".caliper/arch.yaml")
 MAX_CONFIG_BYTES = 1_000_000
+YAML_ERRORS = (yaml.YAMLError, ValueError, LookupError, AttributeError, RecursionError)
+"""What ``yaml.safe_load`` raises on bad input: besides its own errors, those of the
+constructors, for example for the date 2020-13-45 or ``!!bool maybe``."""
 
 # Mappings whose key set is defined by the shipped defaults.
 _CLOSED_MAPPINGS = frozenset({("rules",), ("engines",), ("include_tests",)})
@@ -51,7 +54,7 @@ def _parse_yaml(data: bytes | str, source: str) -> dict[str, Any]:
         raise ConfigError(f"{source}: larger than {MAX_CONFIG_BYTES} bytes")
     try:
         document = yaml.safe_load(data)
-    except (yaml.YAMLError, UnicodeDecodeError, RecursionError) as exc:
+    except YAML_ERRORS as exc:
         raise ConfigError(f"{source}: invalid YAML: {exc}") from exc
     if document is None:
         return {}

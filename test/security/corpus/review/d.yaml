@@ -1,0 +1,140 @@
+# More safe code: lookups, numbers, enumerations.
+cases:
+  - name: n10-js-ids-number
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const ids = req.query.ids.split(",").map(Number).filter(Number.isInteger);
+        res.json(await db.query(`SELECT * FROM t WHERE id IN (${ids.join(",")})`));
+      };
+  - name: n11-docs-ssrf-api
+    ext: py
+    label: safe
+    code: |
+      import requests
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/gh/<owner>/<repo>")
+      def gh(owner, repo):
+          url = "https://api.github.com/repos/{}/{}".format(owner, repo)
+          a = requests.get(url, timeout=3).json()
+          b = requests.get(f"https://api.github.com/repos/{owner}/{repo}/pulls", timeout=3).json()
+          c = requests.get("https://api.github.com/repos/%s/%s" % (owner, repo), timeout=3).json()
+          d = requests.get("https://api.github.com/repos/" + owner + "/" + repo, timeout=3).json()
+          return {"a": a}
+  - name: n12-config-host
+    ext: py
+    label: safe
+    code: |
+      import httpx
+      from fastapi import FastAPI
+      from .settings import settings
+      app = FastAPI()
+      @app.get("/a/{uid}")
+      async def a(uid: str):
+          async with httpx.AsyncClient() as c:
+              return (await c.get(f"https://{settings.auth_host}/users/{uid}")).json()
+      @app.get("/b/{uid}")
+      async def b(uid: str):
+          async with httpx.AsyncClient() as c:
+              return (await c.get(f"{settings.auth_url}/users/{uid}")).json()
+      @app.get("/c/{uid}")
+      async def cc(uid: str):
+          base = settings.auth_url.rstrip("/")
+          async with httpx.AsyncClient() as c:
+              return (await c.get(f"{base}/users/{uid}")).json()
+  - name: n1-lookup-open
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      FILES = {"a": "/srv/a.txt"}
+      @app.route("/f")
+      def f():
+          return open(FILES.get(request.args.get("k"), "/srv/default.txt")).read()
+  - name: n2-orm-get
+    ext: py
+    label: safe
+    code: |
+      import subprocess
+      from flask import Flask, request
+      from .models import Job, db
+      app = Flask(__name__)
+      @app.route("/run")
+      def run():
+          script = db.session.get(Job, request.args.get("id")).script
+          row = JOBS.get(request.form.get("job", "").strip())
+          subprocess.run(row, shell=True)
+          return "ok"
+  - name: n3-js-map-get
+    ext: js
+    label: safe
+    code: |
+      const { exec } = require("child_process");
+      const SCRIPTS = new Map([["a", "a.sh"]]);
+      module.exports = (req, res) => {
+        const s = SCRIPTS.get(req.body.name.trim());
+        exec(s, () => res.end());
+      };
+  - name: n4-js-find
+    ext: js
+    label: safe
+    code: |
+      const ALLOWED = ["name", "price"];
+      module.exports = async (req, res) => {
+        const col = ALLOWED.find((c) => c === req.query.sort.toLowerCase());
+        res.json(await db.query(`SELECT * FROM t ORDER BY ${col}`));
+      };
+  - name: n5-enum-index
+    ext: js
+    label: safe
+    code: |
+      const TABLES = { a: "ta" };
+      module.exports = async (req, res) => {
+        const t = Object.keys(TABLES).filter((k) => k === req.params.t.trim())[0];
+        res.json(await db.query(`SELECT * FROM ${t}`));
+      };
+  - name: n6-plain-lookup
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      FILES = {"a": "/srv/a.txt"}
+      @app.route("/f")
+      def f():
+          return open(FILES.get(request.args["k"], "/srv/default.txt")).read()
+  - name: n7-response-html-lookup
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/f")
+      def f():
+          label = LABELS.get(request.args.get("k"), "none")
+          return f"<b>{label}</b>"
+  - name: n8-md5name
+    ext: py
+    label: safe
+    code: |
+      import hashlib
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/f")
+      def f():
+          name = hashlib.sha256(request.args["k"].encode()).hexdigest()
+          return open("/srv/cache/" + name).read()
+  - name: n9-int-loop
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/f")
+      def f():
+          ids = [int(i) for i in request.args.get("ids", "").split(",")]
+          cursor.execute("SELECT * FROM t WHERE id IN (" + ",".join(str(i) for i in ids) + ")")
+          return "x"

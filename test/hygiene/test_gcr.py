@@ -156,3 +156,44 @@ def test_mcp_drops_candidates_it_cannot_afford_to_check(make_ctx) -> None:
     assert result.data.unchecked == 1 and result.data.spans == []
     full = ReachabilityEngine().run(make_ctx(head, base))
     assert full.data is not None and [s.symbol for s in full.data.spans] == ["_common"]
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("pyproject.toml", "[project.scripts]\na = 'app:_main'\n"),
+        ("setup.cfg", "[options.entry_points]\nconsole_scripts =\n    a = app:_main\n"),
+    ],
+)
+def test_a_private_function_named_in_a_project_file_is_not_provable(
+    make_ctx, compute, path, text
+) -> None:
+    body = "".join(f"    print({i})\n" for i in range(25))
+    head = {
+        "app.py": f"def _main():\n{body}",
+        path: text,
+    }
+    assert rules(compute(gcr.METRIC, make_ctx(head, {})), "GCR-001") == []
+    del head[path]
+    assert len(rules(compute(gcr.METRIC, make_ctx(head, {})), "GCR-001")) == 1
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("this['on' + n]()", 0),
+        ("this[`on${n}`]()", 0),
+        ("(this as Record<string, () => void>)[pick(n)]()", 0),
+        ("const f = (<any>this)['on' + n]; f()", 0),
+        ("const self = this; self['on' + n]()", 0),
+        ("this.names[n + 1] = n", 1),  # reads an element of a field, no member of the class
+        ("this['other']()", 1),
+    ],
+)
+def test_a_private_method_reached_by_a_computed_name_is_not_provable(
+    make_ctx, compute, use, expected
+) -> None:
+    body = "".join(f"    console.log({i});\n" for i in range(25))
+    code = f"export class A {{\n  run(n) {{ {use}; }}\n  private onOpen() {{\n{body}  }}\n}}\n"
+    result = compute(gcr.METRIC, make_ctx({"a.ts": code}, {}))
+    assert len(rules(result, "GCR-001")) == expected

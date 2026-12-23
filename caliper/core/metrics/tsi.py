@@ -3,6 +3,9 @@
 Escapes are read from the syntax tree, so strings and prose do not count. In PR mode a
 change is charged only for the escapes it adds net of those it removes, per kind, so
 moving code costs nothing.
+
+A directive that turns the checker off for a whole file is one line, but hides as much as
+any number of single escapes, so it reaches the review threshold on its own.
 """
 
 from __future__ import annotations
@@ -13,11 +16,13 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from caliper.core.metrics._hygiene import no_sources
+from caliper.engines.secrets import quoted
 from caliper.engines.staging import ECMA, source_files
 from caliper.graph import syntax
 from caliper.graph.frontend import grammar_for
 from caliper.graph.ir import ModuleIR
-from caliper.schema.v1_1 import Finding, MetricResult, MetricStatus, Note, Pillar, Scope
+from caliper.schema.v1_1 import Finding, MetricResult, Note, Pillar, Scope
 
 if TYPE_CHECKING:
     from caliper.engines.hub import EngineHub
@@ -29,11 +34,24 @@ _MAX_FINDINGS = 50
 _IGNORE_COMMENT = re.compile(r"#\s*(type|pyright)\s*:\s*ignore\b")
 # TypeScript honours a directive only where it opens a comment (or a comment line).
 _DIRECTIVE = re.compile(r"(?m)^\s*(?://+|/\*+|\*+)?\s*@ts-(ignore|expect-error|nocheck)\b")
-_ANY = re.compile(r"\bAny\b")
-_PY_QUERY = "(comment) @comment (type) @type (call) @call"
+# Switches for a whole file. Checkers read them only from a comment on a line of its own.
+_MYPY = re.compile(r"#\s*mypy\s*:\s*(.+)")
+_MYPY_OFF = re.compile(r"(^|,)\s*ignore[-_]errors\s*(=\s*(true|yes|on|1)\s*)?(,|$)", re.IGNORECASE)
+_MYPY_LESS = re.compile(r"(^|,)\s*disable[-_]error[-_]code\s*=")
+_PYRIGHT = re.compile(r"#\s*pyright\s*:\s*(.+)")
+_PYRIGHT_LESS = re.compile(r"(^|,)\s*(basic\s*(,|$)|report\w+\s*=\s*(false|none)\b)")
+# Mypy reads this one in front of all code as an instruction for the module.
+_IGNORE_FILE = re.compile(r"#\s*type\s*:\s*ignore\s*(#.*)?$")
+_JSDOC_ANY = re.compile(
+    r"@(?:type|param|arg|returns?|prop(?:erty)?|typedef)\s*\{([^{}\n]{0,500})\}"
+)
+_TS_CHECK = re.compile(r"(?m)^\s*//+\s*@ts-check\b")
+_PY_QUERY = (
+    "(comment) @comment (type) @type (call) @call (decorator) @decorator"
+    " (import_from_statement) @import (assignment) @assignment (type_alias_statement) @alias"
+)
 _ECMA_QUERY = "(comment) @comment"
-_ECMA_TYPED = " (predefined_type) @type"
-_TEXT_LIMIT = 200
+_ECMA_TYPED = " (predefined_type) @type (as_expression) @assertion"
 _REMEDIATION = (
     "Give the value a precise type, or a protocol or generic, instead of disabling checks."
 )
@@ -44,22 +62,59 @@ class Escape:
     path: str
     line: int
     kind: str
-    """``# type: ignore``, ``# pyright: ignore``, ``Any``, ``cast(Any)``, ``any``,
-    ``as any``, ``@ts-ignore``, ``@ts-expect-error`` or ``@ts-nocheck``."""
+    """``# type: ignore``, ``# pyright: ignore``, ``# mypy: ignore-errors``, ``Any``,
+    ``cast(Any)``, ``@no_type_check``, ``any``, ``as any``, ``as unknown as``,
+    ``@ts-ignore``, ``@ts-expect-error``, ``@ts-nocheck``, ..."""
     group: str
     """Kinds that are interchangeable when netting additions against removals."""
     text: str
+    whole_file: bool = False
+    """The type checker is off for the file."""
 
 
-def _any_annotations(node: Any) -> Iterator[Any]:
+@dataclass(frozen=True)
+class _Hit:
+    node: Any
+    kind: str
+    group: str
+    whole_file: bool = False
+
+
+def _is_any(node: Any, names: set[str]) -> bool:
+    """Whether an expression is ``Any``, one of its local ``names`` or ``typing.Any``."""
+    if node is None or node.type not in ("identifier", "attribute", "string"):
+        return False
+    text = syntax.text(node).strip("\"'")
+    return text in names or (node.type == "attribute" and text.endswith(".Any"))
+
+
+def _any_names(found: dict[str, list[Any]]) -> set[str]:
+    """Local names of ``Any``: ``import Any as A``, ``J = Any`` and ``type J = Any``."""
+    names = {"Any"}
+    for statement in found.get("import", ()):
+        for item in statement.children_by_field_name("name"):
+            name, alias = item.child_by_field_name("name"), item.child_by_field_name("alias")
+            if alias is not None and syntax.text(name) == "Any":
+                names.add(syntax.text(alias))
+    bindings = [*found.get("assignment", ()), *found.get("alias", ())]
+    for node in sorted(bindings, key=lambda n: n.start_byte):
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if node.type == "type_alias_statement":
+            left, right = (next(iter(syntax.named(n)), None) for n in (left, right))
+        if left is not None and left.type == "identifier" and _is_any(right, names):
+            names.add(syntax.text(left))
+    return names
+
+
+def _any_annotations(node: Any, names: set[str]) -> Iterator[Any]:
     """Nodes inside an annotation that mean ``Any``. Iterative: nesting depth is untrusted."""
     stack = [node]
     while stack:
         node = stack.pop()
-        if node.type == "identifier" and syntax.text(node) == "Any":
+        if node.type == "identifier" and syntax.text(node) in names:
             yield node
-        elif node.type == "string":
-            if _ANY.search(syntax.text(node)):  # a forward reference is still an annotation
+        elif node.type == "string":  # a forward reference is still an annotation
+            if not names.isdisjoint(re.findall(r"\w+", syntax.text(node))):
                 yield node
         elif node.type in ("generic_type", "subscript"):
             base_node, *arguments = syntax.named(node)
@@ -86,37 +141,90 @@ def _outermost(nodes: Iterable[Any]) -> Iterator[Any]:
             yield node
 
 
-def _python(_module: ModuleIR, root: Any) -> Iterator[tuple[Any, str, str]]:
+def _python_comment(comment: Any, first_code: int) -> Iterator[_Hit]:
+    text = syntax.text(comment)
+    if comment.start_byte < first_code and _IGNORE_FILE.fullmatch(text):
+        yield _Hit(comment, "# type: ignore (whole file)", "python-file", whole_file=True)
+        return
+    for match in _IGNORE_COMMENT.finditer(text):
+        yield _Hit(comment, f"# {match[1]}: ignore", "python-ignore")
+    previous = comment.prev_sibling
+    if previous is not None and previous.end_point[0] == comment.start_point[0]:
+        return
+    if options := _MYPY.fullmatch(text):
+        if _MYPY_OFF.search(options[1]):
+            yield _Hit(comment, "# mypy: ignore-errors", "python-file", whole_file=True)
+        elif _MYPY_LESS.search(options[1]):
+            yield _Hit(comment, "# mypy: disable-error-code", "python-file")
+    elif (options := _PYRIGHT.fullmatch(text)) and _PYRIGHT_LESS.search(options[1]):
+        yield _Hit(comment, "# pyright: weaker rules", "python-file")
+
+
+def _python(_module: ModuleIR, root: Any) -> Iterator[_Hit]:
     found = syntax.captures("python", _PY_QUERY, root)
+    names = _any_names(found)
+    code = (n.start_byte for n in root.children if n.type != "comment")
+    first_code = next(code, root.end_byte)
     for comment in found.get("comment", ()):
-        for match in _IGNORE_COMMENT.finditer(syntax.text(comment)):
-            yield comment, f"# {match[1]}: ignore", "python-ignore"
-    for annotation in _outermost(found.get("type", ())):
-        for node in _any_annotations(annotation):
-            yield node, "Any", "python-any"
+        yield from _python_comment(comment, first_code)
+    # The name that `type J = ...` defines is no use of it.
+    defined = {n.child_by_field_name("left") for n in found.get("alias", ())}
+    types = (n for n in found.get("type", ()) if n not in defined)
+    for annotation in _outermost(types):
+        for node in _any_annotations(annotation, names):
+            yield _Hit(node, "Any", "python-any")
+    for decorator in found.get("decorator", ()):
+        if syntax.text(decorator).lstrip("@ ").rsplit(".", 1)[-1] == "no_type_check":
+            yield _Hit(decorator, "@no_type_check", "python-ignore")
     for call in found.get("call", ()):
         function = syntax.text(call.child_by_field_name("function"))
         arguments = call.child_by_field_name("arguments")
         first = syntax.named(arguments)[:1] if arguments is not None else []
         if function.rsplit(".", 1)[-1] != "cast" or not first:
             continue
-        if syntax.text(first[0]).strip("\"'") in ("Any", "typing.Any", "t.Any"):
-            yield call, "cast(Any)", "python-any"
+        if _is_any(first[0], {*names, "typing.Any", "t.Any"}):
+            yield _Hit(call, "cast(Any)", "python-any")
 
 
-def _ecma(module: ModuleIR, root: Any) -> Iterator[tuple[Any, str, str]]:
+def _asserts_unknown(node: Any) -> bool:
+    """``x as unknown as T``, which converts anything to anything like ``x as any as T``."""
+    inner = next(iter(syntax.named(node)), None)
+    while inner is not None and inner.type == "parenthesized_expression":
+        inner = next(iter(syntax.named(inner)), None)
+    return (
+        inner is not None
+        and inner.type == "as_expression"
+        and syntax.text(syntax.named(inner)[-1]) == "unknown"
+    )
+
+
+def _ecma(module: ModuleIR, root: Any) -> Iterator[_Hit]:
     grammar = grammar_for(module.path, module.lang)
     query = _ECMA_QUERY if grammar == "javascript" else _ECMA_QUERY + _ECMA_TYPED
     found = syntax.captures(grammar, query, root)
-    for comment in found.get("comment", ()):
-        for match in _DIRECTIVE.finditer(syntax.text(comment)):
+    comments = [(n, syntax.text(n)) for n in found.get("comment", ())]
+    typed = module.lang == "typescript"
+    # In JavaScript a JSDoc type is documentation until the file asks for checking.
+    checked = not typed and any(_TS_CHECK.search(text) for _, text in comments)
+    for comment, text in comments:
+        for match in _DIRECTIVE.finditer(text):
             name = match[1]
-            yield comment, f"@ts-{name}", "ts-nocheck" if name == "nocheck" else "ts-ignore"
+            if name == "nocheck":
+                yield _Hit(comment, "@ts-nocheck", "ts-nocheck", whole_file=typed)
+            else:
+                yield _Hit(comment, f"@ts-{name}", "ts-ignore")
+        if checked and text.startswith("/**"):
+            for match in _JSDOC_ANY.finditer(text):
+                if re.search(r"\bany\b|\*", match[1]):
+                    yield _Hit(comment, "any", "ts-any")
     for node in found.get("type", ()):
         if syntax.text(node) == "any":
             parent = node.parent
             cast = parent is not None and parent.type == "as_expression"
-            yield node, "as any" if cast else "any", "ts-any"
+            yield _Hit(node, "as any" if cast else "any", "ts-any")
+    for node in found.get("assertion", ()):
+        if _asserts_unknown(node):
+            yield _Hit(node, "as unknown as", "ts-any")
 
 
 def escapes(module: ModuleIR) -> list[Escape]:
@@ -125,10 +233,10 @@ def escapes(module: ModuleIR) -> list[Escape]:
     find = _python if module.lang == "python" else _ecma
     lines = module.source.split(b"\n")
     found = []
-    for node, kind, group in find(module, tree.root_node):
-        line = syntax.start_line(node)
-        text = lines[line - 1].decode("utf-8", "replace").strip()[:_TEXT_LIMIT]
-        found.append(Escape(module.path, line, kind, group, text))
+    for hit in find(module, tree.root_node):
+        line = syntax.start_line(hit.node)
+        text = quoted(lines[line - 1])
+        found.append(Escape(module.path, line, hit.kind, hit.group, text, hit.whole_file))
     return sorted(found)
 
 
@@ -191,14 +299,19 @@ def _findings(ctx: AnalysisContext, new: list[Escape]) -> list[Finding]:
         for escape in new[:_MAX_FINDINGS]
     ]
     threshold = int(ctx.policy.threshold("TSI-001", "new_escapes"))
-    if new and len(new) >= threshold:
+    whole = [e for e in new if e.whole_file]
+    if new and (whole or len(new) >= threshold):
+        first = min(whole, default=new[0])
+        message = f"the change adds {len(new)} type escape hatch{'es' if len(new) > 1 else ''}"
+        if whole:
+            message += f", {len(whole)} of which turn type checking off for a whole file"
         findings.append(
             ctx.finding(
                 "TSI-001",
-                f"the change adds {len(new)} type escape hatches",
-                path=new[0].path,
-                start_line=new[0].line,
-                end_line=new[0].line,
+                message,
+                path=first.path,
+                start_line=first.line,
+                end_line=first.line,
                 value=len(new),
                 threshold=threshold,
                 evidence={
@@ -223,13 +336,7 @@ class TsiMetric:
         paths = source_files(ctx, self.abbr, "python", *ECMA)
         # A change that only removes or moves escapes still has a result: none added.
         if not paths:
-            return MetricResult.not_run(
-                self.abbr,
-                self.pillar,
-                ctx.mode,
-                "no source files in scope",
-                MetricStatus.NOT_APPLICABLE,
-            )
+            return no_sources(self.abbr, self.pillar, ctx)
         notes: list[Note] = []
         findings: list[Finding] = []
         if ctx.mode is Scope.PR_DIFF:

@@ -4,88 +4,122 @@
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper dashboard": {
       "--db": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--output": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper doctor": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--json": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper gate": {
       "--approved": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--base": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--body-file": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--contract": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--event": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--format": {
         "choices": [
@@ -97,120 +131,172 @@
           "text"
         ],
         "default": "text",
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--head": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--metrics": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--no-record": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--offline": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--output": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--plan": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--pr": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--scope": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--shadow": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--title": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper init": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
+      },
+      "--package-spec": {
+        "choices": null,
+        "default": null,
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper mcp": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--offline": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper registry": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper registry refresh": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--dest": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--ecosystem": {
         "choices": [
@@ -218,51 +304,72 @@
           "pypi"
         ],
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper registry status": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--json": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper scan": {
       "--contract": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--format": {
         "choices": [
@@ -274,152 +381,222 @@
           "text"
         ],
         "default": "text",
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--full": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--metrics": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--no-record": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--offline": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--output": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--ref": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--shadow": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--window": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper schema": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper shadow": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper shadow export": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--log": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       },
       "file": {
         "choices": null,
         "default": null,
-        "required": true
+        "required": true,
+        "takes_value": true
       }
     },
     "caliper shadow import": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--log": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       },
       "file": {
         "choices": null,
         "default": null,
-        "required": true
+        "required": true,
+        "takes_value": true
       }
     },
     "caliper shadow label": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--fingerprint": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--log": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--path": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "--repository": {
+        "choices": null,
+        "default": null,
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       },
       "label": {
         "choices": [
@@ -428,92 +605,150 @@
           "missed"
         ],
         "default": null,
-        "required": true
+        "required": true,
+        "takes_value": true
       },
       "pr": {
         "choices": null,
         "default": null,
-        "required": true
+        "required": true,
+        "takes_value": true
       },
       "rule": {
         "choices": null,
         "default": null,
-        "required": true
+        "required": true,
+        "takes_value": true
       }
     },
     "caliper shadow report": {
       "--benchmark": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--json": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--log": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--outcomes": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
       },
       "--policy": {
         "choices": null,
         "default": null,
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "--policy-digest": {
+        "choices": null,
+        "default": null,
+        "required": false,
+        "takes_value": true
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
       }
     },
     "caliper version": {
       "--debug": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--json": {
         "choices": null,
         "default": false,
-        "required": false
+        "required": false,
+        "takes_value": false
       },
       "--repo": {
         "choices": null,
         "default": "==SUPPRESS==",
-        "required": false
+        "required": false,
+        "takes_value": true
+      },
+      "-C": {
+        "choices": null,
+        "default": "==SUPPRESS==",
+        "required": false,
+        "takes_value": true
+      }
+    },
+    "caliper-mcp": {
+      "--offline": {
+        "choices": null,
+        "default": false,
+        "required": false,
+        "takes_value": false
+      },
+      "--root": {
+        "choices": null,
+        "default": ".",
+        "required": false,
+        "takes_value": true
+      }
+    },
+    "install-engines": {
+      "--check": {
+        "choices": null,
+        "default": false,
+        "required": false,
+        "takes_value": false
+      },
+      "--list": {
+        "choices": null,
+        "default": false,
+        "required": false,
+        "takes_value": false
+      },
+      "--only": {
+        "choices": null,
+        "default": null,
+        "required": false,
+        "takes_value": true
       }
     }
   },
-  "enforcement": {
-    "incomplete_advisory": "fail_open",
-    "incomplete_security": "fail_closed",
-    "mode": "enforce"
-  },
-  "engines": {
-    "biome": "advisory",
-    "clones": "advisory",
-    "history": "advisory",
-    "import_graph": "advisory",
-    "integrity": "security",
-    "pyright": "advisory",
-    "reachability": "advisory",
-    "registry": "security",
-    "ruff": "advisory",
-    "secrets": "security",
-    "semgrep": "security",
-    "vulture": "advisory"
+  "engine_pins": {
+    "biome": "2.6.12",
+    "pmd": "7.30.0",
+    "pyright": "1.1.414",
+    "ruff": "0.17.8",
+    "semgrep": "1.190.0",
+    "tree-sitter": "0.27.0",
+    "tree-sitter-javascript": "0.25.0",
+    "tree-sitter-python": "0.25.0",
+    "tree-sitter-typescript": "0.23.2",
+    "vulture": "2.16"
   },
   "exit_codes": {
     "BLOCK": 1,
@@ -523,18 +758,1225 @@
     "REVIEW": 4
   },
   "fingerprint_probe": "23a2253a28f99c8300a73d799bcfeed8",
-  "gating_language_limits": {
+  "formats": {
+    "contract": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cycles": {
+            "additionalProperties": false,
+            "properties": {
+              "forbidden": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "paths": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "severity": {
+                      "enum": [
+                        "review",
+                        "block"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "paths"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "severity": {
+                "enum": [
+                  "review",
+                  "block"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "forbidden": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "external": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "from": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "name": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "severity": {
+                  "enum": [
+                    "review",
+                    "block"
+                  ],
+                  "type": "string"
+                },
+                "to": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "name",
+                "from"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "layers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "may_import": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "paths": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "severity": {
+                  "enum": [
+                    "review",
+                    "block"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "paths"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "always_allowed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "version": 1
+    },
+    "languages": {
+      "schema": {},
+      "version": 1
+    },
+    "policy": {
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "advisory_weights": {
+            "additionalProperties": false,
+            "properties": {
+              "p1_struct": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "p2_agentic": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "p3_security": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "p4_integrity": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "enforcement": {
+            "additionalProperties": false,
+            "properties": {
+              "incomplete_advisory": {
+                "enum": [
+                  "fail_closed",
+                  "fail_open"
+                ],
+                "type": "string"
+              },
+              "incomplete_security": {
+                "enum": [
+                  "fail_closed",
+                  "fail_open"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "enforce",
+                  "shadow"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "engines": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "criticality": {
+                  "enum": [
+                    "security",
+                    "advisory"
+                  ],
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "timeout_s": {
+                  "exclusiveMinimum": 0,
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "exclude": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "extend_exclude": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "governed_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_tests": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "type": "object"
+          },
+          "languages": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "floc_max": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gm_max_loc": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gm_max_public_symbols": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "ncs_max_depth": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "limits": {
+            "additionalProperties": false,
+            "properties": {
+              "max_file_bytes": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "metrics": {
+            "additionalProperties": false,
+            "properties": {
+              "chr": {
+                "additionalProperties": false,
+                "properties": {
+                  "baseline_churn": {
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "hotspot_top_percent": {
+                    "exclusiveMinimum": 0.0,
+                    "maximum": 100.0,
+                    "type": "number"
+                  },
+                  "hotspot_window_days": {
+                    "exclusiveMinimum": 0,
+                    "type": "integer"
+                  },
+                  "window_days": {
+                    "exclusiveMinimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "coc": {
+                "additionalProperties": false,
+                "properties": {
+                  "excess_threshold": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "dep": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_fan_out": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "prv": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_changed_files": {
+                    "exclusiveMinimum": 0,
+                    "type": "integer"
+                  },
+                  "min_test_to_code_ratio": {
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "title_pattern": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "sc": {
+                "additionalProperties": false,
+                "properties": {
+                  "min_tokens": {
+                    "exclusiveMinimum": 0,
+                    "type": "integer"
+                  },
+                  "semantic_enabled": {
+                    "type": "boolean"
+                  },
+                  "semantic_weight": {
+                    "minimum": 1.0,
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "ssd": {
+                "additionalProperties": false,
+                "properties": {
+                  "biome": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "major": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "minor": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "ruff": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "major": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "minor": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "tir": {
+                "additionalProperties": false,
+                "properties": {
+                  "assertion_patterns": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "registry": {
+            "additionalProperties": false,
+            "properties": {
+              "allowlist": {
+                "additionalProperties": false,
+                "properties": {
+                  "npm": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pypi": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "cache_dir": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "live_lookup": {
+                "type": "boolean"
+              },
+              "max_workers": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "private_indexes": {
+                "additionalProperties": false,
+                "properties": {
+                  "npm": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pypi": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "private_packages": {
+                "additionalProperties": false,
+                "properties": {
+                  "npm": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pypi": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "python_env": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request_timeout_s": {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "ttl_days": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "rules": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "band": {
+                  "enum": [
+                    "BLOCK",
+                    "INCOMPLETE",
+                    "REVIEW",
+                    "warning",
+                    "info"
+                  ],
+                  "type": "string"
+                },
+                "enforced": {
+                  "type": "boolean"
+                },
+                "thresholds": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      {
+                        "type": "integer"
+                      }
+                    ]
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "band"
+              ],
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "test_globs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rules",
+          "engines",
+          "include_tests"
+        ],
+        "type": "object"
+      },
+      "version": 1
+    }
+  },
+  "languages": {
+    "bash": {
+      "display": "Bash / Shell",
+      "extensions": [
+        ".sh",
+        ".bash",
+        ".zsh"
+      ],
+      "filenames": [],
+      "interpreters": [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh"
+      ],
+      "matrix": {
+        "AEI": "Δ",
+        "CHR": "O",
+        "CoC": "Δ",
+        "DEP": "—",
+        "FLOC": "Δ",
+        "GCR": "Δ",
+        "GM": "—",
+        "MCD": "—",
+        "NCS": "Δ",
+        "PHR": "—",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "—",
+        "TSI": "—"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "*_test.sh",
+        "*.bats"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 3
+    },
+    "c": {
+      "display": "C",
+      "extensions": [
+        ".c",
+        ".h"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "Δ",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "test/**",
+        "tests/**",
+        "*_test.c",
+        "test_*.c"
+      ],
+      "thresholds": {
+        "floc_max": 80,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 2
+    },
+    "cpp": {
+      "display": "C++",
+      "extensions": [
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hh",
+        ".hpp",
+        ".hxx"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "Δ",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "test/**",
+        "tests/**",
+        "*_test.cc",
+        "*_test.cpp",
+        "test_*.cpp"
+      ],
+      "thresholds": {
+        "floc_max": 80,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 2
+    },
+    "csharp": {
+      "display": "C#",
+      "extensions": [
+        ".cs"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "Δ"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "**/*.Tests/**",
+        "*Test.cs",
+        "*Tests.cs"
+      ],
+      "thresholds": {
+        "floc_max": 80,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 2
+    },
+    "dockerfile": {
+      "display": "Dockerfile",
+      "extensions": [
+        ".dockerfile"
+      ],
+      "filenames": [
+        "Dockerfile",
+        "Dockerfile.*",
+        "Containerfile"
+      ],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "Δ",
+        "CHR": "O",
+        "CoC": "—",
+        "DEP": "—",
+        "FLOC": "—",
+        "GCR": "Δ",
+        "GM": "—",
+        "MCD": "—",
+        "NCS": "—",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "—",
+        "TSI": "—"
+      },
+      "status": "deferred",
+      "test_globs": [],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 3
+    },
+    "go": {
+      "display": "Go",
+      "extensions": [
+        ".go"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "Δ"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "*_test.go"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 1
+    },
+    "java": {
+      "display": "Java",
+      "extensions": [
+        ".java"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "Δ"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "**/src/test/**",
+        "*Test.java",
+        "*Tests.java",
+        "*IT.java"
+      ],
+      "thresholds": {
+        "floc_max": 80,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 2
+    },
     "javascript": {
-      "gm_max_loc": 600,
-      "gm_max_public_symbols": 20
+      "display": "JavaScript",
+      "extensions": [
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs"
+      ],
+      "filenames": [],
+      "interpreters": [
+        "node",
+        "nodejs"
+      ],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "active",
+      "test_globs": [
+        "test/**",
+        "tests/**",
+        "**/test/**",
+        "**/tests/**",
+        "**/__tests__/**",
+        "**/__mocks__/**",
+        "e2e/**",
+        "*.test.*",
+        "*.spec.*",
+        "*.cy.*"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 1
+    },
+    "kotlin": {
+      "display": "Kotlin",
+      "extensions": [
+        ".kt",
+        ".kts"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "Δ"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "**/src/test/**",
+        "*Test.kt",
+        "*Tests.kt"
+      ],
+      "thresholds": {
+        "floc_max": 80,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 2
     },
     "python": {
-      "gm_max_loc": 600,
-      "gm_max_public_symbols": 20
+      "display": "Python",
+      "extensions": [
+        ".py",
+        ".pyi",
+        ".pyw"
+      ],
+      "filenames": [],
+      "interpreters": [
+        "python",
+        "pythonw",
+        "pypy",
+        "uv"
+      ],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "active",
+      "test_globs": [
+        "test/**",
+        "tests/**",
+        "**/test/**",
+        "**/tests/**",
+        "test_*.py",
+        "*_test.py",
+        "conftest.py"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 1
+    },
+    "rust": {
+      "display": "Rust",
+      "extensions": [
+        ".rs"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "tests/**",
+        "**/tests/**"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 1
+    },
+    "sql": {
+      "display": "SQL",
+      "extensions": [
+        ".sql"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "Δ",
+        "CHR": "O",
+        "CoC": "Δ",
+        "DEP": "—",
+        "FLOC": "Δ",
+        "GCR": "Δ",
+        "GM": "—",
+        "MCD": "—",
+        "NCS": "Δ",
+        "PHR": "—",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "—",
+        "TSI": "—"
+      },
+      "status": "deferred",
+      "test_globs": [],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 3
+    },
+    "terraform": {
+      "display": "Terraform / HCL",
+      "extensions": [
+        ".tf",
+        ".tfvars",
+        ".hcl"
+      ],
+      "filenames": [],
+      "interpreters": [],
+      "matrix": {
+        "AEI": "Δ",
+        "CHR": "O",
+        "CoC": "—",
+        "DEP": "Δ",
+        "FLOC": "—",
+        "GCR": "Δ",
+        "GM": "—",
+        "MCD": "—",
+        "NCS": "—",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "—",
+        "TSI": "—"
+      },
+      "status": "deferred",
+      "test_globs": [
+        "*.tftest.hcl"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 3
     },
     "typescript": {
-      "gm_max_loc": 600,
-      "gm_max_public_symbols": 20
+      "display": "TypeScript",
+      "extensions": [
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts"
+      ],
+      "filenames": [],
+      "interpreters": [
+        "deno",
+        "bun",
+        "tsx",
+        "ts-node"
+      ],
+      "matrix": {
+        "AEI": "O",
+        "CHR": "O",
+        "CoC": "O",
+        "DEP": "O",
+        "FLOC": "O",
+        "GCR": "O",
+        "GM": "O",
+        "MCD": "O",
+        "NCS": "O",
+        "PHR": "O",
+        "PRV": "O",
+        "SC": "O",
+        "SSD": "O",
+        "SVD": "O",
+        "TIR": "O",
+        "TSI": "O"
+      },
+      "status": "active",
+      "test_globs": [
+        "test/**",
+        "tests/**",
+        "**/test/**",
+        "**/tests/**",
+        "**/__tests__/**",
+        "**/__mocks__/**",
+        "e2e/**",
+        "*.test.*",
+        "*.spec.*",
+        "*.cy.*"
+      ],
+      "thresholds": {
+        "floc_max": 60,
+        "gm_max_loc": 600,
+        "gm_max_public_symbols": 20,
+        "ncs_max_depth": 4
+      },
+      "tier": 1
     }
   },
   "mcp": {
@@ -579,7 +2021,271 @@
       "required": []
     }
   },
-  "policy_version": 1,
+  "other_source": {
+    "other_extensions": [
+      ".clj",
+      ".dart",
+      ".erl",
+      ".ex",
+      ".exs",
+      ".groovy",
+      ".hs",
+      ".ipynb",
+      ".jl",
+      ".lua",
+      ".m",
+      ".ml",
+      ".mm",
+      ".nim",
+      ".php",
+      ".pl",
+      ".ps1",
+      ".pxd",
+      ".pyx",
+      ".r",
+      ".rb",
+      ".scala",
+      ".sol",
+      ".svelte",
+      ".swift",
+      ".vue",
+      ".zig"
+    ],
+    "other_interpreters": [
+      "awk",
+      "gawk",
+      "groovy",
+      "julia",
+      "lua",
+      "osascript",
+      "perl",
+      "php",
+      "pwsh",
+      "rscript",
+      "ruby",
+      "tclsh",
+      "wish"
+    ]
+  },
+  "policy": {
+    "advisory_weights": {
+      "p1_struct": 0.3,
+      "p2_agentic": 0.25,
+      "p3_security": 0.25,
+      "p4_integrity": 0.2
+    },
+    "enforcement": {
+      "incomplete_advisory": "fail_open",
+      "incomplete_security": "fail_closed",
+      "mode": "enforce"
+    },
+    "engines": {
+      "biome": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "clones": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "codeql": {
+        "criticality": "security",
+        "required": false,
+        "timeout_s": 600.0
+      },
+      "history": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 240.0
+      },
+      "import_graph": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "integrity": {
+        "criticality": "security",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "pmd": {
+        "criticality": "advisory",
+        "required": false,
+        "timeout_s": 120.0
+      },
+      "pyright": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 120.0
+      },
+      "reachability": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "registry": {
+        "criticality": "security",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "ruff": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "secrets": {
+        "criticality": "security",
+        "required": true,
+        "timeout_s": 60.0
+      },
+      "semgrep": {
+        "criticality": "security",
+        "required": true,
+        "timeout_s": 120.0
+      },
+      "tsc": {
+        "criticality": "advisory",
+        "required": false,
+        "timeout_s": 120.0
+      },
+      "vulture": {
+        "criticality": "advisory",
+        "required": true,
+        "timeout_s": 60.0
+      }
+    },
+    "exclude": [
+      "**/.git/**",
+      "**/.venv/**",
+      "**/venv/**",
+      "**/node_modules/**",
+      "**/__pycache__/**",
+      "**/vendor/**",
+      "**/third_party/**",
+      "**/dist/**",
+      "**/build/**",
+      "*.min.js",
+      "*_pb2.py",
+      "*_pb2_grpc.py",
+      "*.generated.*"
+    ],
+    "extend_exclude": [],
+    "governed_paths": [],
+    "include_tests": {
+      "AEI": true,
+      "CHR": true,
+      "CoC": true,
+      "DEP": false,
+      "FLOC": false,
+      "GCR": false,
+      "GM": false,
+      "MCD": true,
+      "NCS": true,
+      "PHR": true,
+      "PRV": true,
+      "SC": false,
+      "SSD": true,
+      "SVD": true,
+      "TIR": true,
+      "TSI": false
+    },
+    "limits": {
+      "max_file_bytes": 2000000
+    },
+    "metrics": {
+      "chr": {
+        "baseline_churn": 0.03,
+        "hotspot_top_percent": 10.0,
+        "hotspot_window_days": 90,
+        "window_days": 14
+      },
+      "coc": {
+        "excess_threshold": 15
+      },
+      "dep": {
+        "max_fan_out": 15
+      },
+      "prv": {
+        "max_changed_files": 30,
+        "min_test_to_code_ratio": 0.1,
+        "title_pattern": "^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\\([^()\\n]+\\))?!?: \\S.*"
+      },
+      "sc": {
+        "min_tokens": 50,
+        "semantic_enabled": false,
+        "semantic_weight": 1.25
+      },
+      "ssd": {
+        "biome": {
+          "major": [
+            "complexity/noExcessiveCognitiveComplexity",
+            "complexity/useMaxParams",
+            "suspicious/noEmptyBlockStatements",
+            "suspicious/noDoubleEquals"
+          ],
+          "minor": [
+            "style/noMagicNumbers",
+            "style/useConst",
+            "suspicious/noConsole",
+            "complexity/noUselessCatch"
+          ]
+        },
+        "ruff": {
+          "major": [
+            "B006",
+            "BLE001",
+            "E722",
+            "PLR0912",
+            "PLR0913",
+            "PLR0915",
+            "PLR1702",
+            "PLW0603",
+            "S110",
+            "S112"
+          ],
+          "minor": [
+            "B007",
+            "B904",
+            "E711",
+            "E712",
+            "F841",
+            "PIE790",
+            "PLR2004",
+            "RET505",
+            "SIM102",
+            "SIM108"
+          ]
+        }
+      },
+      "tir": {
+        "assertion_patterns": []
+      }
+    },
+    "registry": {
+      "allowlist": {
+        "npm": [],
+        "pypi": []
+      },
+      "cache_dir": null,
+      "live_lookup": true,
+      "max_workers": 8,
+      "private_indexes": {
+        "npm": [],
+        "pypi": []
+      },
+      "private_packages": {
+        "npm": [],
+        "pypi": []
+      },
+      "python_env": null,
+      "request_timeout_s": 5.0,
+      "ttl_days": 7
+    },
+    "test_globs": []
+  },
+  "requires_python": ">=3.12",
   "retired_rules": {},
   "rules": {
     "AEI-001": {
@@ -606,6 +2312,27 @@
     "CFG-001": {
       "band": "REVIEW",
       "code": "GOVERNANCE_CHANGE",
+      "enforced": true,
+      "metric": "",
+      "thresholds": {}
+    },
+    "CFG-002": {
+      "band": "REVIEW",
+      "code": "EXCLUDED_SOURCE",
+      "enforced": true,
+      "metric": "",
+      "thresholds": {}
+    },
+    "CFG-003": {
+      "band": "REVIEW",
+      "code": "OBSCURED_SOURCE",
+      "enforced": true,
+      "metric": "",
+      "thresholds": {}
+    },
+    "CFG-004": {
+      "band": "REVIEW",
+      "code": "UNREVIEWED_LINK",
       "enforced": true,
       "metric": "",
       "thresholds": {}

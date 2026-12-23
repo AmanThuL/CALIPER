@@ -1,49 +1,84 @@
-"""Precision and recall of the BLOCK tier (SVD-001) on an in-house corpus.
+"""What the security rules report on three sets of snippets.
 
-The snippets in ``corpus/`` were written for this project, by the same authors as the
-rules. They check that each rule family does what it claims and that the common safe
-idioms stay quiet. They are NOT an independent benchmark and say nothing about precision
-or recall on code the rules were not written against.
+* ``corpus/cwe*.yaml``: written together with the rules.
+* ``corpus/review/``: written by a reviewer who had read the rules, partly to defeat them.
+* ``corpus/idioms/``: written while the findings of that review were fixed. The two
+  ``unseen`` files record how the rules did before they were corrected against them.
 
-A case is one file. A vulnerable case counts as found only when SVD-001 reports its CWE
-in that file; every other SVD-001 finding, in a safe case or for another CWE, is a false
-positive unless the case lists that CWE under ``also``.
+None of them is independent. The rules were corrected against every one, so the figures
+printed here show that nothing regressed. They do not estimate precision or recall on
+other code; for that, see the measurement on published packages in docs/METRICS.md.
+
+A case is one file with the tier it belongs in: BLOCK (SVD-001) for the classes whose
+precision allows it, REVIEW (SVD-002) for the others, nothing for safe code. Every known
+deviation is listed in ``DEVIATIONS``, and anything else fails, in both directions.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pytest
 import yaml
 
 CORPUS = Path(__file__).parent / "corpus"
-CRITICAL_CWES = (89, 78, 94, 22, 918, 79, 502)
-# Flows the engine is known not to follow (it analyses one function at a time).
-KNOWN_MISSES = {"cwe078/py-class-attribute-flow.py", "cwe089/py-helper-function.py"}
+SETS = {"in-house": "cwe*.yaml", "review": "review/*.yaml", "idioms": "idioms/*.yaml"}
+BLOCKING = {78, 89, 94, 502}
+REVIEWED = {22, 79, 918}
+DEVIATIONS = {
+    # The value crosses methods through an attribute; the engine follows one function.
+    "in-house/cwe078/py-class-attribute-flow.py": "none",
+    # Followed through a function of the same file, but not proven.
+    "in-house/cwe089/py-helper-function.py": "review",
+    "idioms/idioms/helper-two-files.py": "review",
+    # The request model is declared in another file, so its field may be a number.
+    "review/c/fastapi-model-attr-update.py": "review",
+    # A list of forbidden words restricts the value, if badly.
+    "idioms/idioms/blocklist.py": "review",
+    "idioms/unseen-2/78-check-other-case.py": "review",
+    "idioms/unseen-2/78-search-unanchored.py": "review",
+    # Followed into a function of the same file.
+    "idioms/unseen-2/78-global-helper.py": "review",
+    # The match object of a regular expression with a closed form.
+    "idioms/unseen-1/js-match.js": "review",
+}
 
 
 def _cases():
-    for path in sorted(CORPUS.glob("*.yaml")):
-        document = yaml.safe_load(path.read_text("utf-8"))
-        for case in document["cases"]:
-            yield f"cwe{document['cwe']:03d}/{case['name']}.{case['ext']}", document["cwe"], case
+    """(set, file name, CWE or None if safe, case)."""
+    for name, pattern in SETS.items():
+        for path in sorted(CORPUS.glob(pattern)):
+            document = yaml.safe_load(path.read_text("utf-8"))
+            for case in document["cases"]:
+                cwe = document.get("cwe", case.get("cwe")) if case["label"] == "vuln" else None
+                yield name, f"{name}/{path.stem}/{case['name']}.{case['ext']}", cwe, case
 
 
-def test_corpus_covers_every_critical_class_in_both_languages():
-    counts = defaultdict(int)
-    for _, cwe, case in _cases():
-        counts[cwe, "py" if case["ext"] == "py" else "js", case["label"]] += 1
-    for cwe in CRITICAL_CWES:
+def _expected(cwe: int | None) -> str:
+    return "none" if cwe is None else "block" if cwe in BLOCKING else "review"
+
+
+def test_the_first_corpus_covers_every_class_in_both_languages():
+    counts: Counter = Counter()
+    for name, path, _, case in _cases():
+        if name == "in-house":
+            language = "py" if case["ext"] == "py" else "js"
+            counts[path.split("/")[1], language, case["label"]] += 1
+    for cwe in BLOCKING | REVIEWED:
         for language in ("py", "js"):
-            assert counts[cwe, language, "vuln"] >= 3, (cwe, language)
-            assert counts[cwe, language, "safe"] >= 2, (cwe, language)
+            assert counts[f"cwe{cwe:03d}", language, "vuln"] >= 3, (cwe, language)
+            assert counts[f"cwe{cwe:03d}", language, "safe"] >= 2, (cwe, language)
+
+
+def test_case_names_are_unique():
+    names = [path for _, path, _, _ in _cases()]
+    assert len(names) == len(set(names))
 
 
 @pytest.fixture(scope="module")
-def reported(tmp_path_factory) -> dict[str, set[int]]:
-    """CWEs of the SVD-001 findings per case file."""
+def reported(tmp_path_factory) -> dict[str, dict[int, str]]:
+    """Per case file: the tier in which each CWE is reported."""
     from caliper.core.metrics.svd import METRIC
     from caliper.engines.codeql import CodeqlEngine
     from caliper.engines.hub import EngineHub
@@ -56,7 +91,7 @@ def reported(tmp_path_factory) -> dict[str, set[int]]:
     ctx = AnalysisContext(
         mode=Scope.FULL_REPO,
         repo=tmp_path_factory.mktemp("corpus"),
-        head=MemorySnapshot({name: case["code"] for name, _, case in _cases()}),
+        head=MemorySnapshot({path: case["code"] for _, path, _, case in _cases()}),
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.delenv("CALIPER_CODEQL_SARIF", raising=False)
@@ -64,26 +99,49 @@ def reported(tmp_path_factory) -> dict[str, set[int]]:
         result = METRIC.compute(ctx, EngineHub(ctx, engines))
     assert result.status is MetricStatus.OK, result.notes
     assert not ctx.notes, ctx.notes  # every snippet parses
-    blocked: dict[str, set[int]] = defaultdict(set)
+    tiers: dict[str, dict[int, str]] = defaultdict(dict)
     for finding in result.findings:
-        if finding.rule_id == "SVD-001":
-            blocked[str(finding.path)].add(int(str(finding.value).removeprefix("CWE-")))
-    return blocked
+        tier = {"SVD-001": "block", "SVD-002": "review"}.get(finding.rule_id)
+        if tier is not None:
+            cwe = int(str(finding.value).removeprefix("CWE-"))
+            seen = tiers[str(finding.path)].get(cwe)
+            tiers[str(finding.path)][cwe] = "block" if "block" in (seen, tier) else tier
+    return tiers
 
 
-def test_block_tier_precision_and_recall(reported):
-    true_positives, false_positives, missed = 0, [], []
-    for name, cwe, case in _cases():
-        got = reported.get(name, set())
-        expected = {cwe} if case["label"] == "vuln" else set()
-        true_positives += len(expected & got)
-        missed += [name for _ in expected - got]
-        false_positives += [(name, c) for c in got - expected - set(case.get("also", ()))]
-    precision = true_positives / (true_positives + len(false_positives))
-    recall = true_positives / (true_positives + len(missed))
-    print(f"SVD-001 in-house corpus: precision={precision:.3f} recall={recall:.3f}")
-    assert precision >= 0.90, false_positives
-    assert recall >= 0.75, missed
-    # Stricter than the targets: a change in what is found has to be looked at.
-    assert set(missed) == KNOWN_MISSES
-    assert false_positives == []
+@pytest.mark.parametrize("name", SETS)
+def test_every_case_is_reported_in_its_tier(reported, name):
+    unexpected = {}
+    counts: Counter = Counter()
+    for owner, path, cwe, case in _cases():
+        if owner != name:
+            continue
+        tiers = reported.get(path, {})
+        got = max(tiers.values(), key=["review", "block"].index, default="none")
+        if cwe is not None:
+            got = tiers.get(cwe, "none")
+        counts[_expected(cwe), got] += 1
+        if got != DEVIATIONS.get(path, _expected(cwe)):
+            unexpected[path] = got
+        others = {
+            c: tier for c, tier in tiers.items() if c != cwe and c not in case.get("also", ())
+        }
+        if cwe is not None and others:
+            unexpected[f"{path} (other classes)"] = others
+        counts["wrong", "block"] += "block" in others.values() and cwe is not None
+
+    blocks = counts["block", "block"]
+    wrong = counts["none", "block"] + counts["review", "block"] + counts["wrong", "block"]
+    due = sum(n for (want, _), n in counts.items() if want == "block")
+    flagged = sum(counts[want, got] for want in ("block", "review") for got in ("block", "review"))
+    vulnerable = due + sum(n for (want, _), n in counts.items() if want == "review")
+    print(
+        f"{name}: BLOCK precision {blocks}/{blocks + wrong}, recall {blocks}/{due}; "
+        f"BLOCK or REVIEW recall {flagged}/{vulnerable}; safe files reported "
+        f"{counts['none', 'block'] + counts['none', 'review']}/{sum(n for (w, _), n in counts.items() if w == 'none')}"
+    )
+    assert unexpected == {}
+
+
+def test_deviations_name_existing_cases():
+    assert set(DEVIATIONS) <= {path for _, path, _, _ in _cases()}

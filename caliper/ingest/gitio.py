@@ -1,15 +1,16 @@
 """Safe access to git.
 
-The analysed repository is untrusted. Git is always run without a shell, with hooks,
-fsmonitor and external transports disabled, and refs are validated before they reach a
-command line so that none can be read as an option. Callers that diff must pass
-``--no-ext-diff --no-textconv``; blob contents are read with ``cat-file`` which applies
-no filters.
+The analysed repository is untrusted, its ``.git`` included. Git is always run without a
+shell, with hooks, fsmonitor and every transport disabled, ignoring replacement objects
+and grafts, and refs are validated before they reach a command line so that none can be
+read as an option. Callers that diff must pass ``--no-ext-diff --no-textconv``; blob
+contents are read with ``cat-file`` which applies no filters.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 import weakref
@@ -45,12 +46,38 @@ _STRIPPED_ENV = (
     "GIT_CONFIG_COUNT",
     "GIT_LITERAL_PATHSPECS",
 )
+_HARDENED_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "LC_ALL": "C.UTF-8",
+    "GIT_PAGER": "cat",
+    # Judge the objects that are pushed, not local substitutes for them.
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": os.devnull,
+    # A missing object would start a fetch, and with it commands named in .git/config.
+    # Git before 2.45 does not know the first variable. The second one lists the only
+    # protocols allowed (there is none called "none") and overrides protocol.*.allow.
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "none",
+}
+_PARTIAL_CLONE = r"^(remote\..*\.promisor|extensions\.partialclone)$"
+_PARTIAL_CLONE_HINT = (
+    "this is a partial clone and Caliper never fetches: clone without --filter, or run "
+    "`git fetch --refetch --no-filter` first"
+)
+_MISSING_OBJECT = re.compile(
+    rb"promisor|lazy fetch|unable to read|bad object|missing blob|could not fetch|"
+    rb"transport '[^']*' not allowed"
+)
 REGULAR_MODES = frozenset({"100644", "100755"})
+SYMLINK_MODE = "120000"
+SUBMODULE_MODE = "160000"
+LINK_MODES = frozenset({SYMLINK_MODE, SUBMODULE_MODE})
 
 
 def git_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C.UTF-8", GIT_PAGER="cat")
+    env.update(_HARDENED_ENV)
     env.update(extra or {})
     return env
 
@@ -119,6 +146,7 @@ class _BatchReader:
                 if len(header) == 2 and header[1] == b"missing":
                     return None
                 if len(header) != 3:
+                    self._shutdown()
                     raise GitError(f"unexpected git cat-file output for {oid}")
                 size = int(header[2])
                 data = stdout.read(size + 1)
@@ -194,6 +222,8 @@ class GitRepo:
             raise GitError(f"git {args[0]} timed out after {timeout:.0f}s") from exc
         if check and result.returncode != 0:
             detail = result.stderr.decode("utf-8", "replace").strip()[:2000]
+            if _MISSING_OBJECT.search(result.stderr) and self.is_partial_clone():
+                detail = f"{_PARTIAL_CLONE_HINT} ({detail})"
             raise GitError(f"git {args[0]} failed ({result.returncode}): {detail}")
         return result
 
@@ -241,14 +271,55 @@ class GitRepo:
             entries.append(TreeEntry(mode, kind, oid, path))
         return entries
 
+    def is_partial_clone(self) -> bool:
+        found = self.run("config", "--name-only", "--get-regexp", _PARTIAL_CLONE, check=False)
+        return found.returncode == 0
+
+    def missing_object(self, oid: str, path: str | None = None) -> GitError:
+        """The error to raise when a needed blob is not in the repository."""
+        what = f"object {oid}" + (f" for {path!r}" if path else "")
+        why = f": {_PARTIAL_CLONE_HINT}" if self.is_partial_clone() else ""
+        return GitError(f"{what} is missing from the repository{why}")
+
+    def is_clean(self) -> bool:
+        """Whether index and worktree equal ``HEAD`` and no untracked file exists.
+
+        ``git status`` runs the clean filters named in the repository's configuration on
+        files whose timestamps changed, so every configured filter is blanked.
+        """
+        listed = self.run(
+            "config", "--name-only", "-z", "--get-regexp", r"^filter\.", check=False
+        ).stdout
+        names = {n.decode("utf-8", "surrogateescape") for n in listed.split(b"\0") if n}
+        env = {"GIT_CONFIG_COUNT": str(len(names))}
+        for index, name in enumerate(sorted(names)):
+            env[f"GIT_CONFIG_KEY_{index}"] = name
+            # An empty `required` is false, and an empty command is no command.
+            env[f"GIT_CONFIG_VALUE_{index}"] = ""
+        status = self.output(
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",  # looking inside would use the submodule's own config
+            env=env,
+        )
+        return not status
+
     def read_blob(self, oid: str) -> bytes | None:
-        return self._reader.read(oid)
+        try:
+            return self._reader.read(oid)
+        except GitError as exc:
+            # In a partial clone git gives up on a missing object instead of saying so.
+            if self.is_partial_clone():
+                raise self.missing_object(oid) from exc
+            raise
 
     def read_blobs(self, oids: Iterable[str]) -> dict[str, bytes]:
         """Contents of the blobs that exist, read through one git process."""
         found: dict[str, bytes] = {}
         for oid in oids:
-            if oid not in found and (data := self._reader.read(oid)) is not None:
+            if oid not in found and (data := self.read_blob(oid)) is not None:
                 found[oid] = data
         return found
 

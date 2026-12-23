@@ -10,7 +10,7 @@ uv run install-engines     # external engine binaries, into engine/
 uv run pytest -q
 ```
 
-Before opening a pull request:
+Before a change goes to `main`, by pull request or by a maintainer's direct push:
 
 ```bash
 uv run ruff check . && uv run ruff format --check . && uv run pyright
@@ -18,7 +18,10 @@ uv run python build_tools/release.py check
 ```
 
 `docs/DESIGN.md` is the binding contract between the design document and the code. A change that
-departs from it updates it in the same pull request.
+departs from it updates it in the same change.
+
+CI runs on every pushed branch, so a change can be tested on a branch before it is pushed to
+`main`. The questions in `.github/PULL_REQUEST_TEMPLATE.md` apply to both ways.
 
 ## Rules for the gate itself
 
@@ -45,6 +48,13 @@ Commit headers follow [Conventional Commits](https://www.conventionalcommits.org
 `release.py next`. A change users can see gets an entry under `Unreleased` in `CHANGELOG.md`,
 under `### Gate behaviour` if it can change a verdict. How versions are chosen, what counts as
 breaking and how a release is made is in `docs/VERSIONING.md`.
+
+`check` compares every default of `config/policy.yaml` and `config/languages.yaml` with the last
+final release. If it says "classify this", add the entry it prints to the changelog.
+
+Raising or lowering a dependency minimum in `pyproject.toml` needs a green `lowest-dependencies`
+job. The dated name lists in `config/registry/` are regenerated with
+`uv run python build_tools/refresh_registry_data.py`; review the diff like code.
 
 A new rule needs an ID that was never used, a `warning` or `info` band, an entry in
 `docs/METRICS.md`, and `release.py snapshot`.

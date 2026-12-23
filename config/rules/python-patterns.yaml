@@ -10,6 +10,7 @@ rules:
       severity: high
       confidence: medium
       proof: pattern
+      kind: sql
       remediation: Pass values as bound parameters instead of formatting them into the statement.
     pattern-either:
       - patterns:

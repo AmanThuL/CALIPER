@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -40,6 +41,12 @@ def run(repo, capsys):
         return code, out, err
 
     return invoke
+
+
+@pytest.fixture
+def as_full_gate(monkeypatch):
+    """Records are kept for the full gate only; let the fast subset stand for it."""
+    monkeypatch.setattr(cli, "restricted_to", lambda report: "")
 
 
 def gate(run, *extra: str):
@@ -129,6 +136,7 @@ def test_bare_output_path_takes_the_format_and_keeps_text_on_the_terminal(repo, 
     assert json.loads(target.read_text())["version"] == "2.1.0"
 
 
+@pytest.mark.usefixtures("as_full_gate")
 def test_event_payload_supplies_commits_and_scope(repo, run, tmp_path):
     base = repo.git("rev-parse", "HEAD")
     repo.branch("feature")
@@ -154,6 +162,7 @@ def test_event_payload_supplies_commits_and_scope(repo, run, tmp_path):
     shadow_log = repo.path / ".git" / "caliper" / "shadow.jsonl"
     [record] = [json.loads(line) for line in shadow_log.read_text().splitlines()]
     assert record["pr"] == "#7" and record["head"] == head
+    assert record["repo"] == report.repo == "repo"
 
 
 @pytest.mark.parametrize(
@@ -200,6 +209,7 @@ def test_scan_full_with_window_runs_as_the_sdd_writes_it(repo, run):
     assert set(report.metrics) >= {"CoC", "CHR"}
 
 
+@pytest.mark.usefixtures("as_full_gate")
 def test_dashboard_shows_recorded_scans_and_leaves_the_tree_clean(repo, run):
     assert run("scan", "--metrics", "CoC")[0] == 0
     code, out, _ = run("dashboard")
@@ -208,6 +218,7 @@ def test_dashboard_shows_recorded_scans_and_leaves_the_tree_clean(repo, run):
     assert repo.git("status", "--porcelain") == ""
 
 
+@pytest.mark.usefixtures("as_full_gate")
 def test_no_record_and_uncommitted_states_are_not_recorded(repo, run):
     assert run("scan", "--metrics", "CoC", "--no-record")[0] == 0
     repo.write("app.py", SIMPLE + "# dirty\n")
@@ -216,6 +227,54 @@ def test_no_record_and_uncommitted_states_are_not_recorded(repo, run):
     assert "(0 run(s))" in run("dashboard")[1]
 
 
+def test_restricted_runs_are_labelled_and_not_recorded(repo, run):
+    repo.branch("feature")
+    repo.commit({"app.py": SIMPLE + "# note\n"})
+    code, out, err = gate(run, "--shadow", "--pr", "12")
+    assert code == 0 and out.startswith("PASS for CoC, MCD only")
+    assert "not recorded" in err
+    assert run("scan", "--metrics", "CoC")[0] == 0
+    assert "(0 run(s))" in run("dashboard")[1]
+    assert not (repo.path / ".git" / "caliper" / "shadow.jsonl").exists()
+
+
+@pytest.mark.usefixtures("as_full_gate")
+def test_a_commit_date_beyond_year_9999_changes_nothing(repo, run):
+    repo.branch("feature")
+    repo.write("app.py", SIMPLE + "\n\n" + nested())
+    late = {"GIT_COMMITTER_DATE": "@253402300800 +0000", "GIT_AUTHOR_DATE": "@0 +0000"}
+    repo.git("commit", "-qam", "chore: x", env=late)
+    code, _, err = gate(run, "--pr", "1", "--shadow")
+    assert code == 0 and "internal error" not in err
+    assert (repo.path / ".git" / "caliper" / "shadow.jsonl").is_file()
+    assert "(1 run(s))" in run("dashboard")[1]
+    assert gate(run)[0] == 4
+
+
+@pytest.mark.usefixtures("as_full_gate")
+@pytest.mark.parametrize("broken", ["HistoryDB", "ShadowLog"])
+def test_a_failing_record_keeps_the_exit_code_and_the_other_record(repo, run, monkeypatch, broken):
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    repo.branch("feature")
+    repo.commit({"app.py": SIMPLE + "\n\n" + nested()})
+    monkeypatch.setattr(
+        getattr(cli, broken), "record" if broken == "HistoryDB" else "_append", fail
+    )
+    code, out, err = gate(run, "--pr", "1")
+    assert code == 4 and out.startswith("REVIEW")
+    code, _, err = gate(run, "--pr", "1", "--shadow")
+    assert code == 0 and "disk is full" in err
+    state = repo.path / ".git" / "caliper"
+    if broken == "HistoryDB":
+        assert (state / "shadow.jsonl").is_file()
+    else:
+        monkeypatch.undo()
+        assert "(2 run(s))" in run("dashboard")[1]
+
+
+@pytest.mark.usefixtures("as_full_gate")
 def test_shadow_label_export_import_report(repo, run, tmp_path):
     repo.branch("feature")
     repo.commit({"app.py": SIMPLE + "\n\n" + nested()})
@@ -234,7 +293,17 @@ def test_shadow_label_export_import_report(repo, run, tmp_path):
     rule = next(r for r in calibration["rules"] if r["name"] == "COC-001")
     assert code == 0 and calibration["prs"] == 1 and rule["agree"] == 1
     assert rule["status"] == "insufficient_data"
-    assert "calibration over 1 PR(s)" in run("shadow", "report")[1]
+    text = run("shadow", "report")[1]
+    assert "calibration over 1 PR(s)" in text
+    assert "precision 1.00 [0.21-1.00]" in text
+
+
+def test_shadow_label_outside_a_repository_needs_the_name(tmp_path, run):
+    argv = ["shadow", "label", "1", "SC-001", "missed", "--log", str(tmp_path / "log.jsonl")]
+    code, _, err = run(*argv, at=tmp_path)
+    assert code == 2 and "--repository" in err
+    assert run(*argv, "--repository", "api", at=tmp_path)[0] == 0
+    assert '"repo":"api"' in (tmp_path / "log.jsonl").read_text()
 
 
 # -- other commands ----------------------------------------------------------

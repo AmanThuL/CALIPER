@@ -8,11 +8,12 @@ import pytest
 
 from caliper.core import scoring
 from caliper.core.metrics.svd import METRIC, TOP25
+from caliper.core.verdict import PARSE_ERROR
 from caliper.engines.base import EngineResult, EngineStatus
 from caliper.engines.codeql import CodeqlEngine
 from caliper.engines.secrets import SecretsEngine
 from caliper.engines.semgrep import SemgrepEngine
-from caliper.schema.v1_1 import MetricStatus
+from caliper.schema.v1_1 import Criticality, MetricStatus
 
 HEADER = """\
 import os
@@ -126,6 +127,91 @@ def test_moved_code_is_not_new(pull_request, svd):
 def test_renamed_file_is_not_new(pull_request, svd):
     ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": None, "server.py": HEADER + OLD})
     assert svd(ctx).findings == []
+
+
+def test_a_different_flaw_in_the_same_function_is_new(pull_request, svd):
+    """Fixing one injection does not pay for another one next to it."""
+    fixed = """
+
+@app.route("/old")
+def old():
+    subprocess.run(["x", request.args.get("q")])
+    os.popen("mail " + request.form["address"])
+"""
+    ctx = pull_request({"web.py": HEADER + OLD}, {"web.py": HEADER + fixed})
+    assert found(svd(ctx)) == [("SVD-001", "web.py", "old")]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_flaw_in_a_test_does_not_excuse_one_in_production(pull_request, svd, kept):
+    after = HEADER + (OLD if kept else "")
+    ctx = pull_request(
+        {"tests/test_web.py": HEADER + OLD},
+        {"tests/test_web.py": after + "\nX = 1\n", "web.py": HEADER + OLD},
+    )
+    assert ("SVD-001", "web.py", "old") in found(svd(ctx))
+
+
+def test_a_weakened_guard_is_new(pull_request, svd):
+    """The flow was reported for review before; now nothing stands in its way."""
+    weak = GUARDED.replace("value not in ALLOWED", '"evil" in value')
+    ctx = pull_request({"web.py": HEADER + weak}, {"web.py": HEADER + UNGUARDED})
+    assert found(svd(ctx)) == [("SVD-001", "web.py", "guarded")]
+
+
+# -- files that were not analysed --------------------------------------------
+
+# Valid TypeScript that the core and the tree-sitter grammar cannot read.
+UNREADABLE = "export type Box<in out T> = { value: T };\n"
+
+
+def test_an_unreadable_new_file_makes_the_metric_incomplete(pull_request, svd):
+    ctx = pull_request(
+        {"web.py": HEADER}, {"web.py": HEADER + OLD, "box.ts": UNREADABLE + "eval(x);\n"}
+    )
+    result = svd(ctx)
+    assert (result.status, result.score) == (MetricStatus.INCOMPLETE, None)
+    (cause,) = result.incomplete
+    assert (cause.engine, cause.code) == ("semgrep", PARSE_ERROR)
+    assert cause.criticality is Criticality.SECURITY and "box.ts" in cause.detail
+    assert ("SVD-001", "web.py", "old") in found(result)
+
+
+@pytest.mark.parametrize(
+    ("after", "criticality"),
+    [
+        ("eval(x);\n", Criticality.ADVISORY),  # only a deletion
+        ("eval(x);\nf();\neval(y);\n", Criticality.SECURITY),
+    ],
+)
+def test_a_file_that_was_unreadable_before(pull_request, svd, after, criticality):
+    before = UNREADABLE + "eval(x);\nf();\n"
+    result = svd(pull_request({"box.ts": before}, {"box.ts": UNREADABLE + after}))
+    assert [c.criticality for c in result.incomplete] == [criticality]
+    assert (result.status is MetricStatus.OK) == (criticality is Criticality.ADVISORY)
+
+
+def test_an_unreadable_file_is_advisory_in_a_full_scan(tree, svd):
+    result = svd(tree({"box.ts": UNREADABLE + "eval(x);\n"}))
+    assert result.status is MetricStatus.OK
+    assert [c.criticality for c in result.incomplete] == [Criticality.ADVISORY]
+
+
+def test_a_change_with_minified_code_asks_for_review(pull_request, svd):
+    bundle = "".join(f"function a{i}(e){{return e.b+1}};" for i in range(1000))
+    ctx = pull_request({"a.js": "f(1);\n"}, {"a.js": "f(2);\n", "static/lib.js": bundle})
+    result = svd(ctx)
+    assert result.status is MetricStatus.OK
+    assert [(f.rule_id, f.path) for f in result.findings] == [("CFG-002", "static/lib.js")]
+
+
+@pytest.mark.parametrize("edit", ["", "\nX = 1\n"])
+@pytest.mark.parametrize("path", ["tests/web.py", "vendor/web.py", "x_pb2.py", "docs/web.txt"])
+def test_a_flaw_that_moves_to_where_it_counts_is_new(pull_request, svd, path, edit):
+    """A rename adds no line, but nobody has ever been shown the flaw."""
+    source = HEADER + OLD
+    ctx = pull_request({path: source}, {path: None, "web.py": source + edit})
+    assert found(svd(ctx)) == [("SVD-001", "web.py", "old")]
 
 
 def test_a_second_copy_of_an_old_flaw_is_new(pull_request, svd):

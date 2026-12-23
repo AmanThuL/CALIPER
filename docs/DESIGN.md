@@ -30,7 +30,7 @@ ambiguous or self-contradictory and which reading was implemented.
 | R7 | Typosquat (distance <= 2) and new-package (< 30 days) checks have no verdict | Warnings by default; `policy.yaml` can raise them to REVIEW |
 | R8 | Harmonic mean with a zero score | The pillar score is 0. Non-compensatory by construction |
 | R9 | "Confirmed" oracle hack is undefined | See §7. Unconfirmed suspicion is REVIEW (`TIR-004`) |
-| R10 | A PR could weaken its own gate by editing policy or contract | In PR mode, policy and contract are read from **base**. A PR that edits them gets REVIEW (`CFG-001`). Policy absent at base: built-in defaults. Contract absent at base: head contract, with a note |
+| R10 | A PR could weaken its own gate by editing policy or contract | In PR mode, policy and contract are read from **base**. A PR that edits them, CODEOWNERS, a workflow that calls Caliper or a path in `governed_paths` gets REVIEW (`CFG-001`). Policy absent at base: built-in defaults. Contract absent at base: head contract, with a note |
 | R11 | Section 7.1 names `test/`, `sample/`, `engine/`, `config/`, `build_tools/` | Kept as is |
 | R12 | knip and ESLint execute config from the analysed repository | Not run. Untrusted PR code must never execute in the gate. TS/JS reachability is native, smells come from Biome with Caliper's own config |
 
@@ -52,7 +52,8 @@ caliper/
   errors.py
   schema/v1_1.py           pydantic report models; sarif.py; export of JSON Schema
   config/                  models.py, loader.py (policy, languages, contract)
-  ingest/                  snapshot.py, gitio.py, diff.py, context.py, prmeta.py, manifests.py
+  ingest/                  snapshot.py, gitio.py, diff.py, context.py, prmeta.py, manifests.py,
+                           obscured.py (CFG-003), links.py (CFG-004), regime.py, shebang.py
   graph/                   ir.py, frontend.py, python_frontend.py, ts_frontend.py,
                            cognitive.py, imports.py, scc.py, reachability.py
   engines/                 base.py, hub.py, install.py, one module per engine
@@ -213,7 +214,10 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | TIR-003 | TEST_SKIPPED | REVIEW | Added skip/xfail marker |
 | TIR-004 | ORACLE_SUSPECT | REVIEW | Suspected, unconfirmed oracle hack (R9) |
 | TSI-001 | TYPE_ESCAPE | REVIEW | >= 3 new type escape hatches |
-| CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits Caliper policy or contract (R10) |
+| CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits what governs the gate: policy, contract, CODEOWNERS, a workflow that calls Caliper, `governed_paths` (R10) |
+| CFG-002 | EXCLUDED_SOURCE | REVIEW | Changed source file that only the built-in exclude list hides from analysis, or that is minified |
+| CFG-003 | OBSCURED_SOURCE | REVIEW | Changed source whose text does not read as it executes |
+| CFG-004 | UNREVIEWED_LINK | REVIEW | Added or retargeted symlink to code or out of the repository; submodule added or moved |
 
 Everything else is `warning` or `info`. Thresholds and bands come from `config/policy.yaml`.
 
@@ -222,6 +226,47 @@ Everything else is `warning` or `info`. Thresholds and bands come from `config/p
 Exit codes: 0 PASS (and every verdict in shadow mode), 1 BLOCK, 2 usage or internal error, 3 INCOMPLETE,
 4 REVIEW (0 when `--approved` records human sign-off). An INCOMPLETE caused only by `advisory` engines is fail-open (0);
 one with any `security` cause is fail-closed (3). Both are configurable. The verdict itself stays INCOMPLETE either way.
+
+**Criticality.** A cause is `security` when what failed could have hidden a BLOCK. Besides the engines the policy marks so,
+that is every engine and metric that feeds a rule in the BLOCK band: `import_graph` once the contract has a
+`severity: block`, Pyright only if the policy raises PHR-003 to BLOCK. A policy cannot declare such an engine advisory.
+
+**Files that do not parse.** The cause has the code `PARSE_ERROR` and names file and line. `--approved` clears it from the
+exit code when no other `security` cause is left, because a person can read a file but cannot stand in for an engine. The
+report then carries the note `PARSE_ERROR_APPROVED`. A file above `limits.max_file_bytes` cannot be approved this way.
+
+**Excluded files (CFG-002).** Paths such as `build/` or `*_pb2.py` are easy to choose, so a changed source file there needs
+a person, whatever its header says. Deleted files do not count, nor does what the repository excludes by its own
+policy on the base branch (`extend_exclude`, or a replaced `exclude`). Reports name every excluded changed file.
+
+**Obscured source (CFG-003).** Four things make code run differently from how it reads, and engines that work on lines or on
+raw names miss what hides there: a lone carriage return in Python (ends a comment); an encoding declaration (PEP 263) for a
+codec that is not UTF-8 or an ASCII-compatible single-byte one; a Python identifier with compatibility characters that
+stand for ASCII letters (NFKC), or a JS/TS identifier written with `\u` escapes; and Unicode bidirectional controls in any source
+file. Only changed lines count; for the encoding, a declaration the base did not have. Accented and Greek names are not
+reported. The native frontends resolve identifiers to their real names, and so does the copy that Semgrep reads; the other
+external engines see the text as written, which is why a person has to look.
+
+**Links (CFG-004).** Links are never followed. A symlink needs a person when it leaves the repository, goes through another
+link, has the name of a source file, or leads to source or to a directory with excluded source; so does every submodule
+that is added or moved. Other links get the note `LINK_NOT_FOLLOWED`. `coverage.links` counts all of them.
+
+**Renames.** A file keeps its history only if its old path was judged under the same rules. Code renamed from an unsupported
+or excluded path, from another language (JS and TS count as one) or from the tests into production is analysed as
+added. The same holds for a file that becomes a script by gaining a `#!` line.
+
+**Scripts without an extension** are Python, JavaScript or TypeScript by the interpreter in their `#!` line.
+
+**Valid syntax the parser does not know.** The tree-sitter grammars lag behind the languages (`export type *`, PEP 696
+defaults). If `ast.parse` (Python, in a separate process with limits) or Biome (JS/TS) accepts a file that tree-sitter
+rejects, and the gap is at most 3 lines, the cause is advisory and the rest of the file is judged. Otherwise the file does not
+parse, as above. Which Python syntax is accepted depends on the Python version that runs Caliper.
+
+**The analysed repository's `.git`** is untrusted as well: replacement objects and grafts are ignored, configured filters are not
+run and missing objects are not fetched. A partial (blobless) clone is therefore an error that says how to complete it.
+
+**Restricted runs.** A run limited by `--metrics` says so next to the verdict (`PASS for CoC only`) and enters neither
+the history nor the shadow log.
 
 ## 7. Decision details
 
@@ -243,14 +288,49 @@ setup, `__eq__` returning constant `True` on a value under assertion).
 Pure lookup functions (every return is a literal) and trivial literals (0, 1, -1, "", None, booleans) are at most suspected.
 Moved or renamed tests are matched by name before anything counts as a deleted assertion.
 
-**SVD.** Critical and proven means: a Semgrep taint-mode result in a Top-25 CWE, or a secret whose format carries a verifiable
-structure (checksum or key block). Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+**SVD.** Critical and proven means: a taint result of high confidence in a Top-25 CWE, or a secret whose format carries a
+verifiable structure (checksum or key block). Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+
+*Classes.* High confidence is rule metadata. Command injection, code injection, unsafe deserialisation, and SQL injection with SQL
+text in the flow have it (SVD-001, BLOCK). XSS, SSRF and path traversal do not (SVD-002, REVIEW); a class moves up when data
+shows its precision. The same list caps CodeQL results.
+
+*Judging a flow.* Semgrep finds flows, then `engines/taint` judges each one in the syntax tree. A flow is dropped if the value
+cannot be dangerous: a check that the program obeys leaves only the author's values or a harmless form, the framework enforces a
+type or pattern, or the author wrote every part of the statement. It goes to REVIEW if something on the way restricts the value
+but does not evidently make it safe, if the type of a request field is declared in another file, or if it passes through a
+function of the same file. A check whose result nothing depends on counts for nothing. Semgrep reports one flow per sink, so
+each judged value is blanked and the rule runs again until nothing new appears, five rounds at most.
+
+*Staging.* The copy that Semgrep reads is respelled without moving a line: declared codecs, NFKC and escaped identifiers,
+constant `getattr`, module aliases, and syntax its parser does not know (some `match` patterns, type parameter defaults).
+
+*What was not read.* A changed file that Semgrep or tree-sitter cannot parse is a security INCOMPLETE. It is only advisory if it did
+not parse at base either and the change adds no line to it, or in a full scan. Files that are minified by content (over 10 KB,
+more than half of the code on lines over 500 bytes) are skipped with the note `MINIFIED_FILE`, and with CFG-002 in PR mode. There is
+no time limit per file, so load can only exhaust the whole budget of the engine, which is INCOMPLETE. Semgrep gives each function a fixed
+amount of CPU time for dataflow that no option changes; when it runs out, the file gets the note `SEMGREP_PARTIAL_DATAFLOW`.
+
+*Baseline.* A result is old if the base has the same flow. In an edited function it must also have the same or a similar sink
+and the same source line, so fixing one flaw does not pay for another. A base result from a test file never excuses
+production code, nor does a base result for REVIEW excuse one that blocks.
 
 **AEI.** `caliper.arch.yaml` declares `layers` (ordered, with path globs and `may_import`), `forbidden` import rules, `cycles`,
 and task scope. Declared scope comes from `--scope`, a plan file, or a `Caliper-Scope:` trailer in the PR body. Without a declared
 scope, `N_unscoped_files` is 0 with a note.
 
 **PR baseline.** Cycles, violations, clones, dead code and God Modules are computed at base and head; only what is new triggers.
+An import edge is new only if its statement is new in that importer or its target is new: a change in how old imports resolve
+never triggers. Functions and imports moved within the change are not new; moves out of tests or into another layer are.
+
+**Import resolution.** An import whose target is missing or ambiguous can raise at most AEI-001 (REVIEW), never ARCH-001. Library
+names win over same-named files under guessed source roots, and test directories are never offered to code outside them.
+
+**Budgets.** A file nested deeper than 4,000 levels or larger than 1.5 million syntax nodes is unanalysable, which is a parser
+INCOMPLETE. The limits are counts, not times, so that results do not depend on machine load.
+
+**God Modules** count the larger of `__all__` and the non-underscore names; methods are not counted. **DEP** averages over every
+module of the import graph, as the SDD formula says.
 
 ## 8. Quality bar
 

@@ -81,3 +81,10 @@ def test_failed_native_detector_is_incomplete(make_ctx, compute, monkeypatch) ->
     monkeypatch.setattr("caliper.engines.clones._Corpus.build", boom)
     result = compute(sc.METRIC, make_ctx({"a.py": block(20)}))
     assert result.status is MetricStatus.INCOMPLETE
+
+
+def test_snippets_of_minified_clones_are_short(make_ctx, compute) -> None:
+    text = block(30).replace("def work(a, b):", f"def work(a, b, c=[{'1, ' * 20_000}]):")
+    result = compute(sc.METRIC, make_ctx({"a.py": text, "b.py": text}))
+    assert result.findings
+    assert max(len(f.model_dump_json()) for f in result.findings) < 10_000

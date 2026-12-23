@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from caliper.report.common import counts_line, location, next_step, one_line, short_ref
+from caliper.report.common import (
+    counts_line,
+    excluded_line,
+    headline,
+    location,
+    next_step,
+    one_line,
+    open_suspects,
+    short_ref,
+)
 from caliper.schema.v1_1 import Report, Severity, Verdict
 
 _MAX_PER_RULE = 5
@@ -12,8 +21,10 @@ def render_text(report: Report) -> str:
     enforcement = report.enforcement
     refs = f"{short_ref(report.base)} to " if report.base else ""
     summary = f"{counts_line(report)}; {report.coverage.analysed_files} file(s) analysed"
+    if suspects := open_suspects(report):
+        summary += "; suspects not confirmed"
     lines = [
-        f"{report.verdict.value}  ({summary})",
+        f"{headline(report)}  ({summary})",
         f"{report.mode.value} {one_line(refs + short_ref(report.head))}",
     ]
     if enforcement.effective_verdict is not report.verdict:
@@ -39,6 +50,9 @@ def render_text(report: Report) -> str:
         f"  INCOMPLETE {one_line(c.engine, 60)}: {one_line(c.detail or c.code, 200)}"
         for c in report.incomplete
     )
+    lines.extend(f"  not confirmed here, CI will: {one_line(s)}" for s in suspects)
+    if excluded := excluded_line(report, lambda path: one_line(path, 200)):
+        lines.append(f"  not analysed (excluded): {excluded}")
     coverage = report.coverage
     if coverage.unsupported_languages:
         counts = ", ".join(f"{n} {k}" for k, n in sorted(coverage.unsupported_languages.items()))

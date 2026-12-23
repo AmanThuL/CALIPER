@@ -1,17 +1,30 @@
 name: CI
 
+# Every pushed commit is checked, with or without a pull request. release.yml calls this
+# workflow again for the tagged commit.
 on:
   push:
-    branches: [main, "release/**"]
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Checks for a release, which use no cache another run could have written.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # On main and release branches every commit needs its own result.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # with pipefail, which the default shell lacks
 
 env:
   UV_VERSION: "0.11.32"
@@ -27,7 +40,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-      - run: uv sync --frozen
+          enable-cache: ${{ !inputs.release }}
+      - run: uv sync --locked
       - run: uv run --frozen ruff check .
       - run: uv run --frozen ruff format --check .
       - run: uv run --frozen pyright
@@ -47,15 +61,41 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ matrix.python }}
+          enable-cache: ${{ !inputs.release }}
       - name: Choose the engine directory
         run: echo "CALIPER_ENGINE_DIR=$RUNNER_TEMP/caliper-engines" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.release }}
         with:
           path: ${{ runner.temp }}/caliper-engines
           key: engines-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engine/engines.lock.json') }}
       - run: uv sync --frozen
       - run: uv run --frozen install-engines
       - run: uv run --frozen pytest -q
+
+  # The wheel promises that it works with the oldest dependencies pyproject.toml admits.
+  lowest-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+          enable-cache: ${{ !inputs.release }}
+      - name: Install the oldest direct dependencies
+        run: |
+          uv venv "$RUNNER_TEMP/lowest"
+          uv pip install --python "$RUNNER_TEMP/lowest" --resolution lowest-direct .
+          uv pip install --python "$RUNNER_TEMP/lowest" pytest hypothesis
+      - name: Test the installed wheel with them
+        run: |
+          export PATH="$RUNNER_TEMP/lowest/bin:$PATH" CALIPER_ENGINE_DIR="$RUNNER_TEMP/engines"
+          install-engines
+          pytest -q
 
   package:
     runs-on: ubuntu-latest
@@ -67,17 +107,9 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-      - run: uv build
-      - name: Install the wheel outside the checkout and smoke test it
-        run: |
-          uv export --frozen --no-dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/constraints.txt"
-          uv venv "$RUNNER_TEMP/smoke"
-          uv pip install --python "$RUNNER_TEMP/smoke" -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
-          expected="$(uv run --frozen python build_tools/release.py current)"
-          cd "$RUNNER_TEMP"
-          smoke/bin/caliper version | grep -F "$expected"
-          smoke/bin/caliper schema > report-schema.json
-          smoke/bin/python -c "import json; json.load(open('report-schema.json'))"
+          enable-cache: ${{ !inputs.release }}
+      - name: Build the wheel, install it on its own and run it
+        run: ./build_tools/build_wheel.sh
 
   release-check:
     runs-on: ubuntu-latest
@@ -90,13 +122,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          enable-cache: ${{ !inputs.release }}
       - run: uv sync --frozen
       - run: uv run --frozen python build_tools/release.py check
 
-  # Dogfood run, always in shadow mode. It runs the gate built from the pull request itself,
-  # so it shows behaviour; it is not a control over changes to Caliper.
+  # Dogfood run, always in shadow mode. It runs the gate built from the change itself, so it
+  # shows behaviour; it is not a control over changes to Caliper.
   self-check:
-    if: github.event_name == 'pull_request'
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -117,5 +150,9 @@ jobs:
       - run: uv run --frozen install-engines
       - name: Gate this change in shadow mode
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: uv run --frozen caliper gate --shadow --base "$BASE_SHA" --format markdown | tee -a "$GITHUB_STEP_SUMMARY"
+          # The pull request's base, or what the branch held before this push.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || BASE_SHA=origin/main
+          uv run --frozen caliper gate --shadow --base "$BASE_SHA" --format markdown \
+            | tee -a "$GITHUB_STEP_SUMMARY"

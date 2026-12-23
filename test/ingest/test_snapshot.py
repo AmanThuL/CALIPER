@@ -83,6 +83,17 @@ def test_worktree_snapshot(make_repo, tmp_path) -> None:
     assert snapshot.read("a.py") == b"1\n", "one run sees one version"
 
 
+def test_only_source_files_stay_in_memory(make_repo) -> None:
+    repo = make_repo({"a.py": "1\n", "run": "#!/bin/sh\n", "data.bin": b"\0" * 100_000})
+    snapshot = WorktreeSnapshot(repo.path)
+    for path in snapshot.files():
+        snapshot.read(path)
+        repo.write(path, "later\n")
+    assert snapshot.read("a.py") == b"1\n"
+    assert snapshot.read("run") == b"#!/bin/sh\n"
+    assert snapshot.read("data.bin") == b"later\n", "read again instead of kept"
+
+
 def test_sparse_checkout_files_come_from_the_index(make_repo) -> None:
     repo = make_repo({"a.py": "1\n", "b.py": "2\n"})
     repo.git("update-index", "--skip-worktree", "b.py")

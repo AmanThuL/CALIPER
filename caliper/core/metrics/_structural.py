@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from caliper.engines.import_graph import ImportGraphData
+from caliper.graph.syntax import meets
 from caliper.schema.v1_1 import (
     Criticality,
     IncompleteCause,
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from caliper.graph.ir import FunctionIR, ModuleIR
     from caliper.ingest.context import AnalysisContext
 
+Key = tuple[str, int]
+"""Qualified name and occurrence of a function in its file."""
+Shape = tuple[object, ...]
 TREE_SCOPES = frozenset({Scope.PR_DIFF, Scope.FULL_REPO})
 
 
@@ -125,10 +129,10 @@ class JudgedFunction:
     changed: bool
     """New, or its code was edited. Always True outside PR_DIFF."""
     before: FunctionIR | None
-    """The function of the same name in the base file."""
+    """The function of the same name in the base file, or the one that moved here."""
 
 
-def _keyed(functions: list[FunctionIR]) -> dict[tuple[str, int], FunctionIR]:
+def _keyed(functions: list[FunctionIR]) -> dict[Key, FunctionIR]:
     """Functions by name and occurrence, to tell apart overloads and property pairs."""
     seen: Counter[str] = Counter()
     keyed = {}
@@ -138,8 +142,8 @@ def _keyed(functions: list[FunctionIR]) -> dict[tuple[str, int], FunctionIR]:
     return keyed
 
 
-def _shapes(module: ModuleIR) -> Callable[[FunctionIR], tuple[object, ...]]:
-    """What a function says, ignoring layout and comments.
+def _shapes(module: ModuleIR) -> Callable[[FunctionIR], Shape]:
+    """What a function says, ignoring its place, layout and comments.
 
     The measures are part of it because moving a Python line between blocks changes them
     without changing a token.
@@ -147,47 +151,106 @@ def _shapes(module: ModuleIR) -> Callable[[FunctionIR], tuple[object, ...]]:
     tokens = module.tokens()
     lines = [token.line for token in tokens]
 
-    def shape(function: FunctionIR) -> tuple[object, ...]:
+    def shape(function: FunctionIR) -> Shape:
         body = tokens[
             bisect_left(lines, function.start_line) : bisect_right(lines, function.end_line)
         ]
         code = tuple((t.kind, t.text) for t in body)
-        return function.qualname, function.cognitive, function.nesting, code
+        return function.name, function.cognitive, function.nesting, code
 
     return shape
 
 
-def judged_functions(ctx: AnalysisContext, module: ModuleIR) -> list[JudgedFunction]:
-    """Every function of a head module, marked with whether the change touches it.
+def _edited(
+    ctx: AnalysisContext,
+    module: ModuleIR,
+    head: dict[Key, FunctionIR],
+    old: ModuleIR | None,
+    before: dict[Key, FunctionIR],
+) -> dict[Key, Shape]:
+    """Functions of a head module whose code differs from the base file, with their shape."""
+    added = sorted(ctx.changed_lines(module.path) & module.code_lines)
+    change = ctx.changes.get(module.path)
+    deleted = sorted(change.deleted_lines & old.code_lines) if change and old else []
+    edited = [
+        key
+        for key, f in head.items()
+        if meets(added, f.start_line, f.end_line)
+        or (key in before and meets(deleted, before[key].start_line, before[key].end_line))
+    ]
+    if not edited:
+        return {}
+    shape = _shapes(module)
+    known = set()
+    if old is not None:
+        shape_before = _shapes(old)
+        known = {(f.qualname, shape_before(f)) for f in old.functions}
+    shapes = {key: shape(head[key]) for key in edited}
+    return {key: s for key, s in shapes.items() if (head[key].qualname, s) not in known}
+
+
+def _departed(ctx: AnalysisContext, names: set[str]) -> dict[tuple[bool, Shape], list[FunctionIR]]:
+    """Functions with one of these names that the change took out of a file, by whether
+    the file is a test and by shape."""
+    found: dict[tuple[bool, Shape], list[FunctionIR]] = {}
+    for change in sorted(ctx.changes.values(), key=lambda c: c.path):
+        path = change.path if change.status == "deleted" else ctx.base_path(change.path)
+        if path is None or not ctx.is_supported(path):
+            continue
+        old = ctx.base_module(path)
+        if old is None or names.isdisjoint(f.name for f in old.functions):
+            continue
+        now = ctx.head_module(change.path) if change.status != "deleted" else None
+        stayed: Counter[Shape] = Counter()
+        if now is not None:
+            shape = _shapes(now)
+            stayed.update(shape(f) for f in now.functions if f.name in names)
+        shape = _shapes(old)
+        for function in old.functions:
+            if function.name not in names:
+                continue
+            what = shape(function)
+            if stayed[what]:
+                stayed[what] -= 1
+            else:
+                found.setdefault((ctx.is_test(path), what), []).append(function)
+    return found
+
+
+def judged_functions(
+    ctx: AnalysisContext, modules: list[ModuleIR]
+) -> list[tuple[ModuleIR, list[JudgedFunction]]]:
+    """Every function of the head modules, marked with whether the change touches it.
 
     A function is touched when the change adds or deletes a code line inside it and no
-    base function of the same name reads the same: comment, docstring and layout edits,
-    and moving a function within its file, do not modify it.
+    base function of the same name reads the same: comment, docstring and layout edits
+    do not modify it, nor does moving it. One that moved to another place has to have left
+    the old one; a copy is new code.
     """
-    head = _keyed(module.functions)
     if ctx.mode is not Scope.PR_DIFF:
-        return [JudgedFunction(f, True, None) for f in head.values()]
-    path = ctx.base_path(module.path)
-    old = ctx.base_module(path) if path is not None else None
-    before = _keyed(old.functions) if old is not None else {}
-    added = ctx.changed_lines(module.path) & module.code_lines
-    change = ctx.changes.get(module.path)
-    deleted = change.deleted_lines & old.code_lines if change and old else frozenset()
-
-    def within(lines: frozenset[int], function: FunctionIR) -> bool:
-        return any(function.start_line <= n <= function.end_line for n in lines)
-
-    edited = {
-        key
-        for key, function in head.items()
-        if within(added, function) or (key in before and within(deleted, before[key]))
-    }
-    if edited and old is not None:
-        shape = _shapes(module)
-        shape_before = _shapes(old)
-        known = {shape_before(f) for f in old.functions}
-        edited = {key for key in edited if shape(head[key]) not in known}
-    return [JudgedFunction(f, key in edited, before.get(key)) for key, f in head.items()]
+        return [
+            (m, [JudgedFunction(f, True, None) for f in _keyed(m.functions).values()])
+            for m in modules
+        ]
+    heads, befores, edits = [], [], []
+    for module in modules:
+        path = ctx.base_path(module.path)
+        old = ctx.base_module(path) if path is not None else None
+        heads.append(_keyed(module.functions))
+        befores.append(_keyed(old.functions) if old is not None else {})
+        edits.append(_edited(ctx, module, heads[-1], old, befores[-1]))
+    names = {heads[i][key].name for i, edited in enumerate(edits) for key in edited}
+    departed = _departed(ctx, names) if names else {}
+    for module, before, edited in zip(modules, befores, edits, strict=True):
+        test = ctx.is_test(module.path)
+        for key, shape in list(edited.items()):
+            if origin := departed.get((test, shape)):
+                before[key] = origin.pop(0)
+                del edited[key]
+    return [
+        (module, [JudgedFunction(f, key in edited, before.get(key)) for key, f in head.items()])
+        for module, head, before, edited in zip(modules, heads, befores, edits, strict=True)
+    ]
 
 
 def outermost(

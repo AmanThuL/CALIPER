@@ -1,0 +1,6 @@
+# Neither a registry nor an offline index answers: the change is not verified, and not blamed.
+title: "feat: export orders"
+verdict: INCOMPLETE
+exit_code: 3
+rules: [PHR-002]
+packages: unreachable

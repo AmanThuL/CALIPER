@@ -42,7 +42,7 @@ class ImportIR:
     line: int
     type_only: bool  # TYPE_CHECKING block or `import type`
     in_function: bool  # deferred import
-    optional: bool  # inside try/except ImportError
+    optional: bool  # inside try/except ImportError, or `import_module("name")`
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,15 @@ class Token:
     kind: str
     text: str
     line: int
+
+
+@dataclass(frozen=True)
+class Alias:
+    """An identifier written differently from the name the language uses for it."""
+
+    line: int
+    written: str
+    name: str
 
 
 # Literals that the grammar splits into delimiters and fragments are kept whole,
@@ -62,7 +71,7 @@ _INTERPOLATION = frozenset({"interpolation", "template_substitution"})
 class ModuleIR:
     path: str
     lang: Lang
-    source: bytes
+    source: bytes  # with every alias replaced by its name; `tree` belongs to this text
     loc: int
     sloc: int
     functions: list[FunctionIR]
@@ -72,6 +81,7 @@ class ModuleIR:
     code_lines: frozenset[int]
     has_syntax_error: bool
     tree: object  # tree_sitter.Tree, for metric-specific queries
+    aliases: tuple[Alias, ...] = ()
 
     def tokens(self) -> list[Token]:
         """Leaf tokens in document order, without comments, docstrings or whitespace."""
@@ -105,6 +115,15 @@ class ModuleIR:
                     return
 
 
+@dataclass(frozen=True)
+class Unresolved:
+    """An import of local code whose target is missing or only guessed."""
+
+    source: str  # importing path
+    item: ImportIR
+    targets: tuple[str, ...]  # paths it probably leads to; they need not exist
+
+
 @dataclass
 class ImportGraph:
     modules: dict[str, str]  # module id -> path
@@ -115,6 +134,10 @@ class ImportGraph:
     type_edges: dict[str, set[str]] = field(default_factory=dict)
     # Members of `edges` whose every import is function-level.
     deferred_edges: set[tuple[str, str]] = field(default_factory=set)
+    # The statements behind every edge, each with only the names that reach the target.
+    uses: dict[tuple[str, str], list[ImportIR]] = field(default_factory=dict)
+    unresolved: list[Unresolved] = field(default_factory=list)
+    unread_configs: set[str] = field(default_factory=set)  # too large, too deep or malformed
 
     def all_edges(self) -> dict[str, set[str]]:
         """Runtime and type-only edges together, for layer and boundary rules."""

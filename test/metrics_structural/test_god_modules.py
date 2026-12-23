@@ -68,3 +68,18 @@ def test_full_scan_and_language_override(full) -> None:
     assert [(f.rule_id, f.path) for f in result.findings] == [("GM-002", "huge.py")]
     assert result.values["god_module_loc"] == 900
     assert result.values["total_loc"] == 1600
+
+
+def test_an_empty_all_does_not_hide_the_surface(change: Change) -> None:
+    source = "__all__ = []\n" + module(700, symbols=30)
+    result = run(change({"a.py": "x = 1\n"}, {"big.py": source}), "GM")
+    [finding] = of(result, "GM-001")
+    assert "30 public symbols" in finding.message
+    private = source.replace("def f", "def _f")
+    assert not run(change({"a.py": "x = 1\n"}, {"big.py": private}), "GM").findings
+
+
+def test_a_long_class_is_no_god_module(change: Change) -> None:
+    methods = "".join(f"    def m{n}(self):\n        return {n}\n" for n in range(350))
+    head = {"app.py": f"class App:\n{methods}"}
+    assert not run(change({"a.py": "x = 1\n"}, head), "GM").findings

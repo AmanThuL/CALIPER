@@ -1,0 +1,785 @@
+# Written after the fixes for unseen-1, and first run against the rules unchanged: 16 of
+# 20 vulnerable cases were blocked, 4 sent to review; 2 of the 46 safe ones were blocked.
+cases:
+- name: bool-cast
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        dry = str(bool(request.args.get("dry"))).lower()
+        os.system(f"deploy --dry-run={dry}")
+- name: clause-params
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        where, params = [], []
+        for key in ("name", "city"):
+            if key in request.args:
+                where.append(f"{key} = %s")
+                params.append(request.args[key])
+        sql = "SELECT * FROM t"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        cur.execute(sql, params)
+        return jsonify(cur.fetchall())
+- name: compile-named
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    SAFE_NAME = re.compile(r'^[a-z]{1,8}$')
+    @bp.post("/r")
+    def r():
+        if not SAFE_NAME.match(request.form["name"]):
+            abort(400)
+        name = request.form["name"]
+        os.system(f"mk {name}")
+- name: dict-get-default
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        flag = {"fast": "-f", "slow": "-s"}.get(request.args.get("mode"), "-s")
+        os.system("run " + flag)
+- name: dict-params-update
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    ALLOWED = {'name', 'city'}
+    @bp.post("/r")
+    def r():
+        data = request.get_json()
+        fields = [k for k in data if k in ALLOWED]
+        sets = ", ".join(f"{k} = :{k}" for k in fields)
+        db.execute(f"UPDATE t SET {sets} WHERE id = :id", {**data, "id": g.user.id})
+- name: drf-serializer
+  ext: py
+  label: safe
+  code: |
+    from rest_framework.decorators import api_view
+    from rest_framework.response import Response
+    import subprocess
+    @api_view(["POST"])
+    def run(request):
+        s = JobSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        job = s.save()
+        subprocess.run(["job", str(job.pk)])
+        return Response(s.data)
+- name: exec-module
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        spec.loader.exec_module(module)
+        return jsonify(module.run(request.json))
+- name: exists-in-db
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        user = User.query.filter_by(name=request.form["name"]).first_or_404()
+        subprocess.run(["useradd", user.name])
+- name: fastapi-dep-user
+  ext: py
+  label: safe
+  code: |
+    import os
+    from fastapi import APIRouter, Depends
+    router = APIRouter()
+    @router.post("/x")
+    async def x(user=Depends(current_user), settings: Settings = Depends(get_settings)):
+        os.system(f"run {settings.tool} {user.id}")
+- name: fastapi-enum-query
+  ext: py
+  label: safe
+  code: |
+    import os
+    from enum import Enum
+    from fastapi import FastAPI
+    app = FastAPI()
+    class Kind(str, Enum):
+        a = "a"
+        b = "b"
+    @app.get("/x/{kind}")
+    async def x(kind: Kind, n: int = 1):
+        os.system(f"run {kind.value} {n}")
+- name: guard-raises-fn
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    def check_name(n):
+        if not re.fullmatch('[a-z]+', n):
+            raise ValueError(n)
+    @bp.post("/r")
+    def r():
+        name = request.form["name"]
+        check_name(name)
+        os.system(f"mk {name}")
+- name: header-flag
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        verbose = "-v" if "X-Debug" in request.headers else ""
+        os.system(f"tool {verbose}")
+- name: int-try
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        try:
+            page = int(request.args.get("page", 1))
+        except (TypeError, ValueError):
+            page = 1
+        cur.execute(f"SELECT * FROM t LIMIT 10 OFFSET {page * 10}")
+        return jsonify(cur.fetchall())
+- name: js-cond-flag
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const flag = req.query.force === "true" ? "--force" : "";
+      cp.exec(`deploy ${flag}`);
+    });
+- name: js-encode
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      cp.exec("curl https://a.example/" + encodeURIComponent(req.query.q).replace(/'/g, "%27"));
+    });
+- name: js-error-next
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      try { await db.query("SELECT 1"); } catch (e) { next(e); }
+      res.send(`ok`);
+    });
+- name: js-escape-concat
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      db.query("SELECT * FROM t WHERE a = " + db.escape(req.query.a), (e, r) => res.json(r));
+    });
+- name: js-execfile
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      cp.execFile("git", ["show", req.query.ref], (e, out) => res.type("text/plain").send(out));
+    });
+- name: js-format-escape
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const sql = mysql.format("SELECT * FROM t WHERE a = ?", [req.query.a]);
+      db.query(sql, (e, rows) => res.json(rows));
+    });
+- name: js-hash
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const key = crypto.createHash("sha1").update(req.url).digest("hex");
+      cp.exec(`touch /tmp/${key}`);
+    });
+- name: js-includes-guard
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const { sort = "id" } = req.query;
+      if (!["id", "name"].includes(sort)) return res.status(400).end();
+      res.json(await db.query(`SELECT * FROM t ORDER BY ${sort}`));
+    });
+- name: js-map-number
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const ids = req.query.ids.split(",").map(Number).filter(Number.isInteger);
+      res.json(await db.query(`SELECT * FROM t WHERE id IN (${ids.join(",")})`));
+    });
+- name: js-math
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const limit = Math.min(Number(req.query.limit) || 10, 100);
+      res.json(await db.query("SELECT * FROM t LIMIT " + limit));
+    });
+- name: js-message-exec
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const parts = PATTERN.exec(req.query.a);
+      await User.findOne({ name: parts[1] }).exec();
+      await mongoose.model("A").aggregate([{ $match: { a: req.query.a } }]).exec();
+      res.end();
+    });
+- name: js-object-keys-filter
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    const ALLOWED = ['a', 'b'];
+    router.get("/r/:id", async function handler(req, res, next) {
+      const cols = Object.keys(req.body).filter((c) => ALLOWED.includes(c));
+      const set = cols.map((c, i) => `${c} = $${i + 1}`).join(", ");
+      await db.query(`UPDATE t SET ${set}`, cols.map((c) => req.body[c]));
+    });
+- name: js-parseint
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const id = parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) return res.status(400).end();
+      const { rows } = await db.query(`SELECT * FROM t WHERE id = ${id}`);
+      res.json(rows);
+    });
+- name: js-push-params
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const values = [];
+      const where = [];
+      if (req.query.name) { values.push(req.query.name); where.push(`name = $${values.length}`); }
+      const sql = "SELECT * FROM t" + (where.length ? " WHERE " + where.join(" AND ") : "");
+      res.json(await db.query(sql, values));
+    });
+- name: js-set-has
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    const DIRS = new Set(['asc', 'desc']);
+    router.get("/r/:id", async function handler(req, res, next) {
+      const dir = DIRS.has(req.query.dir) ? req.query.dir : "asc";
+      res.json(await db.query("SELECT * FROM t ORDER BY id " + dir));
+    });
+- name: js-test-throw
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const name = String(req.query.name);
+      if (!/^[\w-]+$/.test(name)) throw new Error("bad name");
+      cp.execSync(`mk ${name}`);
+    });
+- name: js-zod
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    const { z } = require('zod');
+    const Body = z.object({ name: z.enum(['a', 'b']) });
+    router.get("/r/:id", async function handler(req, res, next) {
+      const { name } = Body.parse(req.body);
+      cp.exec(`run ${name}`);
+    });
+- name: js-zod-regex
+  ext: js
+  label: safe
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    const { z } = require('zod');
+    const Body = z.object({ name: z.string().regex(/^[a-z]+$/) });
+    router.get("/r/:id", async function handler(req, res, next) {
+      const { name } = Body.parse(req.body);
+      cp.exec(`run ${name}`);
+    });
+- name: json-loads
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        import json
+        return jsonify(json.loads(request.data))
+- name: len
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        os.system(f"alloc {len(request.data)}")
+- name: literal-eval
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        import ast
+        return jsonify(ast.literal_eval(request.form["v"]))
+- name: match-stmt
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        match request.json["op"]:
+            case "up":
+                cmd = "svc start"
+            case "down":
+                cmd = "svc stop"
+            case _:
+                abort(400)
+        os.system(cmd)
+- name: method-check
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        if request.method == "POST":
+            os.system("sync")
+        return "ok"
+- name: popen-list-f
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        subprocess.Popen(["ffmpeg", "-i", f"{request.form['src']}", "o.mp4"])
+- name: print-sql-log
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        q = request.args["q"]
+        log.info(f"select {q} from user")
+        cur.execute("INSERT INTO log (q) VALUES (?)", (f"select {q}",))
+- name: psycopg-sql
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        from psycopg2 import sql
+        cur.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(request.args["t"])))
+- name: quote-fn
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    from shlex import quote as q
+    @bp.post("/r")
+    def r():
+        name = q(request.form["name"])
+        os.system(f"mk {name}")
+- name: sanitize-fn
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    def clean(n):
+        return re.sub('[^a-z]', '', n)
+    @bp.post("/r")
+    def r():
+        name = clean(request.form["name"])
+        os.system(f"mk {name}")
+- name: set-intersection
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        cols = sorted(set(request.args.getlist("c")) & {"a", "b"})
+        cur.execute("SELECT " + ", ".join(cols) + " FROM t")
+- name: split-int
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        ids = [int(x) for x in request.args["ids"].split(",")]
+        cur.execute("SELECT * FROM t WHERE id IN (%s)" % ",".join(map(str, ids)))
+- name: template-ctx
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        t = env.get_template("a.html")
+        return t.render(q=request.args["q"])
+- name: type-kw
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        n = request.args.get("n", type=int)
+        cur.execute("SELECT * FROM t WHERE id = %d" % n)
+- name: whitelist-assign
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        sort = request.args.get("sort")
+        column = "name"
+        if sort in ("name", "age"):
+            column = sort
+        cur.execute("SELECT * FROM t ORDER BY " + column)
+- name: 502-b64
+  ext: py
+  label: vuln
+  cwe: 502
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        import base64, pickle
+        state = pickle.loads(base64.b64decode(request.cookies["s"]))
+        return jsonify(state)
+- name: 78-aiohttp
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    import asyncio
+    from aiohttp import web
+    async def h(request):
+        data = await request.json()
+        p = await asyncio.create_subprocess_shell(f"ping {data['host']}")
+        await p.wait()
+        return web.Response(text="ok")
+- name: 78-check-other-case
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        name = request.form["name"]
+        if name.startswith("a"):
+            os.system(f"mk {name}")
+- name: 78-fastapi-model-attr
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    import subprocess
+    from fastapi import APIRouter
+    from pydantic import BaseModel, Field
+    router = APIRouter()
+    class Job(BaseModel):
+        name: str = Field(min_length=1, max_length=80)
+    @router.post("/x")
+    async def x(job: Job):
+        proc = subprocess.run("make " + job.name, shell=True, capture_output=True)
+        return proc.returncode
+- name: 78-global-helper
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    def run_tool(target):
+        cmd = f'nmap {target}'
+        return subprocess.check_output(cmd, shell=True).decode()
+    @bp.post("/r")
+    def r():
+        return jsonify(run_tool(request.json["target"]))
+- name: 78-js-destruct
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const { branch } = req.query;
+      cp.exec(`git checkout ${branch}`, (e) => res.end());
+    });
+- name: 78-js-exec-shell-true
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      cp.spawn("ls " + req.query.d, { shell: true });
+    });
+- name: 78-loop
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        for f in request.form.getlist("files"):
+            os.system(f"rm uploads/{f}")
+- name: 78-replace
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        name = request.form["name"].replace(" ", "_")
+        subprocess.getoutput("id " + name)
+- name: 78-search-unanchored
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        name = request.form["name"]
+        if not re.search(r"[a-z]+", name):
+            abort(400)
+        os.system(f"mk {name}")
+- name: 89-drf-params
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from rest_framework.views import APIView
+    from rest_framework.response import Response
+    from .models import Item
+    class Items(APIView):
+        def get(self, request):
+            q = request.query_params.get("q")
+            return Response([i.id for i in Item.objects.raw("SELECT * FROM item WHERE n = '%s'" % q)])
+- name: 89-join-values
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        names = ",".join(f"'{n}'" for n in request.json["names"])
+        cur.execute(f"SELECT * FROM t WHERE a IN ({names})")
+- name: 89-js-filter-noop
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const cols = Object.keys(req.body).filter((c) => c !== "id");
+      await db.query(`UPDATE t SET ${cols.map((c) => c + " = 1").join(", ")}`);
+    });
+- name: 89-js-id
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      db.query(`DELETE FROM t WHERE id = ${req.params.id}`, next);
+    });
+- name: 89-js-order
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const sort = req.query.sort || "id";
+      res.json(await db.query("SELECT * FROM t ORDER BY " + sort));
+    });
+- name: 89-like-helper
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        term = request.args.get("q", "").strip()
+        sql = "SELECT * FROM t"
+        if term:
+            sql += f" WHERE a LIKE '%{term}%'"
+        cur.execute(sql)
+- name: 89-percent-tuple
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        cur.execute("SELECT * FROM t WHERE a = '%s' AND b = %s" % (request.form["a"], 5))
+- name: 94-eval-strip
+  ext: py
+  label: vuln
+  cwe: 94
+  code: |
+    from flask import Flask, request, abort, jsonify, current_app, g
+    import os, re, subprocess, shlex
+    bp = Blueprint('b', __name__)
+    @bp.post("/r")
+    def r():
+        expr = request.form["e"].strip()
+        return str(eval(expr, {"__builtins__": {}}))
+- name: 94-js-eval
+  ext: js
+  label: vuln
+  cwe: 94
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const f = req.query.expr;
+      res.json({ v: eval("(" + f + ")") });
+    });
+- name: 94-js-vm
+  ext: js
+  label: vuln
+  cwe: 94
+  code: |
+    const cp = require("node:child_process");
+    const { db } = require("./db");
+    router.get("/r/:id", async function handler(req, res, next) {
+      const vm = require("vm");
+      res.json(vm.runInNewContext(req.body.code, {}));
+    });

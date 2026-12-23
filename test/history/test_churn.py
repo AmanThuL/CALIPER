@@ -344,3 +344,70 @@ def test_merging_a_branch_older_than_the_window_adds_no_old_lines(make_repo: Mak
     close(repo, 102)
     close(repo, 120)
     assert counts(churn(repo)) == (3, 0)
+
+
+HANDLER = "".join(
+    f"def handler_{n}(request):\n    if request.kind_{n}:\n        return value_{n}\n\n\n"
+    for n in range(8)
+)
+
+
+@pytest.mark.parametrize("target", ["b.py", "a.py"])
+def test_moving_a_block_inside_one_commit_is_not_rework(make_repo: Make, target: str) -> None:
+    repo = make_repo()
+    top, rest = lines("top", 12), lines("rest", 12)
+    repo.commit({"a.py": HANDLER + top + rest}, date=day(0))
+    moved = {"a.py": top + rest, "b.py": HANDLER}
+    if target == "a.py":
+        moved = {"a.py": top + HANDLER.replace("    ", "  ") + rest}
+    repo.commit(moved, date=day(2))
+    close(repo, 30)
+    assert counts(churn(repo)) == (48, 0)
+
+
+def test_moved_lines_keep_their_age(make_repo: Make) -> None:
+    repo = make_repo()
+    repo.commit({"a.py": HANDLER + lines("a", 5)}, date=day(0))
+    repo.commit({"a.py": lines("a", 5), "b.py": HANDLER}, date=day(2))
+    # Day 15: 15 days after authorship, 13 after the move.
+    repo.commit({"b.py": HANDLER.replace("value_3", "other_3")}, date=day(15))
+    close(repo, 31)
+    assert counts(churn(repo)) == (30, 0)
+
+
+def test_moving_code_older_than_the_window_authors_nothing(make_repo: Make) -> None:
+    repo = make_repo()
+    repo.commit({"a.py": HANDLER + lines("a", 5)}, date=day(0))
+    repo.commit({"a.py": lines("a", 5), "b.py": HANDLER + "extra = 1\n"}, date=day(60))
+    close(repo, 80)
+    assert counts(churn(repo)) == (1, 0)
+
+
+def test_a_move_with_an_edit_reworks_the_edited_line_only(make_repo: Make) -> None:
+    repo = make_repo()
+    repo.commit({"a.py": HANDLER + lines("a", 30)}, date=day(0))
+    edited = HANDLER.replace("return value_3", "return compute(value_3)")
+    repo.commit({"a.py": lines("a", 30), "b.py": edited}, date=day(2))
+    close(repo, 30)
+    assert counts(churn(repo)) == (55, 1)
+
+
+def test_a_second_copy_is_new_and_a_short_match_is_no_move(make_repo: Make) -> None:
+    repo = make_repo()
+    repo.commit({"a.py": HANDLER + lines("a", 5) + "return x\n"}, date=day(0))
+    repo.commit(
+        {"a.py": lines("a", 5), "b.py": HANDLER, "c.py": HANDLER, "d.py": "return x\n"},
+        date=day(2),
+    )
+    close(repo, 30)
+    # 30 lines, a copy of 24 and one short line; only the short line was removed.
+    assert counts(churn(repo)) == (55, 1)
+
+
+def test_taking_the_place_of_a_deleted_file_is_a_move(make_repo: Make) -> None:
+    """Git reports this as an edit of b.py, so blame would call every line new."""
+    repo = make_repo()
+    repo.commit({"a.py": lines("a", 12), "b.py": lines("b", 12)}, date=day(0))
+    repo.commit({"a.py": None, "b.py": lines("a", 12)}, date=day(2))
+    close(repo, 30)
+    assert counts(churn(repo)) == (24, 12)

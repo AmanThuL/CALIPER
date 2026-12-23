@@ -13,7 +13,8 @@ import sys
 import pytest
 
 from caliper.engines.codeql import SARIF_ENV, CodeqlEngine
-from caliper.engines.secrets import Level
+from caliper.engines.secrets import Level, SecretsEngine
+from caliper.engines.semgrep import SemgrepEngine
 
 SOURCE = "def view(request):\n    q = request.GET['q']\n    run(q)\n"
 
@@ -89,6 +90,24 @@ def test_security_severity(tree, report, severity, level):
     report(sarif(severity=severity, flow=False))
     (issue,) = data_of(CodeqlEngine().run(tree({"app.py": SOURCE}))).issues
     assert (issue.level, issue.proof) == (level, "pattern")
+
+
+def test_results_in_excluded_files_are_dropped_and_counted(tree, report):
+    report(sarif("vendor/app.py"))
+    ctx = tree({"vendor/app.py": SOURCE, "app.py": SOURCE})
+    assert data_of(CodeqlEngine().run(ctx)).issues == []
+    assert [(n.code, n.path) for n in ctx.notes] == [("CODEQL_EXCLUDED_RESULT", "vendor/app.py")]
+
+
+@pytest.mark.parametrize(
+    ("cwe", "rule_id"),
+    [("089", "SVD-001"), ("078", "SVD-001"), ("079", "SVD-002"), ("918", "SVD-002")],
+)
+def test_only_measured_classes_can_block(tree, svd, report, cwe, rule_id):
+    text = sarif().replace("cwe-089", f"cwe-{cwe}").replace(', "external/cwe/cwe-074"', "")
+    report(text)
+    result = svd(tree({"app.py": SOURCE}), CodeqlEngine(), SemgrepEngine(), SecretsEngine())
+    assert [f.rule_id for f in result.findings if "codeql" in f.evidence["engines"]] == [rule_id]
 
 
 @pytest.mark.parametrize(

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from caliper.core.scoring import churn_ratio, score_chr
 from caliper.engines.history import HistoryData
 from caliper.engines.hub import EngineHub
 from caliper.history.churn import ChurnResult
+from caliper.history.db import utc_text
 from caliper.ingest.context import AnalysisContext
 from caliper.schema.v1_1 import EngineStatus, MetricResult, MetricStatus, Note, Pillar, Scope
 
@@ -81,7 +80,7 @@ class ChurnMetric:
             "baseline_churn": baseline,
             "commits_analysed": churn.commits,
             "end_commit": churn.end_commit,
-            "end_date": datetime.fromtimestamp(churn.end_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date": utc_text(churn.end_time),
             "top_reworked_files": [[f.path, f.reworked, f.added] for f in churn.files],
         }
         notes = []

@@ -10,7 +10,8 @@ from __future__ import annotations
 import posixpath
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cache
 from typing import TYPE_CHECKING
 
 from caliper._version import __version__
@@ -18,17 +19,29 @@ from caliper.engines.base import EngineResult, EngineStatus
 from caliper.engines.staging import ECMA, source_files
 from caliper.graph.ir import ModuleIR
 from caliper.graph.reachability import DeadSpan, find_dead_code
+from caliper.graph.syntax import meets
+from caliper.schema.v1_1 import Scope
 
 if TYPE_CHECKING:
     from caliper.ingest.context import AnalysisContext
 
-__all__ = ["ReachabilityEngine", "ReachabilityReport"]
+__all__ = ["ReachabilityEngine", "ReachabilityReport", "touch_test"]
 
 # Kinds whose verdict depends on what other Python modules mention.
 _PROJECT_KINDS = frozenset(
     {"unused_import", "unused_function", "unused_class", "unused_variable", "unreferenced_symbol"}
 )
 _MCP_PROJECT_FILES = 60
+# Python definitions that something other than Python can name: an entry point in
+# pyproject.toml, a handler in a deployment file, a function called from a template.
+_NAMED_KINDS = frozenset({"unused_function", "unused_class", "unused_variable"})
+_NAMING_FILE = re.compile(
+    r"(\.(toml|ya?ml|json|cfg|ini|conf|env|html?|jinja2?|j2|xml|sh|tf|ipynb|pyx|pxd)"
+    r"|(^|/)(Dockerfile|Makefile|Procfile|Justfile)[^/]*)$",
+    re.IGNORECASE,
+)
+_WORD = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+_LOCKFILE = re.compile(r"(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml)$")
 
 
 @dataclass
@@ -51,6 +64,47 @@ def _needs_project(span: DeadSpan) -> bool:
 
 def _key(span: DeadSpan) -> tuple[str, int, int, str, str]:
     return span.path, span.start_line, span.end_line, span.kind, span.symbol
+
+
+def touch_test(ctx: AnalysisContext) -> Callable[[DeadSpan], bool]:
+    """Whether the change added or modified a line of a span; for asking about many spans."""
+
+    @cache
+    def lines(path: str) -> list[int]:
+        return sorted(ctx.changed_lines(path))
+
+    if ctx.mode is not Scope.PR_DIFF:
+        return lambda _span: True
+    return lambda span: meets(lines(span.path), span.start_line, span.end_line)
+
+
+def _doubt_named(
+    ctx: AnalysisContext, spans: list[DeadSpan], touched: Callable[[DeadSpan], bool]
+) -> list[DeadSpan]:
+    """``spans`` without certainty about definitions that a non-source file names."""
+
+    def name(span: DeadSpan) -> str:
+        """The name to look for, empty if nothing outside the code can use the definition."""
+        eligible = (
+            span.provable and span.kind in _NAMED_KINDS and span.path.endswith((".py", ".pyw"))
+        )
+        return span.symbol.rsplit(".", 1)[-1] if eligible else ""
+
+    names = {n for span in spans if (n := name(span)) and touched(span)}
+    if not names:
+        return spans
+    found: set[str] = set()
+    for path in ctx.head.files():
+        if not _NAMING_FILE.search(path) or _LOCKFILE.search(path) or ctx.is_excluded(path):
+            continue
+        data = ctx.head.read(path) or b""
+        if len(data) <= ctx.policy.limits.max_file_bytes:
+            found |= names & {word.decode() for word in _WORD.findall(data)}
+    reason = "a configuration file or template uses this name"
+    return [
+        replace(span, provable=False, reason=reason) if name(span) in found else span
+        for span in spans
+    ]
 
 
 def _mentioners(
@@ -92,9 +146,9 @@ class ReachabilityEngine:
         report.spans, report.unchecked = self._analyse(
             ctx, targets, ctx.all_source_files(), ctx.head.read, ctx.head_module
         )
-        added = any(
-            s.provable and ctx.touches(s.path, s.start_line, s.end_line) for s in report.spans
-        )
+        touched = touch_test(ctx)
+        report.spans = _doubt_named(ctx, report.spans, touched)
+        added = any(s.provable and touched(s) for s in report.spans)
         if ctx.base is not None and added:
             changed = sorted(
                 change.old_path or change.path

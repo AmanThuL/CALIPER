@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from caliper.core import scoring
+from caliper.core.metrics._hygiene import engines_failed, no_sources
 from caliper.engines.clones import ClonePair, CloneReport, Region
+from caliper.engines.secrets import redact
 from caliper.engines.staging import ECMA, source_files
 from caliper.schema.v1_1 import (
     Confidence,
     Finding,
     MetricResult,
-    MetricStatus,
     Note,
     Pillar,
     Scope,
@@ -25,6 +26,8 @@ __all__ = ["METRIC", "ScMetric"]
 
 _MAX_PAIRS = 25
 _SNIPPET_LINES = 8
+_MAX_LINE = 2_000
+_LINE_CHARS = 200
 _REMEDIATION = "Extract the shared code into one function or module and call it from both places."
 
 
@@ -40,8 +43,10 @@ def _blocks(lines: set[int]) -> list[tuple[int, int]]:
 
 
 def _snippet(ctx: AnalysisContext, path: str, start: int, end: int) -> str:
-    lines = (ctx.head.read(path) or b"").decode("utf-8", "replace").split("\n")
-    return "\n".join(lines[start - 1 : min(end, start + _SNIPPET_LINES - 1)])
+    lines = (ctx.head.read(path) or b"").split(b"\n")[start - 1 : end][:_SNIPPET_LINES]
+    text = b"\n".join(line[:_MAX_LINE] for line in lines).decode("utf-8", "replace")
+    # Redacted as a whole, for keys that span lines, and only then shortened.
+    return "\n".join(line[:_LINE_CHARS] for line in redact(text).split("\n"))
 
 
 def _partner(pairs: list[ClonePair], path: str, lines: set[int]) -> Region | None:
@@ -119,13 +124,7 @@ class ScMetric:
     def compute(self, ctx: AnalysisContext, hub: EngineHub) -> MetricResult:
         paths = source_files(ctx, self.abbr, "python", *ECMA)
         if not paths:
-            return MetricResult.not_run(
-                self.abbr,
-                self.pillar,
-                ctx.mode,
-                "no source files in scope",
-                MetricStatus.NOT_APPLICABLE,
-            )
+            return no_sources(self.abbr, self.pillar, ctx)
         results = hub.run_many(self.engines)
         native, pmd = results["clones"], results["pmd"]
         pmd_required = ctx.policy.engine("pmd").required and ctx.profile != "mcp"
@@ -133,9 +132,7 @@ class ScMetric:
         if pmd.status.is_failure and pmd_required:
             failed.append(pmd)
         if failed or native.data is None:
-            return self._incomplete(
-                ctx, [(r.engine, f"{r.status.value}: {r.detail}") for r in failed]
-            )
+            return engines_failed(self.abbr, self.pillar, ctx, failed)
 
         notes: list[Note] = []
         report: CloneReport = native.data
@@ -192,18 +189,6 @@ class ScMetric:
             values=values,
             findings=findings,
             notes=notes,
-        )
-
-    def _incomplete(self, ctx: AnalysisContext, causes: list[tuple[str, str]]) -> MetricResult:
-        return MetricResult(
-            abbr=self.abbr,
-            pillar=self.pillar,
-            scope=ctx.mode,
-            status=MetricStatus.INCOMPLETE,
-            notes=[
-                Note(code="INCOMPLETE", message=f"{engine}: {detail}", metric=self.abbr)
-                for engine, detail in causes
-            ],
         )
 
 

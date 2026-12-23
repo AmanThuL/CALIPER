@@ -16,6 +16,7 @@ from caliper.history.db import (
     compare_runs,
     default_db_path,
     find_regressions,
+    utc_text,
 )
 from caliper.history.shadow import ShadowLabel, ShadowLog, ShadowRun, default_shadow_path
 from caliper.schema.v1_1 import (
@@ -233,3 +234,24 @@ def test_export_import_round_trip_is_idempotent(tmp_path: Path) -> None:
         target.import_from(tmp_path / "bad.jsonl")
     with pytest.raises(UsageError):
         target.import_from(tmp_path / "missing.jsonl")
+
+
+def test_shadow_records_name_the_repository(tmp_path: Path) -> None:
+    log = ShadowLog(tmp_path / "a.jsonl")
+    log.record_report(report(mode=Scope.PR_DIFF), "1")
+    log.label("1", "COC-001", "agree", fingerprint="0" * 32, repo="web")
+    assert [r.repo for r in log.read().records] == [report().repo, "web"]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"),
+    [
+        (0, "1970-01-01T00:00:00Z"),
+        (-(10**12), "1970-01-01T00:00:00Z"),
+        (253_402_300_799, "9999-12-31T23:59:59Z"),
+        (253_402_300_800, "9999-12-31T23:59:59Z"),
+        (2**63, "9999-12-31T23:59:59Z"),
+    ],
+)
+def test_any_commit_date_has_a_text(seconds: int, text: str) -> None:
+    assert utc_text(seconds) == text

@@ -183,7 +183,8 @@ def test_new_hub_is_reported(change: Change) -> None:
     )
     assert result.values["coupling"] == {"hub.py": {"ce": 16, "ca": 0}}
     assert result.values["hubs"] == {"hub.py": {"ce": 16, "ca": 0}}
-    assert result.score == scoring.score_dep([16], 15)
+    # Averaged over the whole graph, not over the one module that changed.
+    assert result.score == scoring.score_dep([16] + [0] * 18, 15) > scoring.score_dep([16], 15)
 
 
 def test_hub_whose_fan_out_did_not_grow_is_not_reported(change: Change) -> None:
@@ -204,3 +205,20 @@ def test_no_source_at_all(change: Change) -> None:
     ctx = change({"README.md": "a\n"}, {"README.md": "b\n"})
     for abbr in ("MCD", "DEP"):
         assert run(ctx, abbr).status is MetricStatus.NOT_APPLICABLE
+
+
+def test_a_cycle_that_only_resolves_now_is_not_new(change: Change) -> None:
+    base = {
+        "backend/app/a.py": "from app.b import x\ny = 1\n",
+        "backend/app/b.py": "from app.a import y\nx = 1\n",
+    }
+    result = run(change(base, {"backend/app/__init__.py": ""}), "MCD")
+    assert not of(result, "MCD-001")
+    assert result.values["new_cycles"] == 0
+    # A type-only import that becomes a real one does close a cycle.
+    base = {
+        "a.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from b import x\ny = 1\n",
+        "b.py": "from a import y\nx = 1\n",
+    }
+    result = run(change(base, {"a.py": "from b import x\ny = 1\n"}), "MCD")
+    assert len(of(result, "MCD-001")) == 1

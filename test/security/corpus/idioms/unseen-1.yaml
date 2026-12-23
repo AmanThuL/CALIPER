@@ -1,0 +1,995 @@
+# Written after the rules were finished, and first run against them unchanged: all 28
+# vulnerable cases without the prefix "x-" were blocked, and so were 5 of the 50 safe ones.
+# The "x-" cases came with the fixes for those five.
+cases:
+- name: all-chars
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        name = request.args["n"]
+        if not all(c.isalnum() or c == "_" for c in name):
+            abort(400)
+        cur.execute(f"SELECT * FROM {name}")
+- name: celery-execute
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        job = request.get_json()
+        result = task_runner.execute(job["name"], job["args"])
+        return jsonify(result=result)
+- name: datetime
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        from datetime import date
+        day = date.fromisoformat(request.args["d"])
+        cur.execute(f"SELECT * FROM t WHERE d = '{day}'")
+- name: dict-index
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    TOOLS = {'a': 'ls', 'b': 'df'}
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        key = request.form["k"]
+        if key not in TOOLS:
+            return jsonify(error="unknown"), 404
+        subprocess.run(TOOLS[key], shell=True)
+- name: django-form-clean
+  ext: py
+  label: safe
+  code: |
+    from django import forms
+    from django.db import connection
+    class F(forms.Form):
+        n = forms.IntegerField()
+    def v(request):
+        form = F(request.POST)
+        if not form.is_valid():
+            return None
+        with connection.cursor() as c:
+            c.execute("SELECT * FROM t WHERE id = %s", [form.cleaned_data["n"]])
+- name: django-int-path
+  ext: py
+  label: safe
+  code: |
+    from django.db import connection
+    def detail(request, pk):
+        pk = int(pk)
+        with connection.cursor() as c:
+            c.execute("SELECT * FROM t WHERE id = %d" % pk)
+- name: early-return-helper
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    def valid_name(n):
+        return re.fullmatch(r'[a-z]+', n) is not None
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        name = request.args["name"]
+        if not valid_name(name):
+            return "bad", 400
+        subprocess.run(f"useradd {name}", shell=True)
+- name: elastic
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        body = request.get_json()
+        res = es.search(index="a", query={"match": {"t": body["q"]}})
+        return jsonify(res)
+- name: enum-ctor
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from enum import Enum
+    class Mode(Enum):
+        A = 'a'
+        B = 'b'
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        try:
+            mode = Mode(request.args.get("mode"))
+        except ValueError:
+            abort(400)
+        os.system(f"tool --mode {mode.value}")
+- name: env-command
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        env = {**os.environ, "NAME": request.args["n"]}
+        subprocess.run("./deploy.sh", shell=True, env=env)
+- name: eval-model
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        model.eval()
+        df = frame.eval("a + b")
+        return jsonify(model.predict(request.json["x"]))
+- name: fastapi-constr
+  ext: py
+  label: safe
+  code: |
+    import os
+    from fastapi import FastAPI
+    from pydantic import BaseModel, Field
+    app = FastAPI()
+    class Job(BaseModel):
+        name: str = Field(pattern=r"^[a-z]+$")
+    @app.post("/x")
+    def x(job: Job):
+        os.system(f"run {job.name}")
+- name: fastapi-literal-field
+  ext: py
+  label: safe
+  code: |
+    import os
+    from typing import Literal
+    from fastapi import FastAPI
+    from pydantic import BaseModel
+    app = FastAPI()
+    class Job(BaseModel):
+        kind: Literal["a", "b"]
+        n: int
+    @app.post("/x")
+    def x(job: Job):
+        os.system(f"run {job.kind} {job.n}")
+- name: fastapi-path-pattern
+  ext: py
+  label: safe
+  code: |
+    import os
+    from typing import Annotated
+    from fastapi import FastAPI, Path
+    app = FastAPI()
+    @app.get("/x/{name}")
+    def x(name: Annotated[str, Path(pattern="^[a-z0-9]+$")]):
+        os.system(f"run {name}")
+- name: fastapi-regex-query
+  ext: py
+  label: safe
+  code: |
+    import subprocess
+    from fastapi import FastAPI, Query
+    app = FastAPI()
+    @app.get("/x")
+    def x(name: str = Query(..., pattern=r"^[a-z]+$")):
+        subprocess.run(f"make {name}", shell=True)
+- name: getattr-column
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        cols = {c.name for c in User.__table__.columns}
+        sort = request.args.get("sort", "id")
+        if sort not in cols:
+            sort = "id"
+        rows = db.engine.execute(f"SELECT * FROM users ORDER BY {sort}")
+        return jsonify([dict(r) for r in rows])
+- name: hash
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        import hashlib
+        h = hashlib.sha256(request.data).hexdigest()
+        os.system(f"touch /tmp/{h}")
+- name: isdigit
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        uid = request.args.get("id", "")
+        if not uid.isdigit():
+            return "bad", 400
+        cur.execute("SELECT * FROM u WHERE id = " + uid)
+        return jsonify(cur.fetchone())
+- name: join-quote
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        args = [shlex.quote(a) for a in request.args.getlist("a")]
+        subprocess.run("grep " + " ".join(args), shell=True)
+- name: js-array-isarray
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      if (!Array.isArray(req.body.rows)) return res.sendStatus(400);
+      await db.query("INSERT INTO t (a) VALUES ?", [req.body.rows]);
+    });
+- name: js-ejs-file
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    const ejs = require('ejs');
+    app.post("/r", async (req, res) => {
+      res.send(await ejs.renderFile("v.ejs", { q: req.query.q }));
+    });
+- name: js-enum-lookup
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    const CMDS = { a: 'ls' };
+    app.post("/r", async (req, res) => {
+      const cmd = Object.prototype.hasOwnProperty.call(CMDS, req.body.c) ? CMDS[req.body.c] : null;
+      if (!cmd) return res.sendStatus(400);
+      exec(cmd);
+    });
+- name: js-escape-pg
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const col = format.ident(req.query.sort);
+      const r = await pool.query(`SELECT * FROM t ORDER BY ${client.escapeIdentifier(req.query.sort)}`);
+      res.json(r.rows);
+    });
+- name: js-isuuid
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const id = req.params.id;
+      if (!validator.isUUID(id)) return res.sendStatus(400);
+      res.json(await db.query(`SELECT * FROM t WHERE id = '${id}'`));
+    });
+- name: js-joi
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    const schema = Joi.object({ name: Joi.string().alphanum().required() });
+    app.post("/r", async (req, res) => {
+      const { error, value } = schema.validate(req.body);
+      if (error) return res.status(400).json(error);
+      exec(`run ${value.name}`);
+    });
+- name: js-match
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const m = /^(\d+)$/.exec(req.query.id);
+      if (!m) return res.sendStatus(400);
+      res.json(await db.query(`SELECT * FROM t WHERE id = ${m[1]}`));
+    });
+- name: js-orm
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const u = await User.query().where("name", req.query.n).orderBy("id");
+      const k = await knex("t").where({ a: req.query.a }).select("*");
+      const p = await prisma.user.findMany({ where: { name: req.query.n } });
+      res.json({ u, k, p });
+    });
+- name: js-queue
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      await queue.add("job", req.body);
+      await pipeline.exec(req.body);
+      await redis.get(req.query.key);
+      await cache.run(req.body.fn);
+    });
+- name: js-regexp-exec-var
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const re = new RegExp("a+");
+      const m = re.exec(req.body.text);
+      res.json(m);
+    });
+- name: js-replace-all
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const n = req.body.n.replace(/[^a-z0-9]/gi, "");
+      exec("make " + n);
+    });
+- name: js-spawn
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const p = spawn("convert", [req.body.f, "out.png"]);
+      p.on("close", () => res.end());
+    });
+- name: js-sql-tag-prisma
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const r = await prisma.$queryRaw`SELECT * FROM t WHERE a = ${req.query.a}`;
+      res.json(r);
+    });
+- name: js-switch-guard
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const a = req.body.a;
+      switch (a) {
+        case "up":
+        case "down":
+          exec(`svc ${a}`);
+          break;
+        default:
+          res.sendStatus(400);
+      }
+    });
+- name: js-template-render
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      res.render("page", { q: req.query.q });
+    });
+- name: js-typeof-number
+  ext: js
+  label: safe
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const { n } = req.body;
+      if (typeof n !== "number") return res.sendStatus(400);
+      exec(`run ${n}`);
+    });
+- name: logging-execute
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        app.logger.info("select from form %s", request.args.get("a"))
+        registry.execute("SELECT 1")
+- name: pickle-own-file
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    import pickle
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        with open("/srv/model.pkl", "rb") as f:
+            model = pickle.load(f)
+        return jsonify(float(model.predict([request.json["x"]])[0]))
+- name: placeholder-count
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        ids = request.json["ids"]
+        marks = ", ".join(["%s"] * len(ids))
+        cur.execute(f"DELETE FROM t WHERE id IN ({marks})", ids)
+        return "", 204
+- name: re-sub
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        slug = re.sub(r"[^a-z0-9-]", "", request.args["slug"].lower())
+        os.system("deploy " + slug)
+- name: render-var
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from flask import render_template_string
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        return render_template_string("<p>{{ name }}</p>", name=request.args["n"])
+- name: select-builder
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from sqlalchemy import select
+    from .m import db, User
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        stmt = select(User).where(User.name == request.args["n"]).order_by(User.id)
+        return jsonify([u.id for u in db.session.execute(stmt).scalars()])
+- name: shlex-join
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        subprocess.run(shlex.join(["grep", request.args["q"], "f"]), shell=True)
+- name: sqlalchemy-bind
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from sqlalchemy import text
+    from .m import db
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        q = text("SELECT * FROM t WHERE name = :n")
+        rows = db.session.execute(q, {"n": request.args["n"]}).all()
+        return jsonify([dict(r) for r in rows])
+- name: status-in-condition
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        n = request.args.get("n")
+        count = 5 if n else 1
+        os.system(f"ping -c {count} localhost")
+- name: stdin-input
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        subprocess.run("sort | uniq", shell=True, input=request.data)
+- name: tempfile-write
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".txt") as f:
+            f.write(request.data)
+            f.flush()
+            subprocess.run(f"wc {f.name}", shell=True)
+- name: ternary-literal
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        direction = "DESC" if request.args.get("d") == "desc" else "ASC"
+        cur.execute(f"SELECT * FROM t ORDER BY id {direction}")
+        return jsonify(cur.fetchall())
+- name: uuid-obj
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        import uuid
+        ident = uuid.UUID(request.args["id"])
+        cur.execute(f"SELECT * FROM t WHERE id = '{ident}'")
+- name: while-overwritten
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        cmd = request.args.get("c")
+        cmd = "ls"
+        os.system(cmd)
+- name: yaml-safe-loader
+  ext: py
+  label: safe
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    import yaml
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        return jsonify(yaml.load(request.data, Loader=yaml.SafeLoader))
+- name: 502-dill
+  ext: py
+  label: vuln
+  cwe: 502
+  code: |
+    import dill
+    from fastapi import FastAPI, Request
+    app = FastAPI()
+    @app.post("/x")
+    async def x(request: Request):
+        fn = dill.loads(await request.body())
+        return {"r": fn()}
+- name: 502-yaml-full
+  ext: py
+  label: vuln
+  cwe: 502
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    import yaml
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        return jsonify(yaml.load(request.files["f"], Loader=yaml.Loader))
+- name: 78-check-after
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        n = request.args["n"]
+        os.system("run " + n)
+        if n not in ("a", "b"):
+            abort(400)
+- name: 78-dict-store
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        cfg = {"name": request.form["n"]}
+        os.system("build " + cfg["name"])
+- name: 78-format
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        target = request.args.get("t") or "x"
+        subprocess.call("nmap {t}".format(t=target), shell=True)
+- name: 78-js-array-join
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const args = ["-i", req.body.file, "-o", "x"];
+      exec("ffmpeg " + args.join(" "));
+    });
+- name: 78-js-bad-guard
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const f = req.query.f;
+      if (f.indexOf("..") !== -1) console.warn(f);
+      exec("cat " + f);
+    });
+- name: 78-js-concat
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const name = req.body?.name ?? "x";
+      execSync("git clone " + name.trim(), { stdio: "inherit" });
+      res.end();
+    });
+- name: 78-js-spawn-sh
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      spawn("sh", ["-c", `tail ${req.query.f}`]);
+    });
+- name: 78-list-join
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        parts = ["ffmpeg", "-i"]
+        parts.append(request.form["src"])
+        subprocess.check_call(" ".join(parts), shell=True)
+- name: 78-or-guard
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        n = request.args["n"]
+        if n not in ("a", "b") and app.debug:
+            abort(400)
+        os.system("run " + n)
+- name: 78-starlette-form
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    import os
+    from starlette.responses import JSONResponse
+    async def x(request):
+        form = await request.form()
+        os.system("lp " + form["printer"])
+        return JSONResponse({})
+- name: 78-try-swallow
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        n = request.args["n"]
+        try:
+            int(n)
+        except ValueError:
+            pass
+        os.system("run " + n)
+- name: 78-wrong-var-checked
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        name, ext = request.args["n"], request.args["e"]
+        if ext not in ("png", "gif"):
+            abort(400)
+        os.system(f"convert {name}.{ext}")
+- name: 89-js-better
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const row = db.prepare("SELECT * FROM t WHERE id = " + req.query.id).get();
+      res.json(row);
+    });
+- name: 89-js-fastify
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const { rows } = await fastify.pg.query(`SELECT * FROM t WHERE a = '${req.params.a}'`);
+      return rows;
+    });
+- name: 89-js-typeorm
+  ext: js
+  label: vuln
+  cwe: 89
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const r = await dataSource.query("SELECT * FROM t WHERE a = '" + req.body.a + "'");
+      res.json(r);
+    });
+- name: 89-multiline
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        name = request.values["name"]
+        query = """
+            SELECT id
+            FROM users
+            WHERE name = '%s'
+        """ % (name,)
+        cur.execute(query)
+        return jsonify(cur.fetchall())
+- name: 89-nest
+  ext: ts
+  label: vuln
+  cwe: 89
+  code: |
+    import { Controller, Get, Query } from "@nestjs/common";
+    import { DataSource } from "typeorm";
+    @Controller("u")
+    export class U {
+      constructor(private readonly ds: DataSource) {}
+      @Get()
+      find(@Query("name") name: string) {
+        return this.ds.query(`SELECT * FROM users WHERE name = '${name}'`);
+      }
+    }
+- name: 89-next-action
+  ext: ts
+  label: vuln
+  cwe: 89
+  code: |
+    "use server";
+    import { pool } from "./db";
+    export async function rename(formData: FormData) {
+      const name = formData.get("name");
+      await pool.query(`UPDATE users SET name = '${name}' WHERE id = 1`);
+    }
+- name: 89-quote-strip
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        q = request.args["q"].replace("'", "")
+        cur.execute(f"SELECT * FROM t WHERE id = {q}")
+- name: 89-sanic
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from sanic import Sanic, json
+    app = Sanic("a")
+    @app.get("/u/<name>")
+    async def u(request, name):
+        async with app.ctx.pool.acquire() as conn:
+            return json(await conn.fetchrow("SELECT * FROM u WHERE name = '" + name + "'"))
+- name: 89-sqlalchemy-text
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from sqlalchemy import text
+    from .m import db
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        order = request.args.get("order", "id")
+        rows = db.session.execute(text(f"SELECT * FROM t ORDER BY {order}"))
+        return jsonify([dict(r) for r in rows])
+- name: 89-walrus
+  ext: py
+  label: vuln
+  cwe: 89
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        if (q := request.args.get("q")):
+            cur.execute("SELECT * FROM t WHERE a LIKE '%" + q + "%'")
+        return jsonify(cur.fetchall())
+- name: 94-exec
+  ext: py
+  label: vuln
+  cwe: 94
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        ns = {}
+        exec(request.files["f"].read().decode(), ns)
+        return jsonify(list(ns))
+- name: 94-jinja-env
+  ext: py
+  label: vuln
+  cwe: 94
+  code: |
+    from flask import Flask, request, abort, jsonify
+    import os, re, subprocess, shlex
+    app = Flask(__name__)
+    from jinja2 import Environment
+    env = Environment()
+    @app.route("/r", methods=["GET", "POST"])
+    def r():
+        tpl = env.from_string(request.json["template"])
+        return tpl.render(user="a")
+- name: 94-js-hbs
+  ext: js
+  label: vuln
+  cwe: 94
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    const Handlebars = require('handlebars');
+    app.post("/r", async (req, res) => {
+      const t = Handlebars.compile(req.body.template);
+      res.send(t({}));
+    });
+- name: 94-js-settimeout-fn
+  ext: js
+  label: vuln
+  cwe: 94
+  code: |
+    const { exec, execSync, spawn } = require("child_process");
+    app.post("/r", async (req, res) => {
+      const f = new Function("a", "b", req.body.body);
+      res.json(f(1, 2));
+    });
+- name: x-js-local-test
+  ext: js
+  label: safe
+  code: |
+    const { exec } = require("child_process");
+    const ok = (x) => /^[a-z]+$/.test(x);
+    app.get("/", (req, res) => { const a = req.query.a; if (!ok(a)) return res.sendStatus(400); exec("x " + a); });
+- name: x-param-isdigit
+  ext: py
+  label: safe
+  code: |
+    import os
+    from .web import app
+    @app.route("/x/<uid>")
+    def x(uid):
+        if not uid.isdigit():
+            return "bad", 400
+        os.system("run " + uid)
+- name: x-78-js-replace-once
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec } = require("child_process");
+    app.get("/", (req, res) => { exec("x " + req.query.a.replace(/[^a-z]/, "")); });
+- name: x-78-js-replace-other
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec } = require("child_process");
+    app.get("/", (req, res) => { const a = req.query.a.replace(/[^a-z]/g, ""); exec("x " + a + " " + req.query.b); });
+- name: x-78-js-replace-spaces
+  ext: js
+  label: vuln
+  cwe: 78
+  code: |
+    const { exec } = require("child_process");
+    app.get("/", (req, res) => { exec("x " + req.query.a.replace(/\s/g, "")); });
+- name: x-78-pattern-other
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    import os
+    from fastapi import FastAPI, Query
+    app = FastAPI()
+    @app.get("/x")
+    def x(kind: str = Query(..., pattern="^[a-z]+$"), name: str = Query(..., max_length=20)):
+        os.system(f"run {kind} {name}")
+- name: x-78-wrong-digit
+  ext: py
+  label: vuln
+  cwe: 78
+  code: |
+    import os
+    from .web import app
+    @app.route("/x/<uid>/<name>")
+    def x(uid, name):
+        if not uid.isdigit():
+            return "bad", 400
+        os.system("run " + name)

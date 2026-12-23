@@ -91,18 +91,18 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp", specifier = ">=1.9" },
+    { name = "mcp", specifier = ">=1.29" },
     { name = "packaging", specifier = ">=24.0" },
-    { name = "pydantic", specifier = ">=2.8" },
-    { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.390" },
-    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "pydantic", specifier = ">=2.11" },
+    { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.395" },
+    { name = "pyyaml", specifier = ">=6.0.1" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "semgrep", specifier = "==1.190.0" },
-    { name = "tree-sitter", specifier = ">=0.23" },
-    { name = "tree-sitter-javascript", specifier = ">=0.23" },
-    { name = "tree-sitter-python", specifier = ">=0.23" },
+    { name = "tree-sitter", specifier = ">=0.25" },
+    { name = "tree-sitter-javascript", specifier = ">=0.25" },
+    { name = "tree-sitter-python", specifier = ">=0.25" },
     { name = "tree-sitter-typescript", specifier = ">=0.23" },
-    { name = "vulture", specifier = ">=2.13" },
+    { name = "vulture", specifier = ">=2.15" },
 ]
 
 [package.metadata.requires-dev]

@@ -1,0 +1,4 @@
+title: "feat: total a stored order"
+verdict: BLOCK
+exit_code: 1
+rules: [ARCH-001]

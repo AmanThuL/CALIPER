@@ -32,9 +32,9 @@ class Ncs:
             return gap
         functions = over = deepest = 0
         findings = []
-        for module in found.modules:
+        for module, entries in judged_functions(ctx, found.modules):
             maximum = limit(ctx, module.path, "ncs_max_depth")
-            for judged in judged_functions(ctx, module):
+            for judged in entries:
                 function = judged.function
                 functions += 1
                 deepest = max(deepest, function.nesting)

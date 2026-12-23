@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -75,3 +77,13 @@ def test_renames_inside_a_cycle():
 def test_unchanged_graph_has_no_delta(edges):
     delta = compare_cycles(edges, edges)
     assert (delta.new, delta.grown, delta.resolved) == ([], [], [])
+
+
+def test_comparing_many_cycles_takes_linear_time():
+    pairs = {f"a{n}": {f"b{n}"} for n in range(10_000)} | {
+        f"b{n}": {f"a{n}"} for n in range(10_000)
+    }
+    started = time.process_time()
+    delta = compare_cycles(pairs, {**pairs, "x": {"y"}, "y": {"x"}})
+    assert (delta.new, delta.grown, delta.resolved) == ([("x", "y")], [], [])
+    assert time.process_time() - started < 5

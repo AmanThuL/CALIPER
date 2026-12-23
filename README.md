@@ -46,9 +46,14 @@ caliper scan --full --window 14d      # with churn from git history
 caliper init                          # starter policy, contract and shadow-mode CI workflow
 ```
 
-The workflow written by `init` installs whatever the repository variable `CALIPER_PACKAGE_SPEC`
-names, for example `git+https://github.com/OWNER/REPOSITORY@FULL_COMMIT_SHA`. There is no default,
-so that CI never installs an unverified package of the same name.
+The workflow written by `init` has to know a pinned source of Caliper, for example
+`git+https://github.com/OWNER/REPOSITORY@FULL_COMMIT_SHA`. There is no default, so that CI never
+installs an unverified package of the same name. Two ways to name it:
+
+- `caliper init --package-spec SPEC` writes it into the workflow. Use this if you accept pull
+  requests from forks. An unpinned source is refused.
+- The repository variable `CALIPER_PACKAGE_SPEC`, without the option. GitHub does not pass it to
+  pull requests from forks, so their gate fails.
 
 | Command | Purpose |
 | :- | :- |
@@ -82,8 +87,9 @@ verdict but fails open: the run can exit 0. The 0-5 scores in the report are an 
 
 `caliper.policy.yaml` overrides any part of `config/policy.yaml`; `caliper.arch.yaml` declares
 layers, forbidden imports and cycle severity. In `gate`, both are read from the base ref, so a
-change cannot weaken the gate that judges it. Editing them raises CFG-001 (REVIEW). Protect them,
-and the workflow file, with CODEOWNERS.
+change cannot weaken the gate that judges it. A change to either file, to CODEOWNERS, to a
+workflow that calls Caliper or to a file listed in the policy key `governed_paths` raises CFG-001
+(REVIEW). Protect these files, and all of `.github/`, with CODEOWNERS.
 
 ## Use from a coding agent (MCP)
 
@@ -115,7 +121,7 @@ args = ["mcp"]
 - **Uncalibrated.** Every threshold, weight and list is a starting heuristic. The accuracy targets
   of the design (BLOCK precision at least 90 %, at most 0.5 false blocks per 100 PRs) have not
   been measured.
-- **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all text files.
+- **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all files.
 - **API hallucination** is checked for Python only, against the standard library and libraries
   installed in the project's environment.
 - **Type escape hatches** are counted from syntax; Rust is not covered.
@@ -126,6 +132,7 @@ args = ["mcp"]
 - **Smell density** is a static count, not the logit-based Propensity Smelly Score.
 - **Network.** Package checks need the public registries, or offline filters younger than 7 days.
   Without either, the gate is INCOMPLETE.
+- **Licence.** None has been chosen yet, so no rights to use or redistribute are granted.
 - A gate is not a review. A PASS means no rule fired, not that the change is correct.
 
 ## Documentation

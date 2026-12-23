@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,11 @@ __all__ = [
     "default_db_path",
     "find_regressions",
     "state_dir",
+    "utc_text",
 ]
+
+# Last second of year 9999: a commit can carry any date, datetime cannot.
+_LAST_SECOND = 253_402_300_799
 
 # One entry per schema version; never edit a released one, append the next.
 _MIGRATIONS: tuple[tuple[str, ...], ...] = (
@@ -169,6 +174,12 @@ def state_dir(repo: Path | str) -> Path:
 
 def default_db_path(repo: Path | str) -> Path:
     return state_dir(repo) / "history.db"
+
+
+def utc_text(seconds: int) -> str:
+    """ISO 8601 text of a commit date, moved into the years 1970 to 9999."""
+    moment = datetime.fromtimestamp(min(max(seconds, 0), _LAST_SECOND), UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _run_key(report: Report) -> str:

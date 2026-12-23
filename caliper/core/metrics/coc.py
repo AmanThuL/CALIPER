@@ -89,8 +89,8 @@ class Coc:
         elevated = ctx.policy.metrics.coc.excess_threshold
         units = [
             (module, judged, inner)
-            for module in found.modules
-            for judged, inner in outermost(judged_functions(ctx, module), _absorbs)
+            for module, functions in judged_functions(ctx, found.modules)
+            for judged, inner in outermost(functions, _absorbs)
         ]
         scores = [judged.function.cognitive for _, judged, _ in units]
         findings = [f for unit in units if (f := _finding(ctx, *unit, review))]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import textwrap
+import time
 
 import pytest
 from hypothesis import given
@@ -264,3 +265,44 @@ def test_every_complexity_is_attributed_exactly_once(trees) -> None:
     assert not any(a.startswith(b + ".") for a in names for b in names)
     roots = [j.function for j in judged if "." not in j.function.qualname]
     assert sum(c.function.cognitive for c, _ in chosen) == sum(f.cognitive for f in roots)
+
+
+LEGACY = nested_ifs("legacy", 7, "return calm(x)")
+
+
+def test_a_function_moved_to_another_file_is_not_new(change: Change) -> None:
+    base = {"big.py": CALM + LEGACY}
+    moved = {"big.py": CALM, "small.py": "# Taken out of big.\n" + LEGACY}
+    for abbr in ("CoC", "FLOC", "NCS"):
+        result = run(change(base, moved), abbr)
+        assert not [f for f in result.findings if f.severity == "review"]
+    [finding] = run(change(base, moved), "CoC").findings
+    assert finding.rule_id == "COC-002"
+    assert "it was 28 at base" in finding.message
+
+
+def test_moving_does_not_excuse_other_code(change: Change) -> None:
+    base = {"big.py": CALM + LEGACY, "test/test_big.py": nested_ifs("helper", 7)}
+    changes = {
+        "a copy": {"small.py": LEGACY},
+        "an edit": {"big.py": CALM, "small.py": LEGACY.replace("x += 1", "x += 2")},
+        "two arrivals": {"big.py": CALM, "small.py": LEGACY, "other.py": LEGACY},
+        "out of a test": {"test/test_big.py": None, "small.py": nested_ifs("helper", 7)},
+    }
+    for what, head in changes.items():
+        found = of(run(change(base, head), "CoC"), "COC-001")
+        assert len(found) == 1, what
+
+
+def test_moving_a_method_into_a_class_is_not_new(change: Change) -> None:
+    method = "\n".join(f"    {line}" if line else "" for line in HOT.split("\n"))
+    head = {"a.py": CALM, "b.py": f"class Service:\n{method}\n"}
+    assert not of(run(change({"a.py": CALM + HOT}, head), "CoC"), "COC-001")
+
+
+def test_many_small_functions_take_linear_time(change: Change) -> None:
+    source = "".join(f"def f{n}(): return {n}\n" for n in range(40_000))
+    ctx = change({"a.py": "x = 1\n"}, {"b.py": source})
+    started = time.process_time()
+    assert run(ctx, "CoC").values["functions"] == 40_000
+    assert time.process_time() - started < 15  # 8,000 used to take 4 seconds, 120,000 took 775

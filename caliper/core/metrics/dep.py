@@ -1,8 +1,8 @@
 """DEP, coupling complexity (SDD 5.1.4): fan-out (Ce) and fan-in (Ca) between modules.
 
-Type-only imports count as coupling. The score covers the modules in scope (changed ones
-in PR_DIFF), while Ce and Ca are measured on the whole graph. In PR_DIFF a hub is
-reported only if the change raised its fan-out.
+Type-only imports count as coupling. The excess is that of the modules in scope (changed
+ones in PR_DIFF); it is averaged over ``N_modules``, every module of the import graph, as
+SDD 5.1.4 has it. In PR_DIFF a hub is reported only if the change raised its fan-out.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class Dep:
             self.pillar,
             ctx,
             data,
-            score=scoring.score_dep(fan_outs, maximum),
+            score=scoring.score_dep([*fan_outs, *[0] * (len(edges) - len(scope))], maximum),
             findings=findings,
             values={
                 "modules": len(edges),

@@ -1,4 +1,6 @@
-title: "chore: relax the complexity limit"
+# The head raises the complexity limit and adds a function that only the raised limit allows:
+# COC-001 shows that the policy of the base judged the change.
+title: "feat: member discounts"
 verdict: REVIEW
 exit_code: 4
-rules: [CFG-001]
+rules: [CFG-001, COC-001]

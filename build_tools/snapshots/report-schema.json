@@ -75,6 +75,9 @@
           },
           "type": "object"
         },
+        "links": {
+          "type": "integer"
+        },
         "skipped_files": {
           "items": {
             "type": "string"

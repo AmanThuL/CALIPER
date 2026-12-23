@@ -19,6 +19,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from caliper.core.metrics import METRIC_PILLARS
+from caliper.engines.pyright import PyrightEngine
 from caliper.mcp.server import (
     MAX_FINDINGS,
     MAX_RESPONSE_CHARS,
@@ -27,7 +28,7 @@ from caliper.mcp.server import (
     trim_report,
 )
 from caliper.registry.bloom import BloomFilter
-from caliper.schema.v1_1 import MetricResult, Report, Scope, report_json_schema
+from caliper.schema.v1_1 import MetricResult, Note, Report, Scope, report_json_schema
 
 TOOLS = [
     "caliper_gate_diff",
@@ -124,7 +125,7 @@ def test_lists_tools_with_closed_input_schemas(service):
         )
 
 
-def test_gate_diff_remediation_and_cache(service, repo, metric):
+def test_gate_diff_and_remediation(service, repo, metric):
     async def scenario(session):
         clean = await session.call_tool("caliper_gate_diff", {})
         repo.write("app.py", "x = 1\nBAD = 2\n")
@@ -140,18 +141,76 @@ def test_gate_diff_remediation_and_cache(service, repo, metric):
     assert text_of(dirty).startswith("BLOCK")
     jsonschema.validate(dirty.structuredContent, report_json_schema())
     Report.model_validate(dirty.structuredContent)
-    assert again.structuredContent == dirty.structuredContent
-    assert metric.calls == 2, "an unchanged tree is answered from the cache"
+    first, second = dirty.structuredContent, again.structuredContent
+    assert {**second, "generated_at": ""} == {**first, "generated_at": ""}
+    assert metric.calls == 3
     assert fixes.structuredContent["items"][0]["rule_id"] == "PHR-001"
     assert unknown.isError and "not in the last run" in text_of(unknown)
 
 
-def test_cache_is_invalidated_by_an_edit(service, repo, metric):
-    repo.write("app.py", "BAD = 1\n")
+class InstalledMetric(MarkerMetric):
+    """Judges by the installed environment, which git does not track."""
+
+    def compute(self, ctx, hub):
+        self.calls += 1
+        installed = (ctx.repo / ".venv" / "vendorkit").exists()
+        finding = ctx.finding("PHR-001", "vendorkit is not installed", path="app.py", start_line=1)
+        return MetricResult(
+            abbr="PHR",
+            pillar=self.pillar,
+            scope=ctx.mode,
+            score=5.0 if installed else 0.0,
+            findings=[] if installed else [finding],
+        )
+
+
+def test_an_answer_is_never_older_than_the_environment(repo):
+    repo.write(".gitignore", ".venv/\n")
+    repo.write("app.py", "import vendorkit\n")
+    service = CaliperService(repo.path, metrics=[InstalledMetric()], engines={})
     assert call(service, "caliper_gate_diff").structuredContent["verdict"] == "BLOCK"
-    repo.write("app.py", "GOOD = 1\n")
+    repo.write(".venv/vendorkit", "")
     assert call(service, "caliper_gate_diff").structuredContent["verdict"] == "PASS"
-    assert metric.calls == 2
+    (repo.path / ".venv" / "vendorkit").unlink()
+    assert call(service, "caliper_gate_diff").structuredContent["verdict"] == "BLOCK"
+
+
+class ApiMetric(MarkerMetric):
+    engines: tuple[str, ...] = ("pyright",)
+
+
+@pytest.mark.parametrize("invented", [True, False])
+def test_unconfirmed_api_suspects_are_not_reported_as_clean(repo, invented):
+    pytest.importorskip("pyright")
+    package = repo.path / ".venv/lib/python3.13/site-packages/vendorkit"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("def connect(): ...\n")
+    (package / "py.typed").write_text("")
+    repo.write(".gitignore", ".venv/\n")
+    name = "teleport" if invented else "connect"
+    repo.write("app.py", f"import vendorkit\n\nvendorkit.{name}()\n")
+    service = CaliperService(repo.path, metrics=[ApiMetric()], engines={"pyright": PyrightEngine})
+    result = call(service, "caliper_gate_diff")
+    data, text = result.structuredContent, text_of(result)
+    assert data["verdict"] == "PASS", "an open suspicion is not a failure"
+    phr = data["metrics"]["PHR"]
+    open_suspects = [n for n in data["notes"] if n["code"] == "SUSPECTS_UNCONFIRMED"]
+    if invented:
+        assert (phr["status"], phr.get("score")) == ("incomplete", None)
+        assert "vendorkit.teleport" in open_suspects[0]["message"]
+        assert "vendorkit.teleport" in text and "normal merge process" not in text
+    else:
+        assert (phr["status"], phr["score"]) == ("ok", 5.0)
+        assert open_suspects == [] and "teleport" not in text
+
+
+def test_what_limits_the_verdict_survives_many_excluded_files(service, repo):
+    notes = [Note(code="EXCLUDED_CHANGE", message="m", path=f"build/{n}.js") for n in range(300)]
+    limit = Note(code="PARSE_ERROR_APPROVED", message="m")
+    call(service, "caliper_gate_diff")
+    trimmed = trim_report(service._last.model_copy(update={"notes": [*notes, limit]}))
+    codes = [n.code for n in trimmed.notes]
+    assert "PARSE_ERROR_APPROVED" in codes and "TRUNCATED" in codes and len(codes) < 300
 
 
 def test_large_results_are_capped(service, repo):

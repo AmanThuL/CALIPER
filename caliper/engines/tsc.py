@@ -6,7 +6,6 @@ import json
 import re
 import tempfile
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,7 +16,7 @@ from caliper.engines.base import (
     find_tool,
     run_process,
 )
-from caliper.engines.staging import source_files, stage
+from caliper.engines.staging import source_files, stage, tool_version
 
 if TYPE_CHECKING:
     from caliper.ingest.context import AnalysisContext
@@ -50,13 +49,6 @@ class TypeReport:
     unparsed: list[str] = field(default_factory=list)
 
 
-@cache
-def _version(executable: Path) -> str | None:
-    proc = run_process([executable, "--version"], executable.parent, 30)
-    words = proc.stdout_text.split()
-    return words[-1] if proc.returncode == 0 and words else None
-
-
 class TscEngine:
     name = "tsc"
 
@@ -67,7 +59,7 @@ class TscEngine:
         executable = find_tool("tsc", exclude_under=ctx.repo)
         if executable is None:
             return EngineResult(self.name, status=EngineStatus.MISSING, detail="tsc not found")
-        version = _version(executable)
+        version = tool_version(executable)
         timeout = ctx.policy.engine(self.name).timeout_s
         with tempfile.TemporaryDirectory(prefix="caliper-tsc-") as scratch:
             root = Path(scratch).resolve()

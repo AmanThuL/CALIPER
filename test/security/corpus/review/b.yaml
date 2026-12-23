@@ -1,0 +1,305 @@
+# Safe code that earlier rules reported.
+cases:
+  - name: t10-limit-int
+    ext: py
+    label: safe
+    code: |
+      def runs(connection, limit):
+          return connection.execute(f"SELECT id FROM runs LIMIT {int(limit)}")
+  - name: t1-ternary-cond-get
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/u")
+      def u():
+          direction = "DESC" if request.args.get("dir") == "desc" else "ASC"
+          cursor.execute("SELECT id FROM u ORDER BY id " + direction)
+          return "x"
+  - name: t2-dict-get
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      COLUMNS = {"name": "u.name"}
+      @app.route("/u")
+      def u():
+          column = COLUMNS.get(request.args.get("sort"), "u.id")
+          cursor.execute("SELECT id FROM u ORDER BY " + column)
+          return "x"
+  - name: t3-dict-get-var
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      COLUMNS = {"name": "u.name"}
+      @app.route("/u")
+      def u():
+          sort = request.args.get("sort")
+          column = COLUMNS.get(sort, "u.id")
+          cursor.execute("SELECT id FROM u ORDER BY " + column)
+          return "x"
+  - name: t4-ternary-eq
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/u")
+      def u():
+          direction = "DESC" if request.args["dir"] == "desc" else "ASC"
+          cursor.execute("SELECT id FROM u ORDER BY id " + direction)
+          return "x"
+  - name: t5-len-marks
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, request
+      app = Flask(__name__)
+      @app.route("/u")
+      def u():
+          ids = request.json["ids"]
+          marks = ",".join(["%s"] * len(ids))
+          cursor.execute("SELECT id FROM u WHERE id IN (" + marks + ")", ids)
+          return "x"
+  - name: t6-const-tuple
+    ext: py
+    label: safe
+    code: |
+      _FIELDS = ("id", "sha")
+      def load(connection, repo):
+          return connection.execute(f"SELECT {_FIELDS[0]} FROM runs WHERE repo = ?", (repo,))
+  - name: t7-const-join
+    ext: py
+    label: safe
+    code: |
+      _FIELDS = ("id", "sha")
+      _TABLE = "runs"
+      class Store:
+          TABLE = "runs"
+          def a(self, connection, repo):
+              return connection.execute(f"SELECT {', '.join(_FIELDS)} FROM {_TABLE} WHERE repo = ?", (repo,))
+          def b(self, connection, repo):
+              return connection.execute(f"SELECT id FROM {self.TABLE} WHERE repo = ?", (repo,))
+  - name: t8-const-loop
+    ext: py
+    label: safe
+    code: |
+      def counts(connection):
+          out = {}
+          for table in ("runs", "findings"):
+              out[table] = connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+          return out
+  - name: t9-conditional-where
+    ext: py
+    label: safe
+    code: |
+      def runs(connection, repo=None):
+          where, params = "", []
+          if repo:
+              where = " WHERE repo = ?"
+              params.append(repo)
+          return connection.execute(f"SELECT id FROM runs{where}", params)
+  - name: u1-ternary
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const dir = req.query.dir === "desc" ? "DESC" : "ASC";
+        res.json(await db.query(`SELECT * FROM t ORDER BY id ${dir}`));
+      };
+  - name: u2-map-lookup
+    ext: js
+    label: safe
+    code: |
+      const SORT = { name: "u.name", age: "u.age" };
+      module.exports = async (req, res) => {
+        const col = SORT[req.query.sort] || "u.id";
+        res.json(await db.query(`SELECT * FROM u ORDER BY ${col}`));
+      };
+  - name: u3-numeric
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const page = Number(req.query.page) || 1;
+        const size = parseInt(req.query.size, 10) || 20;
+        const from = req.query.page * 20;
+        res.json(await db.query(`SELECT * FROM u LIMIT ${size} OFFSET ${(page - 1) * size}`));
+      };
+  - name: u4-numeric-mul
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const offset = (req.query.page - 1) * 20;
+        res.json(await db.query(`SELECT * FROM u LIMIT 20 OFFSET ${offset}`));
+      };
+  - name: u5-length
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const ids = req.body.ids;
+        const marks = Array(ids.length).fill("?").join(",");
+        res.json(await db.query(`SELECT * FROM u WHERE id IN (${marks})`, ids));
+      };
+  - name: u6-host-port
+    ext: ts
+    label: safe
+    code: |
+      const HOST = process.env.STOCK_HOST;
+      export async function handler(req, res) {
+        const r = await fetch(`http://${HOST}/items/${req.params.id}`);
+        res.json(await r.json());
+      }
+  - name: u7-mapped-values
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const rows = req.body.items;
+        const values = rows.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2})`).join(",");
+        await pool.query(`INSERT INTO items (sku, qty) VALUES ${values}`, rows.flatMap((r) => [r.sku, r.qty]));
+        res.sendStatus(201);
+      };
+  - name: u8-filter-flag
+    ext: js
+    label: safe
+    code: |
+      module.exports = async (req, res) => {
+        const cond = req.query.active ? "WHERE active" : "";
+        res.json(await db.query(`SELECT * FROM u ${cond}`));
+      };
+  - name: v1-log-angle
+    ext: js
+    label: safe
+    code: |
+      module.exports = (req, res) => {
+        console.log(`user <${req.body.email}> signed in, ref <a${req.body.id}>`);
+        const list = `<${req.body.id}>`;
+        res.json({ ok: true });
+      };
+  - name: v2-send-json-ct
+    ext: js
+    label: safe
+    code: |
+      module.exports = (req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(`{"id": ${JSON.stringify(req.params.id)}}`);
+      };
+  - name: v3-csv
+    ext: js
+    label: safe
+    code: |
+      module.exports = (req, res) => {
+        res.set("Content-Type", "text/csv");
+        res.write("id," + req.query.label + "\n");
+        res.end();
+      };
+  - name: v4-fastify-reply
+    ext: ts
+    label: safe
+    code: |
+      export async function getThing(request, reply) {
+        reply.code(404).send({ error: `no thing <b${request.params.id}>` });
+      }
+  - name: w1-dictresp
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, make_response, request
+      app = Flask(__name__)
+      @app.post("/x")
+      def x():
+          name = request.json["name"]
+          return make_response({"name": name}, 201)
+  - name: w2-make-response-tuple
+    ext: py
+    label: safe
+    code: |
+      from flask import Flask, make_response, jsonify, request
+      app = Flask(__name__)
+      @app.post("/x")
+      def x():
+          name = request.json["name"]
+          r = make_response(jsonify({"name": name}), 201)
+          return r
+  - name: w3-django-json
+    ext: py
+    label: safe
+    code: |
+      import json
+      from django.http import HttpResponse
+      def x(request):
+          data = {"q": request.GET["q"]}
+          return HttpResponse(json.dumps(data), content_type="application/json")
+      def y(request):
+          data = {"q": request.GET["q"]}
+          return HttpResponse(json.dumps(data), "application/json")
+  - name: w4-django-csv
+    ext: py
+    label: safe
+    code: |
+      from django.http import HttpResponse
+      def x(request):
+          r = HttpResponse("a," + request.GET["q"], headers={"Content-Type": "text/csv"})
+          return r
+  - name: x1-nested-route
+    ext: py
+    label: safe
+    code: |
+      from pathlib import Path
+      from flask import Flask, abort, request
+      app = Flask(__name__)
+      ROOT = Path("/srv").resolve()
+      @app.route("/f")
+      def f():
+          p = (ROOT / request.args["n"]).resolve()
+          try:
+              p.relative_to(ROOT)
+          except ValueError:
+              abort(404)
+          return p.read_text()
+  - name: x2-realpath-split
+    ext: py
+    label: safe
+    code: |
+      import os
+      from flask import Flask, abort, request
+      app = Flask(__name__)
+      ROOT = "/srv"
+      @app.route("/f")
+      def f():
+          p = os.path.realpath(os.path.join(ROOT, request.args["n"]))
+          if not p.startswith(ROOT + os.sep):
+              abort(404)
+          return open(p).read()
+  - name: x3-lookup-in-db
+    ext: py
+    label: safe
+    code: |
+      from fastapi import FastAPI, HTTPException
+      app = FastAPI()
+      FILES = {"a": "/srv/a.txt"}
+      @app.get("/f/{key}")
+      def f(key: str):
+          path = FILES.get(key)
+          if path is None:
+              raise HTTPException(404)
+          return open(path).read()
+  - name: y1-event-engine
+    ext: py
+    label: safe
+    code: |
+      from fastapi import FastAPI
+      app = FastAPI()
+      @app.post("/rules/{rule_id}/run")
+      async def run(rule_id: str):
+          return await rule_engine.execute(rule_id)
+      @app.post("/pool")
+      async def p(job: str):
+          return worker_pool.execute(job)

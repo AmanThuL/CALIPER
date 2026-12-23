@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib
+from pathlib import Path
+
 import pytest
 
 from caliper.core import scoring
 from caliper.core.metrics import ssd
 from caliper.engines import biome
-from caliper.engines.base import EngineStatus
+from caliper.engines.base import EngineStatus, ProcResult
 from caliper.engines.biome import BiomeEngine
 from caliper.engines.ruff import RuffEngine
 from caliper.engines.staging import stage
@@ -168,3 +171,25 @@ def test_staged_copies_never_leave_the_staging_directory(tmp_path) -> None:
     names = stage(lambda p: head[p].encode(), sorted(head), tmp_path)
     assert sorted(names.values()) == ["../../escape.py", "a/b.py"]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["f000000.py", "f000001.py"]
+
+
+def test_a_smell_on_a_generated_line_is_quoted_in_part(make_ctx, compute) -> None:
+    head = {"a.py": f"def f(x):\n    if x == 42: return [{'1, ' * 50_000}]\n"}
+    result = compute(ssd.METRIC, make_ctx(head))
+    assert result.findings
+    assert max(len(f.model_dump_json()) for f in result.findings) < 2_000
+
+
+@pytest.mark.parametrize("engine", ["ruff", "biome"])
+def test_a_linter_that_stops_early_is_incomplete(make_ctx, compute, engine, monkeypatch) -> None:
+    module = importlib.import_module(f"caliper.engines.{engine}")
+    monkeypatch.setattr(module, "find_tool", lambda *a, **k: Path("/bin/false"))
+    monkeypatch.setattr(
+        module, "run_process", lambda *a, **k: ProcResult((engine,), 2, b"[]", b"no", 1)
+    )
+    head = {"a.py": "x = 1\n", "a.js": "let x = 1;\n"}
+    result = compute(ssd.METRIC, make_ctx(head))
+    assert result.status is MetricStatus.INCOMPLETE and result.score is None
+    assert [n.message for n in result.notes if n.code == "INCOMPLETE"] == [
+        f"{engine}: crashed: exit 2: no"
+    ]

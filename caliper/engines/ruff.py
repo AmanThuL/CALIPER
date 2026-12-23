@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import tempfile
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from caliper.engines.base import EngineResult, EngineStatus, find_tool, run_process
-from caliper.engines.staging import LintReport, Smell, source_files, stage
+from caliper.engines.staging import (
+    LintReport,
+    Smell,
+    crashed,
+    linter_failure,
+    source_files,
+    stage,
+    tool_version,
+)
 
 if TYPE_CHECKING:
     from caliper.ingest.context import AnalysisContext
@@ -31,13 +38,6 @@ _FLAGS = (
 )
 
 
-@cache
-def _version(executable: Path) -> str | None:
-    proc = run_process([executable, "--version"], executable.parent, 30)
-    words = proc.stdout_text.split()
-    return words[-1] if proc.returncode == 0 and words else None
-
-
 class RuffEngine:
     name = "ruff"
 
@@ -50,7 +50,7 @@ class RuffEngine:
         executable = find_tool("ruff", exclude_under=ctx.repo)
         if executable is None:
             return EngineResult(self.name, status=EngineStatus.MISSING, detail="ruff not found")
-        version = _version(executable)
+        version = tool_version(executable)
         timeout = ctx.policy.engine(self.name).timeout_s
         with tempfile.TemporaryDirectory(prefix="caliper-ruff-") as scratch:
             source = Path(scratch).resolve()
@@ -58,13 +58,8 @@ class RuffEngine:
             argv = [executable, *_FLAGS, f"--select={','.join(codes)}", "."]
             proc = run_process(argv, source, timeout)
 
-        def failed(status: EngineStatus, detail: str) -> EngineResult[LintReport]:
-            return EngineResult(self.name, version, status, detail[:500], proc.duration_ms)
-
-        if proc.failure_status is not None:
-            return failed(proc.failure_status, proc.stderr_text)
-        if proc.returncode not in (0, 1):
-            return failed(EngineStatus.CRASHED, f"exit {proc.returncode}: {proc.stderr_text}")
+        if (failure := linter_failure(self.name, version, proc)) is not None:
+            return failure
         report = LintReport()
         unparsed: set[str] = set()
         try:
@@ -77,7 +72,7 @@ class RuffEngine:
                 end = max(line, int(item["end_location"]["row"]))
                 report.smells.append(Smell(path, line, end, item["code"], item["message"]))
         except (ValueError, KeyError, TypeError) as exc:
-            return failed(EngineStatus.CRASHED, f"unparseable ruff output: {exc!r}")
+            return crashed(self.name, version, proc, f"unparseable ruff output: {exc!r}")
         report.smells.sort()
         report.unparsed = sorted(unparsed)
         return EngineResult(self.name, version, duration_ms=proc.duration_ms, data=report)

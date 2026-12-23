@@ -1,0 +1,6 @@
+# The head allows in the contract the import it adds: AEI-001 shows that the contract of the
+# base judged the change.
+title: "feat: total a stored order"
+verdict: REVIEW
+exit_code: 4
+rules: [AEI-001, CFG-001]

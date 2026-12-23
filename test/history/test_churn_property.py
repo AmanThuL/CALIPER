@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import itertools
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from caliper.history.churn import compute_churn
+from caliper.history import churn
 from caliper.ingest.gitio import GitRepo
 
 DAY = 86_400
@@ -185,13 +186,47 @@ def reference(repo, window: int, horizon: int) -> tuple[int, int, int, int]:
 def test_tracker_matches_blame(make_repo, steps: list, window: int, horizon: int) -> None:
     repo = make_repo(name=f"repo{next(_EXAMPLES)}")
     build(History(repo), steps)
-    result = compute_churn(
-        GitRepo(repo.path),
-        "HEAD",
-        window_days=window,
-        horizon_days=horizon,
-        include=lambda _: True,
-        extensions=[".py"],
-    )
+    # Blame does not follow a block that one commit moves, so moves are off here.
+    with patch.object(churn, "_MOVE_MIN_CHARS", 10**9):
+        result = churn.compute_churn(
+            GitRepo(repo.path),
+            "HEAD",
+            window_days=window,
+            horizon_days=horizon,
+            include=lambda _: True,
+            extensions=[".py"],
+        )
     got = (result.added, result.reworked, result.censored_added, result.censored_reworked)
     assert got == reference(repo, window, horizon), repo.git("log", "--graph", "-p", "--all")
+
+
+LINE = st.sampled_from([b"}", b"", b"alpha_value = 1", b"beta_value  = 2", b"beta_value = 2", b"x"])
+RUNS = st.lists(st.lists(LINE, max_size=8), max_size=4)
+
+
+def unpaired(runs: list[list[bytes]], file: int) -> list[churn._Unpaired]:
+    return [
+        churn._Unpaired((file, number), number * 100 + i, text)
+        for number, run in enumerate(runs)
+        for i, text in enumerate(run)
+        if text
+    ]
+
+
+@given(old=RUNS, new=RUNS)
+def test_a_move_pairs_equal_lines_and_uses_each_once(old: list, new: list) -> None:
+    removed, added = unpaired(old, 0), unpaired(new, 1)
+    pairs = churn._moves(removed, added)
+    assert len({(s.region, s.number) for s, _ in pairs}) == len(pairs)
+    assert len({(t.region, t.number) for _, t in pairs}) == len(pairs)
+    assert all(s.text.split() == t.text.split() for s, t in pairs)
+    # Whatever is taken is long enough to be more than a coincidence.
+    letters = sum(sum(chr(c).isalnum() or c == ord("_") for c in t.text) for _, t in pairs)
+    assert not pairs or letters >= churn._MOVE_MIN_CHARS
+
+
+@given(run=st.lists(LINE, min_size=1, max_size=12))
+def test_an_unchanged_block_is_recognised_as_a_whole(run: list[bytes]) -> None:
+    block = [*run, b"def a_name_long_enough_to_count():"]
+    pairs = churn._moves(unpaired([block], 0), unpaired([block], 1))
+    assert len(pairs) == sum(1 for text in block if text)

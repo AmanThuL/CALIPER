@@ -49,21 +49,33 @@ The report lists each cause under `incomplete` with the engine and the reason.
 | Cause | Default | Exit code |
 | :- | :- | :- |
 | Security engine (`semgrep`, `secrets`, `registry`, `integrity`) | fail closed | 3 |
+| Any engine that feeds a BLOCK rule, such as `import_graph` with a `severity: block` contract | fail closed | 3 |
+| File that does not parse (`PARSE_ERROR`) | fail closed | 3, or 0 once approved |
 | Advisory engine (the others) | fail open | unchanged |
 
 To resolve it: run `caliper doctor`; run `install-engines`; check registry access or refresh the
-filters; raise the engine's timeout. The policy keys `enforcement.incomplete_security` and
+filters; raise the engine's timeout.
+
+A `PARSE_ERROR` names file and line. Fix the syntax. Where a second parser accepts the file, the
+cause is advisory and nothing needs doing. If the file is valid and still fails the gate, a person can
+read it and approve the change: the approval clears this cause when it is the only security cause,
+and the report records it. No approval clears a failed engine
+or a file above `limits.max_file_bytes`.
+
+The policy keys `enforcement.incomplete_security` and
 `incomplete_advisory` change the defaults. Do not set security causes to fail open to get a merge
 through.
 
 ## Shadow rollout
 
-1. `caliper init`, then commit the policy, contract and workflow in their own pull request. Add
-   CODEOWNERS entries for all three, and set the repository variable `CALIPER_PACKAGE_SPEC` to a
-   pinned source of Caliper.
+1. `caliper init --package-spec SPEC`, then commit the policy, contract and workflow in their own
+   pull request. `SPEC` is a pinned source of Caliper: `name==version`, `git+https://...@<commit>`
+   or a wheel URL with `#sha256=`. Without the option the workflow reads the repository variable
+   `CALIPER_PACKAGE_SPEC`, which GitHub does not pass to pull requests from forks: their gate
+   fails. Add CODEOWNERS entries for `.github/` and both Caliper files.
 2. The workflow runs `caliper gate --shadow`: it comments and uploads reports and fails nothing.
 3. Collect telemetry. A run enters the shadow log when it is `--shadow`, has `--pr` or `--event`,
-   and judges a committed head. Locally the log is `.git/caliper/shadow.jsonl`; in CI the workflow
+   judges a committed head and is not limited by `--metrics`. Locally the log is `.git/caliper/shadow.jsonl`; in CI the workflow
    uploads it as an artifact, merged with `caliper shadow import`.
 4. Label what reviewers decided:
 
@@ -73,12 +85,31 @@ through.
    caliper shadow label 43 SC-001 missed --path src/orders.py
    ```
 
+   Records carry the repository name, so the logs of several repositories can be merged. Outside a
+   checkout, name it with `--repository`.
 5. `caliper shadow report` compares the labels with the targets.
-6. Enforce: remove `--shadow` and make the job a required check. Keep a rule that has not earned
-   it out of the way with `rules: {SVD-001: {band: BLOCK, enforced: false}}`, which counts it as
-   REVIEW.
+6. Enforce: do the checks below, remove `--shadow` and make the job a required check. Keep a rule
+   that has not earned it out of the way with `rules: {SVD-001: {band: BLOCK, enforced: false}}`,
+   which counts it as REVIEW.
 
-The log holds rule ids, fingerprints and paths, no source text or messages.
+The log holds the repository name, rule ids, fingerprints and paths, no source text or messages.
+
+### Before enforcing
+
+The generated workflow could not be tested on GitHub itself. Verify in a trial repository:
+
+- **Both triggers.** The workflow runs on `pull_request` and on `pull_request_review`, so one commit
+  can have two `gate` check runs. Open a change that needs review (the check fails), approve it, and
+  confirm that the older failed run does not keep the merge blocked. If it does, re-run the failed
+  job after the approval.
+- **A pull request from a fork.** The gate installs Caliper and fails or passes on its merits; the
+  comment is missing because the token is read-only.
+- **A retargeted pull request.** Approve, then change the base branch: the approval must no longer
+  count. This reads the events of the pull request; if they cannot be read, no approval counts.
+- **Who can disable the gate.** `pull_request` runs the workflow of the pull request itself, so
+  CFG-001 cannot report a change that removes the call. Require code owner review for `.github/`, or
+  enforce the workflow with an organization ruleset. Files outside `.github/workflows/` that call
+  Caliper, such as a script or a composite action, belong in `governed_paths`.
 
 ## Calibration
 
@@ -87,10 +118,22 @@ The log holds rule ids, fingerprints and paths, no source text or messages.
 | BLOCK | at least 90 % (PHR-001: 99 %) | at least 75 % | at most 0.5 |
 | REVIEW | at least 50 % | at least 80 % | at most 5 |
 
-`shadow report` answers `insufficient_data` until there is enough to tell: at least 30 labelled
-alerts (100 for PHR-001) and, for the alert budget, 200 PRs for BLOCK rules and 20 for REVIEW.
-Recall is stated only if misses were labelled. The command recommends; it never edits the policy.
-A Caliper release has a stricter bar (`docs/VERSIONING.md`).
+`shadow report` answers `insufficient_data` until there is enough to tell: at least 30 PRs with
+labelled alerts (100 for PHR-001) and, for the alert budget, 200 PRs for BLOCK rules and 20 for
+REVIEW. The command recommends; it never edits the policy. A Caliper release has a stricter bar
+(`docs/VERSIONING.md`).
+
+- **One PR, one sample.** Alerts on one PR are not independent, so a PR counts once per rule. With
+  mixed labels it contributes the share of alerts that were right. Precision and recall are printed
+  with 95 % intervals; with 30 samples these are wide.
+- **Recall.** It is measured only if misses were labelled. A BLOCK rule does not pass without it:
+  label misses, or measure on a corpus with `--benchmark`.
+- **False-alert PRs.** A PR counts when an alert on it was labelled false and none was labelled
+  agree. Unlabelled alerts do not hide it.
+- **Which runs count.** The last run of each PR, plus labelled alerts of its earlier runs under the
+  same policy and version, so that fixing a confirmed finding does not erase it. Only the most
+  recent policy of each repository is judged, else tuning would not show. `--policy-digest DIGEST`
+  or `all` selects others. A mix of policies or versions is announced.
 
 - `--benchmark cases.jsonl` judges a labelled corpus instead. One case per line:
   `{"case": "id", "expected": ["PHR-001"], "actual": []}`.
@@ -99,6 +142,7 @@ A Caliper release has a stricter bar (`docs/VERSIONING.md`).
 
 ## History
 
-`gate` and `scan` record committed runs in `.git/caliper/history.db` (`--no-record` to skip).
+`gate` and `scan` record committed runs in `.git/caliper/history.db` (`--no-record` to skip; runs
+limited by `--metrics` are skipped too).
 `caliper dashboard` writes an HTML page from it. Trends use scans, since a PR run scores only its
 diff. Recording failures never change a result.

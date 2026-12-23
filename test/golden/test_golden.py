@@ -2,7 +2,8 @@
 
 ``sample/<case>/base`` is committed, ``head`` becomes the worktree, and the whole pipeline
 runs with the real engines. Only the package registries are replaced, by a transport that
-knows the names listed in ``expected.yaml``, so the run needs no network.
+knows the names listed in ``expected.yaml`` (or is ``unreachable``), so the run needs no
+network.
 """
 
 from __future__ import annotations
@@ -17,12 +18,14 @@ from urllib.parse import unquote
 import pytest
 import yaml
 
+from caliper.config.loader import load_default_policy
+from caliper.config.models import RuleBand
 from caliper.core.pipeline import ENGINE_NAMES, analyze, engine_factory
 from caliper.engines.registry import RegistryEngine
 from caliper.ingest.context import build_pr_context
 from caliper.ingest.prmeta import build_metadata
-from caliper.registry.clients import HttpResponse
-from caliper.schema.v1_1 import Report, Verdict
+from caliper.registry.clients import HttpResponse, TransportError
+from caliper.schema.v1_1 import ExitCode, Report, Verdict
 
 SAMPLES = Path(__file__).resolve().parents[2] / "sample"
 CASES = sorted(path.parent.name for path in SAMPLES.glob("*/expected.yaml"))
@@ -41,6 +44,12 @@ def _tree(directory: Path) -> dict[str, bytes]:
         for path in sorted(directory.rglob("*"))
         if path.is_file() and "__pycache__" not in path.parts
     }
+
+
+def _unreachable(
+    url: str, headers: Mapping[str, str], timeout: float, max_bytes: int
+) -> HttpResponse:
+    raise TransportError("no route to host")
 
 
 class FakeRegistries:
@@ -81,7 +90,8 @@ def _analyse(case: str, make_repo: Any, cache: Path) -> Report:
     ctx = build_pr_context(repo.path, "HEAD", None, pr=build_metadata(title=expected["title"]))
     registry = ctx.policy.registry.model_copy(update={"cache_dir": str(cache)})
     ctx.policy = ctx.policy.model_copy(update={"registry": registry})
-    transport = FakeRegistries(expected.get("packages", {}))
+    packages = expected.get("packages", {})
+    transport = _unreachable if packages == "unreachable" else FakeRegistries(packages)
     engines = {name: engine_factory(name) for name in ENGINE_NAMES}
     engines["registry"] = lambda: RegistryEngine(transport, clock=lambda: NOW, environ={})
     return analyze(ctx, engines=engines)
@@ -107,19 +117,17 @@ def test_golden_repository(case: str, make_repo: Any, tmp_path: Path) -> None:
 
 
 def test_every_failure_mode_has_a_golden_repository() -> None:
-    covered = {rule for case in CASES for rule in _expected(case)["rules"]}
-    required = {
-        "PHR-001",
-        "AEI-001",
-        "MCD-001",
-        "TIR-001",
-        "TIR-002",
-        "SVD-001",
-        "SC-001",
-        "CFG-001",
+    expected = [_expected(case) for case in CASES]
+    covered = {rule for case in expected for rule in case["rules"]}
+    blocking = {
+        rule_id
+        for rule_id, rule in load_default_policy().rules.items()
+        if rule.band is RuleBand.BLOCK
     }
-    assert required <= covered
-    assert any(_expected(case)["verdict"] == "PASS" for case in CASES)
+    review = {"AEI-001", "CFG-001", "COC-001", "MCD-001", "SC-001", "TIR-002"}
+    assert blocking | review | {"PHR-002"} <= covered
+    assert {case["verdict"] for case in expected} == {verdict.value for verdict in Verdict}
+    assert {case["exit_code"] for case in expected} == set(ExitCode) - {ExitCode.ERROR}
 
 
 def _stable(report: Report, root: Path) -> dict[str, Any]:
