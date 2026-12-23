@@ -7,7 +7,7 @@ for each finding. It never imports or runs the analysed code, and no model takes
 Current version: `1.0.0b1`
 
 **This is a beta.** No rule or threshold has been calibrated on real pull requests. Run it in
-shadow mode until you have measured it on your own repository (`docs/OPERATIONS.md`).
+shadow mode until you have measured it on your own repository ([Rolling Out](wiki/Rolling-Out.md)).
 
 It checks, for Python and TypeScript/JavaScript:
 
@@ -17,7 +17,7 @@ It checks, for Python and TypeScript/JavaScript:
 - new import cycles and violations of declared layers
 - clones, high cognitive complexity, God Modules, dead code, type escape hatches
 
-Formulas and thresholds are in `docs/METRICS.md`.
+[What It Checks](wiki/What-It-Checks.md) lists every rule.
 
 ## Install
 
@@ -91,30 +91,15 @@ change cannot weaken the gate that judges it. A change to either file, to CODEOW
 workflow that calls Caliper or to a file listed in the policy key `governed_paths` raises CFG-001
 (REVIEW). Protect these files, and all of `.github/`, with CODEOWNERS.
 
-## Use from a coding agent (MCP)
+## Use from a coding agent
 
-`caliper mcp` serves `caliper_gate_diff`, `caliper_check_packages`, `caliper_explain_rule`,
-`caliper_get_remediation` and `caliper_schema`. See `docs/AGENTS.md`.
-
-Claude Code:
+`caliper mcp` lets Claude Code, Cursor or Codex check a change before proposing it. For Claude Code:
 
 ```bash
 claude mcp add caliper -- caliper mcp
 ```
 
-Cursor, in `.cursor/mcp.json`:
-
-```json
-{ "mcpServers": { "caliper": { "command": "caliper", "args": ["-C", "${workspaceFolder}", "mcp"] } } }
-```
-
-Codex, in `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.caliper]
-command = "caliper"
-args = ["mcp"]
-```
+Other clients and a text for your `CLAUDE.md`: [Coding Agents](wiki/Coding-Agents.md).
 
 ## Limits
 
@@ -123,7 +108,7 @@ args = ["mcp"]
   been measured on pull requests.
 - **Injection flows** were right in 59 of 70 cases on code the rules had not seen, and found 59 of
   122 flaws. That is why SVD-001 is not enforced, and why a pass does not show that code is free of
-  vulnerabilities (`docs/METRICS.md`).
+  vulnerabilities ([Accuracy](wiki/Accuracy.md)).
 - **Test gaming.** Of 73 hacks the rules had not seen, 48 were reported, but only 6 of the 36 that
   deserve a BLOCK were proven. TIR-001 is not enforced either: it asks for review.
 - **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all files.
@@ -142,13 +127,12 @@ args = ["mcp"]
 
 ## Documentation
 
-| File | Content |
+Start with the [wiki](wiki/Home.md): short pages with diagrams. It is written in `wiki/` and published
+to the GitHub wiki with `uv run python build_tools/publish_wiki.py --push`.
+
+| | |
 | :- | :- |
-| `docs/METRICS.md` | Formulas, thresholds, rules, evidence tiers |
-| `docs/AGENTS.md` | Integrating coding agents |
-| `docs/OPERATIONS.md` | Offline use, budgets, INCOMPLETE, shadow rollout, calibration |
-| `docs/VERSIONING.md` | Versions and releases |
-| `docs/SCHEMA_CHANGELOG.md` | Report schema changes |
-| `docs/REFERENCES.md` | Research behind each metric |
-| `docs/DESIGN.md` | Design decisions |
-| `CONTRIBUTING.md`, `CHANGELOG.md` | Working on Caliper; release history |
+| Use it | [Getting Started](wiki/Getting-Started.md), [Verdicts](wiki/Verdicts.md), [What It Checks](wiki/What-It-Checks.md), [Rolling Out](wiki/Rolling-Out.md), [Troubleshooting](wiki/Troubleshooting.md) |
+| Understand it | [How It Works](wiki/How-It-Works.md), [Accuracy](wiki/Accuracy.md), [Releases](wiki/Releases.md) |
+| Look things up | [Metrics](wiki/Metrics-Reference.md), [Operations](wiki/Operations-Reference.md), [Versioning](wiki/Versioning-Standard.md), [Design](wiki/Design-Decisions.md), [report schema changes](docs/SCHEMA_CHANGELOG.md) |
+| Work on it | [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md) |

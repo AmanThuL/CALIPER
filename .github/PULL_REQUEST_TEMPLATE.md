@@ -2,7 +2,7 @@
 
 ## Release impact
 
-See `docs/VERSIONING.md` section 4. Tick one.
+See `wiki/Versioning-Standard.md` section 4. Tick one.
 
 - [ ] MAJOR: the default gate gets stricter or protects less, or a public contract is removed or
       changes meaning

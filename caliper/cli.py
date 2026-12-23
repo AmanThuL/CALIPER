@@ -307,7 +307,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def versions() -> dict[str, str | int]:
-    """Every version that decides what a report means (docs/VERSIONING.md)."""
+    """Every version that decides what a report means (wiki/Versioning-Standard.md)."""
     return {
         "tool": __version__,
         "report_schema": SCHEMA_VERSION,

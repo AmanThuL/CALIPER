@@ -19,7 +19,7 @@ rules:
   PHR-007: {band: REVIEW}            # UNPROVEN_PACKAGE: the registry does not know it, nor is it disproved
   # Security
   # Critical Top-25 CWE with taint proof. On code it had not seen it was right too rarely to
-  # block (docs/METRICS.md); enforce it once your own calibration supports it.
+  # block (wiki/Metrics-Reference.md); enforce it once your own calibration supports it.
   SVD-001: {band: BLOCK, enforced: false}
   SVD-002: {band: REVIEW}            # high-severity heuristic, or critical without proof
   SVD-003: {band: warning}           # medium severity
@@ -27,7 +27,7 @@ rules:
   SVD-005: {band: BLOCK}             # secret whose format proves it real
   # Test integrity
   # Confirmed oracle hack. It proved too few of the hacks it had not seen to block
-  # (docs/METRICS.md); enforce it once your own calibration supports it.
+  # (wiki/Metrics-Reference.md); enforce it once your own calibration supports it.
   TIR-001: {band: BLOCK, enforced: false}
   TIR-002: {band: REVIEW}            # assertion deleted, commented out or neutralised
   TIR-003: {band: REVIEW}            # skip / xfail added

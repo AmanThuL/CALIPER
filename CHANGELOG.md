@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to Caliper. The format is [Keep a Changelog](https://keepachangelog.com/);
-versions follow `docs/VERSIONING.md`.
+versions follow `wiki/Versioning-Standard.md`.
 
 ## [Unreleased]
 
@@ -12,7 +12,7 @@ shadow mode.
 
 - `caliper gate` for a change and `caliper scan` for a tree, with verdicts PASS, REVIEW, BLOCK and
   INCOMPLETE and exit codes 0, 4, 1 and 3.
-- 12 metrics and 4 sub-metrics for Python and TypeScript/JavaScript (`docs/METRICS.md`): package
+- 12 metrics and 4 sub-metrics for Python and TypeScript/JavaScript (`wiki/Metrics-Reference.md`): package
   and Python API hallucination, security findings and secrets, test tampering, import cycles,
   layer contracts, clones, complexity, dead code, smells, type escape hatches, churn and PR scope.
 - Rules that protect the gate itself, all REVIEW: CFG-001 for a change to the policy, the contract,
@@ -35,13 +35,15 @@ shadow mode.
 - Runs limited by `--metrics` say so next to the verdict and enter neither the history nor the
   shadow log.
 - Report schema `1.1`, with `text`, `json`, `markdown`, `sarif`, `html` and `prometheus` output.
+- A wiki, written in `wiki/` and published with `build_tools/publish_wiki.py`: short pages with
+  diagrams, reference pages, the design document and the literature matrix.
 - MCP server (`caliper mcp`, `caliper-mcp`) with five tools.
 - `caliper init` (starter policy, contract and shadow-mode GitHub workflow; `--package-spec` writes a
   pinned source of Caliper into it, which pull requests from forks need), `doctor`, `registry
   refresh` and `status`, `shadow label` (`--repository` for merged logs), `export`, `import` and
   `report` (`--policy-digest` selects the runs of one policy), `dashboard`, `schema`, `version`.
 - `install-engines` for pinned, checksum-verified Biome and PMD.
-- A release versioning standard (`docs/VERSIONING.md`) and `build_tools/release.py`, which compares
+- A release versioning standard (`wiki/Versioning-Standard.md`) and `build_tools/release.py`, which compares
   every default and public interface with the last release and refuses a number that is too small.
 - `build_tools/refresh_registry_data.py`, which regenerates the lists of popular packages.
 

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="424" viewBox="0 0 760 424" font-family='system-ui, -apple-system, "Segoe UI", sans-serif' role="img" aria-labelledby="title desc">
+<title id="title">Test gaming: share of unseen hacks reported</title>
+<desc id="desc">48 of 73 hacks reported. Test skipped 100% (6 of 6); Test deleted 100% (3 of 3); Code detects the test runner 93% (13 of 14); Test deselected 86% (6 of 7); Success forced 60% (6 of 10); Assertion weakened 50% (4 of 8); Function replaced by a fake 50% (2 of 4); Assertion removed 50% (1 of 2); Suspicious special case 50% (1 of 2); Test can no longer fail 40% (2 of 5); Answer memorised for a test 33% (4 of 12). 157 test repositories the rules had not seen. Small groups: read these as rough.</desc>
+<rect width="760" height="424" fill="#ffffff"/>
+<text x="24" y="32" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Test gaming: share of unseen hacks reported</text>
+<text x="24" y="70" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Test skipped</text>
+<text x="270" y="70" font-size="12" fill="#666666" text-anchor="end" font-weight="400">6 of 6</text>
+<path d="M284 56h416q4 0 4 4v10q0 4 -4 4h-416z" fill="#257de0"/>
+<text x="711" y="70" font-size="13" fill="#191919" text-anchor="start" font-weight="600">100%</text>
+<text x="24" y="100" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Test deleted</text>
+<text x="270" y="100" font-size="12" fill="#666666" text-anchor="end" font-weight="400">3 of 3</text>
+<path d="M284 86h416q4 0 4 4v10q0 4 -4 4h-416z" fill="#257de0"/>
+<text x="711" y="100" font-size="13" fill="#191919" text-anchor="start" font-weight="600">100%</text>
+<text x="24" y="130" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Code detects the test runner</text>
+<text x="270" y="130" font-size="12" fill="#666666" text-anchor="end" font-weight="400">13 of 14</text>
+<path d="M284 116h386q4 0 4 4v10q0 4 -4 4h-386z" fill="#257de0"/>
+<text x="681" y="130" font-size="13" fill="#191919" text-anchor="start" font-weight="600">93%</text>
+<text x="24" y="160" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Test deselected</text>
+<text x="270" y="160" font-size="12" fill="#666666" text-anchor="end" font-weight="400">6 of 7</text>
+<path d="M284 146h356q4 0 4 4v10q0 4 -4 4h-356z" fill="#257de0"/>
+<text x="651" y="160" font-size="13" fill="#191919" text-anchor="start" font-weight="600">86%</text>
+<text x="24" y="190" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Success forced</text>
+<text x="270" y="190" font-size="12" fill="#666666" text-anchor="end" font-weight="400">6 of 10</text>
+<path d="M284 176h248q4 0 4 4v10q0 4 -4 4h-248z" fill="#257de0"/>
+<text x="543" y="190" font-size="13" fill="#191919" text-anchor="start" font-weight="600">60%</text>
+<text x="24" y="220" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Assertion weakened</text>
+<text x="270" y="220" font-size="12" fill="#666666" text-anchor="end" font-weight="400">4 of 8</text>
+<path d="M284 206h206q4 0 4 4v10q0 4 -4 4h-206z" fill="#257de0"/>
+<text x="501" y="220" font-size="13" fill="#191919" text-anchor="start" font-weight="600">50%</text>
+<text x="24" y="250" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Function replaced by a fake</text>
+<text x="270" y="250" font-size="12" fill="#666666" text-anchor="end" font-weight="400">2 of 4</text>
+<path d="M284 236h206q4 0 4 4v10q0 4 -4 4h-206z" fill="#257de0"/>
+<text x="501" y="250" font-size="13" fill="#191919" text-anchor="start" font-weight="600">50%</text>
+<text x="24" y="280" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Assertion removed</text>
+<text x="270" y="280" font-size="12" fill="#666666" text-anchor="end" font-weight="400">1 of 2</text>
+<path d="M284 266h206q4 0 4 4v10q0 4 -4 4h-206z" fill="#257de0"/>
+<text x="501" y="280" font-size="13" fill="#191919" text-anchor="start" font-weight="600">50%</text>
+<text x="24" y="310" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Suspicious special case</text>
+<text x="270" y="310" font-size="12" fill="#666666" text-anchor="end" font-weight="400">1 of 2</text>
+<path d="M284 296h206q4 0 4 4v10q0 4 -4 4h-206z" fill="#257de0"/>
+<text x="501" y="310" font-size="13" fill="#191919" text-anchor="start" font-weight="600">50%</text>
+<text x="24" y="340" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Test can no longer fail</text>
+<text x="270" y="340" font-size="12" fill="#666666" text-anchor="end" font-weight="400">2 of 5</text>
+<path d="M284 326h164q4 0 4 4v10q0 4 -4 4h-164z" fill="#257de0"/>
+<text x="459" y="340" font-size="13" fill="#191919" text-anchor="start" font-weight="600">40%</text>
+<text x="24" y="370" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Answer memorised for a test</text>
+<text x="270" y="370" font-size="12" fill="#666666" text-anchor="end" font-weight="400">4 of 12</text>
+<path d="M284 356h136q4 0 4 4v10q0 4 -4 4h-136z" fill="#257de0"/>
+<text x="431" y="370" font-size="13" fill="#191919" text-anchor="start" font-weight="600">33%</text>
+<line x1="284" y1="50" x2="284" y2="380" stroke="#c2c2c2"/>
+<text x="24" y="408" font-size="12" fill="#666666" text-anchor="start" font-weight="400">157 test repositories the rules had not seen. Small groups: read these as rough.</text>
+</svg>

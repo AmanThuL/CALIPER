@@ -58,6 +58,7 @@ include = [
     "sample",
     "build_tools",
     "docs",
+    "wiki",
     "README.md",
     "CHANGELOG.md",
     "pyproject.toml",

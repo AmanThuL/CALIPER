@@ -1,4 +1,4 @@
-"""Release tooling for the versioning standard in docs/VERSIONING.md.
+"""Release tooling for the versioning standard in wiki/Versioning-Standard.md.
 
 Version rules are in release_versions.py, the compared contracts in release_contracts.py and
 their classification in release_classify.py. Reads and edits files in the repository. It never
@@ -236,7 +236,7 @@ def stage_problems(
     if not (root / report).is_file():
         problems.append(
             f"{version} enforces BLOCK rules without a calibration report: {', '.join(newly)}. "
-            f"Commit {report} (docs/VERSIONING.md, stage gates) or ship them with "
+            f"Commit {report} (wiki/Versioning-Standard.md, stage gates) or ship them with "
             "`enforced: false`."
         )
     if stage is None and not any(n.release == base.release and stage_of(n) == "rc" for n in tags):

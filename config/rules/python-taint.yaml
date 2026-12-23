@@ -10,7 +10,7 @@
 # the syntax tree in caliper/engines/taint, by the rule's `kind`.
 #
 # Confidence decides the rule: `high` is SVD-001, `medium` SVD-002 (review). Path traversal, SSRF
-# and XSS stay at medium until measured precision supports more; see docs/METRICS.md.
+# and XSS stay at medium until measured precision supports more; see wiki/Metrics-Reference.md.
 rules:
   - id: py.sql-injection
     languages: [python]

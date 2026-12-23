@@ -12,7 +12,7 @@ Evidence tiers:
 - **Caliper heuristic (uncalibrated)**: a threshold, weight or curve chosen by Caliper. No
   publication supports the number.
 
-Every threshold and scoring coefficient in `docs/METRICS.md` is a Caliper heuristic.
+Every threshold and scoring coefficient in [Metrics Reference](Metrics-Reference.md) is a Caliper heuristic.
 
 | Reference | Tier | What it reports | What Caliper takes from it | What is Caliper's own |
 | :- | :- | :- | :- | :- |

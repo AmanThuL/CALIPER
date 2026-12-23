@@ -10,7 +10,7 @@ Each contract has its own version. They move independently, within the limits in
 | Axis | Form | Source of truth | Current |
 | :- | :- | :- | :- |
 | Product | SemVer 2.0 meaning, PEP 440 spelling | `caliper/_version.py` | `1.0.0b1` |
-| Report schema | `MAJOR.MINOR` | `SCHEMA_VERSION`, `docs/SCHEMA_CHANGELOG.md` | `1.1` |
+| Report schema | `MAJOR.MINOR` | `SCHEMA_VERSION`, [`docs/SCHEMA_CHANGELOG.md`](../docs/SCHEMA_CHANGELOG.md) | `1.1` |
 | Policy file, architecture contract, `languages.yaml` | integer `version:` | the file; shipped default in `config/` | `1` |
 | MCP tool contract | the product version | `caliper/mcp/server.py` | product |
 | Tracking database | integer | `caliper/history/db.py` | with the file |
@@ -118,7 +118,7 @@ Why this strictness: a gate that starts failing builds after a routine upgrade g
 
 - **Report schema.** MINOR adds optional fields or enum values; MAJOR removes, renames or retypes.
   A schema MAJOR requires a product MAJOR; a schema MINOR requires at least a product MINOR.
-  Every change gets a `docs/SCHEMA_CHANGELOG.md` entry. A released schema version is frozen.
+  Every change gets a [`docs/SCHEMA_CHANGELOG.md`](../docs/SCHEMA_CHANGELOG.md) entry. A released schema version is frozen.
   The published JSON Schema rejects unknown fields, so consumers MUST read `schema_version` and
   validate with the matching schema, or ignore fields they do not know.
 - **Policy and contract `version:`.** Increases only when a previously valid file would be
@@ -149,7 +149,7 @@ A PATCH release needs no stages: its entry criterion is that CI and `release.py 
 | Stage | Entry criteria | What may still change |
 | :- | :- | :- |
 | alpha | Builds; tests pass | Anything |
-| beta | Every in-scope feature of `docs/DESIGN.md` section 1 is implemented; CI is green on all supported Pythons; golden fixtures pass; known limits are documented | Anything, listed in the changelog. Run in shadow mode |
+| beta | Every in-scope feature of [Design Decisions](Design-Decisions.md) section 1 is implemented; CI is green on all supported Pythons; golden fixtures pass; known limits are documented | Anything, listed in the changelog. Run in shadow mode |
 | rc | Calibration targets below are met and recorded in `docs/calibration/X.Y.Z.md`; no open false-BLOCK defect; interfaces in section 3 frozen | Fixes only |
 | final | At least 14 days of pilot use of the last rc with no new false BLOCK; no interface change since that rc; each enforced BLOCK rule approved by name in the calibration report | - |
 

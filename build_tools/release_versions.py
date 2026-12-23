@@ -1,6 +1,6 @@
 """Version spellings, the release stages and what a set of commits calls for.
 
-docs/VERSIONING.md sections 2 and 7. Used by release.py.
+wiki/Versioning-Standard.md sections 2 and 7. Used by release.py.
 """
 
 from __future__ import annotations

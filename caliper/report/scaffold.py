@@ -65,7 +65,7 @@ _WORKFLOW = r"""# Caliper in shadow mode: it reports on every pull request and b
 # A pull request can edit this file, and any workflow with a job named "gate" can satisfy
 # that check. Protect all of .github/, the Caliper policy and the contract with CODEOWNERS
 # and required code-owner review, or run this workflow from an organisation ruleset
-# (required workflows). Read docs/OPERATIONS.md of Caliper before you enforce.
+# (required workflows). Read wiki/Operations-Reference.md of Caliper before you enforce.
 name: caliper
 
 on:

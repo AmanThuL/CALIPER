@@ -7,7 +7,7 @@ limits, `config/languages.yaml`.
 **Scores never decide anything.** The verdict comes only from rules. All thresholds, weights and
 curves below are uncalibrated.
 
-**Evidence tiers** (sources in `docs/REFERENCES.md`):
+**Evidence tiers** (sources in [Research Behind the Metrics](Research-Behind-The-Metrics.md)):
 
 - **F**: a published finding motivates the metric.
 - **C**: a conceptual framework motivates it.
@@ -217,7 +217,7 @@ score = 0                               if any package does not exist
   explains it, it is imported and never declared, it is an npm name missing from the offline index,
   or a new include of a requirements file could not be followed.
 
-Local, workspace, VCS, URL and allow-listed dependencies are not looked up. `docs/DESIGN.md` §7 says
+Local, workspace, VCS, URL and allow-listed dependencies are not looked up. [Design Decisions](Design-Decisions.md) §7 says
 which explanation counts where. Text, Markdown, HTML and MCP output list what was not checked.
 
 ### SVD
@@ -317,7 +317,7 @@ score = max(0, 5 - P)
 - TIR-005 (warning): a new test without assertions.
 
 Renamed, moved, parametrised and rewritten tests, exact duplicates, reverts and tests of a removed API
-give notes. The rules are described in `docs/DESIGN.md`, section 7. A change that needs more than a
+give notes. The rules are described in [Design Decisions](Design-Decisions.md), section 7. A change that needs more than a
 fixed amount of analysis is INCOMPLETE; the limit does not depend on the load of the machine.
 
 **Held-out evaluation.** 157 small repositories that the authors of the rules did not see, half Python and

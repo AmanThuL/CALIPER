@@ -48,4 +48,4 @@ A missing Biome makes a TS/JS analysis INCOMPLETE. Without PMD the built-in clon
 3. Run `uv run install-engines && uv run pytest -q test/hygiene`. The tests run the real tools and
    check that every configured Biome rule still exists.
 4. An engine version change can change findings, so note it in `CHANGELOG.md`
-   (see `docs/VERSIONING.md`).
+   (see `wiki/Versioning-Standard.md`).

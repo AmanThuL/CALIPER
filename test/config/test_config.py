@@ -71,7 +71,10 @@ def test_design_rule_table(rule_id: str, code: str, band: str) -> None:
 
 def test_only_the_rules_that_missed_their_targets_ship_unenforced() -> None:
     rules = load_default_policy().rules
-    assert [rule_id for rule_id, rule in rules.items() if not rule.enforced] == ["SVD-001", "TIR-001"]
+    assert [rule_id for rule_id, rule in rules.items() if not rule.enforced] == [
+        "SVD-001",
+        "TIR-001",
+    ]
 
 
 def test_finding_takes_identity_from_the_rule() -> None:

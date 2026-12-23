@@ -1,6 +1,6 @@
 name: Release
 
-# Runs on a release tag (docs/VERSIONING.md). It repeats every check for the tagged commit
+# Runs on a release tag (wiki/Versioning-Standard.md). It repeats every check for the tagged commit
 # itself, so nothing depends on an earlier run. Nothing is published unless every job before
 # it succeeds. PyPI publishing is off until the repository variable PYPI_PUBLISH is "true".
 on:

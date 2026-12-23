@@ -1,7 +1,7 @@
 # Report schema changelog
 
 The report schema is versioned `MAJOR.MINOR`, separately from the product
-(`docs/VERSIONING.md` section 6). Every report carries `schema_version`. Print the JSON Schema of
+(`wiki/Versioning-Standard.md` section 6). Every report carries `schema_version`. Print the JSON Schema of
 the installed release with `caliper schema`; the committed copy that releases are checked against
 is `build_tools/snapshots/report-schema.json`.
 

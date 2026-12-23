@@ -44,8 +44,13 @@ caliper gate --offline        # no live lookups
 Each engine has a timeout in the policy (`engines.<name>.timeout_s`). A timeout is an engine
 failure, never an empty result.
 
-The design targets (95th percentile) are under 3 s for an MCP diff run, 30 s for a CI gate and
-5 minutes for a full scan. They have not been measured on real repositories.
+| Run | Target (95th percentile) | Measured |
+| :- | :- | :- |
+| Check by a coding agent (MCP) | 3 s | 2.0 to 5.0 s |
+| `caliper gate` | 30 s | 6.2 to 8.4 s |
+| `caliper scan` | 5 min | 18 s |
+
+Measured on an idle machine and one Python repository of 101,000 lines.
 
 ## INCOMPLETE
 
@@ -104,7 +109,7 @@ list it as "would block, not enforced", `verdict` is BLOCK, `effective_verdict` 
 code is 4. A sign-off (`--approved`) clears it. Verified secrets are SVD-005, which is enforced.
 
 Its precision on code it had not seen was 84 %, below the 90 % that a BLOCK needs, and it differs a
-lot between kinds of code (`docs/METRICS.md`). Your code decides:
+lot between kinds of code ([Metrics Reference](Metrics-Reference.md)). Your code decides:
 
 1. Label every SVD-001 alert `agree` or `false_alert`, and what it overlooked `missed`.
 2. Wait until `caliper shadow report` lists SVD-001 under "meet the targets and may be enforced".
@@ -149,7 +154,7 @@ The generated workflow could not be tested on GitHub itself. Verify in a trial r
 `shadow report` answers `insufficient_data` until there is enough to tell: at least 30 PRs with
 labelled alerts (100 for PHR-001) and, for the alert budget, 200 PRs for BLOCK rules and 20 for
 REVIEW. The command recommends; it never edits the policy. A Caliper release has a stricter bar
-(`docs/VERSIONING.md`).
+([Versioning Standard](Versioning-Standard.md)).
 
 - **One PR, one sample.** Alerts on one PR are not independent, so a PR counts once per rule. With
   mixed labels it contributes the share of alerts that were right. Precision and recall are printed
@@ -174,3 +179,19 @@ REVIEW. The command recommends; it never edits the policy. A Caliper release has
 limited by `--metrics` are skipped too).
 `caliper dashboard` writes an HTML page from it. Trends use scans, since a PR run scores only its
 diff. Recording failures never change a result.
+
+## JSON report
+
+The JSON report (schema `1.1`, `caliper schema`) carries:
+
+| Field | Content |
+| :- | :- |
+| `verdict` | Full precedence result |
+| `enforcement` | `effective_verdict`, `exit_code`, `mode`, `approved`, `unenforced_rules` |
+| `triggers` | Rules that fired, with `rule_id`, `code`, `band`, `count`, `fingerprints` |
+| `findings` | `fingerprint`, `rule_id`, `path`, `start_line`, `message`, `evidence`, `remediation` |
+| `incomplete` | Engines that did not run, and why |
+| `notes` | What was not covered |
+
+A fingerprint identifies a finding across runs. Exact versioning guarantees are in
+the [Versioning Standard](Versioning-Standard.md).

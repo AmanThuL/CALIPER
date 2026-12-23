@@ -1,4 +1,4 @@
-"""build_tools/release.py: the versioning standard of docs/VERSIONING.md."""
+"""build_tools/release.py: the versioning standard of wiki/Versioning-Standard.md."""
 
 from __future__ import annotations
 

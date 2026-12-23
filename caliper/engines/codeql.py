@@ -38,7 +38,7 @@ SARIF_ENV = "CALIPER_CODEQL_SARIF"
 _MAX_SARIF_BYTES = 50_000_000
 _CWE_TAG = re.compile(r"external/cwe/cwe-0*(\d+)$")
 _TOP_CWES = (89, 78, 94, 22, 918, 79, 502)
-# Classes whose precision was measured to be high enough to block, see docs/METRICS.md. A
+# Classes whose precision was measured to be high enough to block, see wiki/Metrics-Reference.md. A
 # result of another class asks for review however precise its query claims to be.
 _BLOCKING_CWES = frozenset({77, 78, 89, 94, 95, 96, 502, 564, 1336})
 _SUITES = {

@@ -347,8 +347,8 @@ still count as protection. The time limit of the engine is a last safety net.
 high confidence in a Top-25 CWE is SVD-001. Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
 
 *SVD-001 is not enforced.* The two were one rule, but their evidence differs: a checksum proves a secret, while a traced flow
-depends on what the analysis knows of the code. On a held-out set the flows had a precision of 84 % (`docs/METRICS.md`), below the
-90 % a BLOCK needs. A repository enforces the rule when its own calibration supports it (`docs/OPERATIONS.md`).
+depends on what the analysis knows of the code. On a held-out set the flows had a precision of 84 % ([Metrics Reference](Metrics-Reference.md)), below the
+90 % a BLOCK needs. A repository enforces the rule when its own calibration supports it ([Operations Reference](Operations-Reference.md)).
 
 *Classes.* High confidence is rule metadata. Command injection, code injection, unsafe deserialisation, and SQL injection with SQL
 text in the flow have it. XSS, SSRF and path traversal do not (SVD-002, REVIEW); a class moves up when data shows its precision.

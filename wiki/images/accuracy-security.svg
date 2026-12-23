@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="314" viewBox="0 0 760 314" font-family='system-ui, -apple-system, "Segoe UI", sans-serif' role="img" aria-labelledby="title desc">
+<title id="title">Security: how often Caliper is right, and how much it finds</title>
+<desc id="desc">Realistic service code: 100% of alerts right (27 of 27, target 90%), 75% of dangerous flaws caught (27 of 36, target 75%). CodeQL test cases: 100% of alerts right (17 of 17, target 90%), 39% of dangerous flaws caught (17 of 44, target 75%). OWASP Benchmark (Python): 58% of alerts right (15 of 26, target 90%), 36% of dangerous flaws caught (15 of 42, target 75%).</desc>
+<rect width="760" height="314" fill="#ffffff"/>
+<text x="24" y="32" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Security: how often Caliper is right, and how much it finds</text>
+<text x="24" y="54" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Test sets that the authors of the rules had not seen</text>
+<text x="24" y="145" font-size="13" fill="#191919" text-anchor="start" font-weight="400">Realistic service code</text>
+<text x="24" y="205" font-size="13" fill="#191919" text-anchor="start" font-weight="400">CodeQL test cases</text>
+<text x="24" y="265" font-size="13" fill="#191919" text-anchor="start" font-weight="400">OWASP Benchmark (Python)</text>
+<text x="224" y="88" font-size="13" fill="#191919" text-anchor="start" font-weight="600">Alerts that were right</text>
+<line x1="224" y1="126" x2="224" y2="154" stroke="#c2c2c2"/>
+<path d="M224 130h191q4 0 4 4v12q0 4 -4 4h-191z" fill="#257de0"/>
+<text x="426" y="145" font-size="13" fill="#191919" text-anchor="start" font-weight="600">100%</text>
+<text x="224" y="167" font-size="12" fill="#666666" text-anchor="start" font-weight="400">27 of 27 alerts</text>
+<line x1="224" y1="186" x2="224" y2="214" stroke="#c2c2c2"/>
+<path d="M224 190h191q4 0 4 4v12q0 4 -4 4h-191z" fill="#257de0"/>
+<text x="426" y="205" font-size="13" fill="#191919" text-anchor="start" font-weight="600">100%</text>
+<text x="224" y="227" font-size="12" fill="#666666" text-anchor="start" font-weight="400">17 of 17 alerts</text>
+<line x1="224" y1="246" x2="224" y2="274" stroke="#c2c2c2"/>
+<path d="M224 250h108.5q4 0 4 4v12q0 4 -4 4h-108.5z" fill="#257de0"/>
+<text x="343.5" y="265" font-size="13" fill="#191919" text-anchor="start" font-weight="600">58%</text>
+<text x="224" y="287" font-size="12" fill="#666666" text-anchor="start" font-weight="400">15 of 26 alerts</text>
+<line x1="399.5" y1="118" x2="399.5" y2="302" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="399.5" y="112" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">target 90%</text>
+<text x="496" y="88" font-size="13" fill="#191919" text-anchor="start" font-weight="600">Dangerous flaws caught</text>
+<line x1="496" y1="126" x2="496" y2="154" stroke="#c2c2c2"/>
+<path d="M496 130h142.2q4 0 4 4v12q0 4 -4 4h-142.2z" fill="#257de0"/>
+<text x="649.2" y="145" font-size="13" fill="#191919" text-anchor="start" font-weight="600">75%</text>
+<text x="496" y="167" font-size="12" fill="#666666" text-anchor="start" font-weight="400">27 of 36 flaws</text>
+<line x1="496" y1="186" x2="496" y2="214" stroke="#c2c2c2"/>
+<path d="M496 190h71.3q4 0 4 4v12q0 4 -4 4h-71.3z" fill="#257de0"/>
+<text x="578.3" y="205" font-size="13" fill="#191919" text-anchor="start" font-weight="600">39%</text>
+<text x="496" y="227" font-size="12" fill="#666666" text-anchor="start" font-weight="400">17 of 44 flaws</text>
+<line x1="496" y1="246" x2="496" y2="274" stroke="#c2c2c2"/>
+<path d="M496 250h65.6q4 0 4 4v12q0 4 -4 4h-65.6z" fill="#257de0"/>
+<text x="572.6" y="265" font-size="13" fill="#191919" text-anchor="start" font-weight="600">36%</text>
+<text x="496" y="287" font-size="12" fill="#666666" text-anchor="start" font-weight="400">15 of 42 flaws</text>
+<line x1="642.2" y1="118" x2="642.2" y2="302" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="642.2" y="112" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">target 75%</text>
+</svg>

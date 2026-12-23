@@ -8,7 +8,7 @@
 
 None of them is independent. The rules were corrected against every one, so the figures
 printed here show that nothing regressed. They do not estimate precision or recall on
-other code; for that, see the measurement on published packages in docs/METRICS.md.
+other code; for that, see the measurement on published packages in wiki/Metrics-Reference.md.
 
 A case is one file with the tier it belongs in: BLOCK (SVD-001) for the classes whose
 precision allows it, REVIEW (SVD-002) for the others, nothing for safe code. ``tier: review``

@@ -1,4 +1,4 @@
-"""Which release number a contract change needs: docs/VERSIONING.md section 4 as code.
+"""Which release number a contract change needs: wiki/Versioning-Standard.md section 4 as code.
 
 Changes to known keys are judged here. A change to any other default of the policy or the
 language profiles is *undecided*: nobody has said yet whether it can fail a merge, so
