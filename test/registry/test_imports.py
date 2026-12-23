@@ -124,6 +124,42 @@ def test_a_directory_without_source_leaves_a_note(analyse) -> None:
     assert "IMPORT_MATCHES_DIRECTORY" in {n.code for n in result.notes}
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {f"docs/{GHOST}/x.md": ""},
+        {"x/pyproject.toml": f'[project]\nname = "{GHOST}"\nversion = "1"\n'},
+    ],
+)
+def test_a_path_that_the_change_adds_explains_no_import(analyse, extra) -> None:
+    source = {"a.py": f"import {GHOST}\n"}
+    (finding,) = analyse({}, {**extra, **source}).findings
+    assert (finding.rule_id, finding.path) == ("PHR-007", "a.py")
+    assert "this change adds a path of that name" in finding.message
+    assert analyse({}, {f"lib/{GHOST}/x.py": "", **source}).findings == []
+
+
+def test_generated_protocol_modules(analyse) -> None:
+    source = {"a.py": "import zz_api_pb2\nimport zz_api_pb2_grpc\n"}
+    noted = analyse({}, source)
+    assert noted.findings == []
+    assert "GENERATED_IMPORT_NOT_CHECKED" in {n.code for n in noted.notes}
+    for known in ({"proto/zz-api.proto": ""}, {"zz_api_pb2.py": "", "zz_api_pb2_grpc.py": ""}):
+        found = analyse({}, {**known, **source})
+        assert "GENERATED_IMPORT_NOT_CHECKED" not in {n.code for n in found.notes}
+
+
+def test_computed_imports_leave_a_note(analyse) -> None:
+    base = {"a.py": "import importlib\nimportlib.import_module(OLD)\n"}
+    head = {
+        "a.py": base["a.py"] + "importlib.import_module(NEW)\n",
+        "b.ts": "import(path);\nimport('./a');\n",
+        "tests/test_a.py": "__import__(NAME)\n",
+    }
+    (note,) = [n for n in analyse(base, head).notes if n.code == "IMPORT_NAME_COMPUTED"]
+    assert note.message.startswith("2 import(s)") and note.message.endswith(": a.py:3, b.ts:1")
+
+
 def test_a_shared_namespace_is_not_taken_for_checked(analyse, registry) -> None:
     registry.add_pypi("google-zz-widgets")
     source = {"a.py": "import google.zz_widgets\n"}
@@ -204,6 +240,24 @@ def test_an_alias_explains_the_name_it_defines_below_it(analyse, config, text, r
     base = {"package.json": PACKAGE, config: text.replace("%s", GHOST)}
     result = analyse(base, {"src/a.ts": f'import x from "{GHOST}";\n'})
     assert rules(result) == {GHOST: rule}
+
+
+def test_an_npm_name_needs_a_path_of_the_base(analyse) -> None:
+    path, source = {f"{GHOST}/readme.md": ""}, {"src/a.ts": f'import x from "{GHOST}";\n'}
+    base = {"package.json": PACKAGE}
+    assert rules(analyse({**base, **path}, source)) == {GHOST: "PHR-006"}
+    assert rules(analyse(base, {**path, **source})) == {GHOST: "PHR-007"}
+    stray = {f"x/{GHOST}/package.json": json.dumps({"name": GHOST})}
+    assert rules(analyse(base, {**stray, **source})) == {GHOST: "PHR-007"}
+
+
+def test_a_new_member_of_the_workspace_can_be_imported(analyse) -> None:
+    base = {"package.json": json.dumps({"workspaces": ["packages/*"]}), "src/a.ts": ""}
+    head = {
+        "packages/x/package.json": json.dumps({"name": GHOST}),
+        "src/a.ts": f'import x from "{GHOST}";\n',
+    }
+    assert analyse(base, head).findings == []
 
 
 def test_npm_specifiers_declare_what_they_import(analyse) -> None:

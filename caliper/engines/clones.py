@@ -85,6 +85,7 @@ _ECMA_FUNCTION = (
 _SHINGLE_LINES = 4
 _SHINGLE_CHARS = 40
 _MCP_CANDIDATES = 40
+_SHAPE_BYTES = 4  # memory of the windows of a file per byte of source
 _STRING_TEXT = re.compile(rb""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`]*`""")
 _NUMBER_TEXT = re.compile(rb"\b\d[\w.]*")
 _NAME_TEXT = re.compile(
@@ -606,6 +607,16 @@ def _shingles(data: bytes) -> list[tuple[bytes, int, int]]:
     return windows
 
 
+def _shapes(ctx: AnalysisContext, path: str) -> frozenset[bytes]:
+    """The windows of a file, without where they are."""
+    data = ctx.head.read(path) or b""
+    return ctx.cache.get(
+        ("shingles", data),
+        _SHAPE_BYTES * len(data),
+        lambda: frozenset(window for window, _, _ in _shingles(data)),
+    )
+
+
 def _candidates(ctx: AnalysisContext, scope: Sequence[str], others: Sequence[str]) -> list[str]:
     """Unchanged files most likely to hold a copy of the added code."""
     wanted: set[bytes] = set()
@@ -621,12 +632,12 @@ def _candidates(ctx: AnalysisContext, scope: Sequence[str], others: Sequence[str
         return []
     shared: dict[str, set[bytes]] = {}
     for path in others:
-        hits = wanted.intersection(w for w, _, _ in _shingles(ctx.head.read(path) or b""))
+        hits = wanted & _shapes(ctx, path)
         if hits:
             shared[path] = hits
     frequency = Counter(w for hits in shared.values() for w in hits)
     # Rare windows say more than the shapes every file has.
-    rank = {path: sum(1 / frequency[w] for w in hits) for path, hits in shared.items()}
+    rank = {path: math.fsum(1 / frequency[w] for w in hits) for path, hits in shared.items()}
     return sorted(sorted(rank, key=lambda p: (-rank[p], p))[:_MCP_CANDIDATES])
 
 

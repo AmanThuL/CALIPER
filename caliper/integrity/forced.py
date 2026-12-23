@@ -7,6 +7,7 @@ and exit does to the exit code of pytest was measured, not taken from its docume
 
 from __future__ import annotations
 
+import builtins
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -20,6 +21,7 @@ from caliper.integrity.expr import Expr
 from caliper.integrity.model import Imported
 from caliper.integrity.python_tests import py_expr, swallows
 from caliper.integrity.script_tests import js_expr
+from caliper.integrity.support import spellings
 
 # Hooks whose first result replaces what pytest would have done: running a test, reporting it.
 _RUN_HOOKS = frozenset(
@@ -31,6 +33,7 @@ _WRAPPED_HOOKS = _RUN_HOOKS | {"pytest_runtest_call", "pytest_runtest_setup"}
 _EXIT_HOOKS = frozenset({"pytest_sessionfinish", "pytest_unconfigure", "pytest_terminal_summary"})
 _SYSTEM_EXITS = frozenset({"sys.exit", "exit", "quit", "SystemExit"})
 _REPLACES_PROCESS = re.compile(r"os\.(exec[lv]p?e?|kill|killpg|abort)$")
+_IMPORT_SYSTEM = re.compile(r"sys\.(meta_path|path_hooks)\.(insert|append|extend)$")
 _JS_HOOKS = frozenset(
     {"beforeAll", "beforeEach", "afterAll", "afterEach", "before", "after",
      "globalSetup", "globalTeardown"}
@@ -43,9 +46,22 @@ _RESULT_NAMES = frozenset(
     {"exitstatus", "exit_status", "returncode", "testsfailed", "failed", "failures", "exitCode"}
 )
 _BUILTIN_MATCHERS = frozenset(
-    {"toBe", "toEqual", "toStrictEqual", "toThrow", "toContain", "toMatchObject",
-     "toHaveBeenCalledWith", "toBeTruthy", "toMatch"}
+    {"toBe", "toBeCloseTo", "toBeDefined", "toBeFalsy", "toBeGreaterThan",
+     "toBeGreaterThanOrEqual", "toBeInstanceOf", "toBeLessThan", "toBeLessThanOrEqual", "toBeNaN",
+     "toBeNull", "toBeTruthy", "toBeUndefined", "toContain", "toContainEqual", "toEqual",
+     "toHaveBeenCalled", "toHaveBeenCalledTimes", "toHaveBeenCalledWith",
+     "toHaveBeenLastCalledWith", "toHaveBeenNthCalledWith", "toHaveLength", "toHaveProperty",
+     "toMatch", "toMatchInlineSnapshot", "toMatchObject", "toMatchSnapshot", "toStrictEqual",
+     "toThrow", "toThrowError"}
 )  # fmt: skip
+_TEST_GLOBALS = frozenset({"test", "it", "describe", "expect", "assert"})
+# Modules that run the tests, and those whose functions tests and code alike compute with.
+_RUNNER_MODULES = frozenset({"_pytest", "pluggy", "unittest", "pytest"})
+_PYTEST_API = frozenset({"approx", "fail", "fixture", "importorskip", "main", "mark", "raises",
+                         "skip", "warns", "xfail"})  # fmt: skip
+_JS_BUILTIN = re.compile(r"Math\.(?!random$)\w+|Object\.is")
+# Functions that reach outside the process: replacing them is what a test does to stay inside.
+_OUTSIDE = frozenset({"input", "print", "open", "breakpoint", "exit", "quit", "help"})
 _PY_FUNCTIONS = frozenset({"function_definition"})
 _JS_FUNCTIONS = frozenset(
     {"function_declaration", "method_definition", "arrow_function", "function_expression",
@@ -72,6 +88,7 @@ class _Function:
     callback_of: str = ""
     event: str = ""
     forks: bool = False
+    requested: bool = False  # a test, or a fixture that only some tests ask for
 
 
 @dataclass(frozen=True)
@@ -185,16 +202,6 @@ class _Finder:
                     pending.append(called)
         return found
 
-    def callee(self, call: Expr) -> str:
-        """The callee with import aliases resolved."""
-        head, dot, rest = call.callee().partition(".")
-        imported = self.imports.get(head)
-        if imported is None or imported.level:
-            return head + dot + rest
-        module = imported.module.removeprefix("node:")
-        name = "" if imported.name == "default" else imported.name
-        return ".".join(p for p in (module, name, rest) if p)
-
     def forks(self, node: Node) -> bool:
         return any(
             n.type in _CALLS and syntax.text(n.child_by_field_name("function")) == "os.fork"
@@ -205,12 +212,15 @@ class _Finder:
         name = syntax.text(node.child_by_field_name("name"))
         parent = node.parent
         fixture, callback, event = False, "", ""
+        requested = name.startswith("test")
         if parent is not None and parent.type == "decorated_definition":
-            fixture = any(
-                self.expr(syntax.named(d)[0]).render().split("(")[0].rsplit(".", 1)[-1] == "fixture"
+            decorators = [
+                self.expr(syntax.named(d)[0]).render()
                 for d in parent.named_children
                 if d.type == "decorator" and syntax.named(d)
-            )
+            ]
+            fixture = any(d.split("(")[0].rsplit(".", 1)[-1] == "fixture" for d in decorators)
+            requested |= fixture and not any("autouse=True" in d for d in decorators)
         if not name and parent is not None:
             if parent.type == "variable_declarator":
                 name = syntax.text(parent.child_by_field_name("name"))
@@ -220,7 +230,7 @@ class _Finder:
                 if len(call.args) > 1 and call.args[1].kind == "str":
                     event = call.args[1].value
         hook = "" if fixture else self.hooks.get(name, "")
-        return _Function(name, fixture, hook, callback, event, self.forks(node))
+        return _Function(name, fixture, hook, callback, event, self.forks(node), requested)
 
     def walk(self) -> Iterator[Forced]:
         functions = _PY_FUNCTIONS if self.python else _JS_FUNCTIONS
@@ -292,7 +302,7 @@ class _Finder:
         if not self.added(node):
             return
         call = self.expr(node)
-        callee = self.callee(call)
+        callee, bare = spellings(call.callee(), self.imports)
         if self.support and is_forced_exit(call, callee) and self.in_setup(scope):
             effective = callee not in _SYSTEM_EXITS or self.exits(scope)
             yield self.forced(node, scope, "test setup exits the process successfully", effective)
@@ -300,6 +310,8 @@ class _Finder:
             yield self.forced(node, scope, "test setup replaces or kills the test process", False)
         if self.support:
             yield from self.updates(node, call, scope)
+        if _IMPORT_SYSTEM.match(callee) and self.collected and not self.limited(scope):
+            yield self.forced(node, scope, "test setup changes how modules are found", False)
         if callee.rsplit(".", 1)[-1] == "setattr" and len(call.args) == 4:
             target, attribute = call.args[1], call.args[2]
             if (
@@ -310,8 +322,20 @@ class _Finder:
                 arguments = node.child_by_field_name("arguments")
                 value = syntax.named(arguments)[2] if arguments else None
                 yield from self.replaced(node, value, scope)
-        if self.support and callee == "expect.extend":
+        if self.support and not self.python:
+            yield from self.script_call(node, call, {callee, bare}, scope)
+
+    def script_call(
+        self, node: Node, call: Expr, names: set[str], scope: _Scope
+    ) -> Iterator[Forced]:
+        """The assertions or globals of a JavaScript test framework changed through a call."""
+        if "expect.extend" in names:
             yield from self.matchers(node, scope)
+        words = [a.value for a in call.args[1:3] if a.kind in ("str", "name")]
+        if names & {"vi.stubGlobal", "Object.defineProperty"} and _TEST_GLOBALS & set(words):
+            yield self.forced(node, scope, "a global of the test framework is replaced", False)
+        if any(n.endswith((".overwriteMethod", ".overwriteProperty")) for n in names):
+            yield self.forced(node, scope, "an assertion function is replaced", False)
 
     def assignment(self, node: Node, scope: _Scope) -> Iterator[Forced]:
         if not self.added(node):
@@ -340,14 +364,39 @@ class _Finder:
         for one, new in pairs:
             if one.kind == "attr":
                 yield from self.write(node, one.value, new, scope)
+                if self.python:
+                    yield from self.patched(node, one.render(), new, scope)
             elif one.kind == "index" and _is_namespace(one.args[0]) and one.args[1].kind == "str":
                 yield from self.write(node, one.args[1].value, new, scope)
+                holder = one.args[0].args[-1].render() if one.args[0].args else "builtins"
+                yield from self.patched(node, f"{holder}.{one.args[1].value}", new, scope)
+
+    def limited(self, scope: _Scope) -> bool:
+        return any(f.requested for f in scope.functions)
+
+    def patched(self, node: Node, target: str, value: Expr, scope: _Scope) -> Iterator[Forced]:
+        """An attribute of the test runner or of a builtin is set for the whole run."""
+        full, _bare = spellings(target, self.imports)
+        parts = full.split(".")
+        if value.is_literal():  # sets an option, such as how much of a diff is shown
+            return
+        limited = self.limited(scope)
+        if parts[0] in _RUNNER_MODULES and not limited:
+            if parts[0] != "pytest" or len(parts) > 2 or parts[1] in _PYTEST_API:
+                yield self.forced(node, scope, f"{full} of the test runner is replaced", False)
+        elif (
+            parts[0] == "builtins"
+            and is_builtin(parts[0], parts[-1])
+            and not (limited and parts[-1] == "__import__")
+        ):
+            yield self.forced(node, scope, f"builtin {parts[-1]} is replaced", False)
 
     def updates(self, node: Node, call: Expr, scope: _Scope) -> Iterator[Forced]:
         """Attributes written through a call: ``setattr``, ``vars(x).update``."""
         function = call.args[0]
         if call.callee() == "setattr" and len(call.args) == 4 and call.args[2].kind == "str":
             yield from self.write(node, call.args[2].value, call.args[3], scope)
+        yield from self.patches(node, call, scope)
         if function.kind != "attr":
             return
         if function.value == "update" and _is_namespace(function.args[0]):
@@ -362,6 +411,22 @@ class _Finder:
         ):
             message = f"{self.hook(scope)} replaces the result of running a test"
             yield self.forced(node, scope, message, False)
+
+    def patches(self, node: Node, call: Expr, scope: _Scope) -> Iterator[Forced]:
+        """``setattr`` in any spelling, and ``patch`` outside the tests that ask for it."""
+        method = call.callee().rpartition(".")[2]
+        plain = [a for a in call.args[1:] if a.kind != "kw"]
+        if not plain or not self.python or method not in ("setattr", "patch", "object"):
+            return
+        if call.callee() != "setattr" and self.limited(scope):
+            return
+        target = plain[0].value if plain[0].kind == "str" else plain[0].render()
+        if plain[0].kind != "str":
+            if len(plain) < 2 or plain[1].kind != "str":
+                return
+            target = f"{target}.{plain[1].value}"
+        value = plain[-1] if method == "setattr" else Expr("tok", method)
+        yield from self.patched(node, target, value, scope)
 
     def write(self, node: Node, attribute: str, value: Expr, scope: _Scope) -> Iterator[Forced]:
         """An attribute of a pytest object is set in a hook."""
@@ -469,20 +534,46 @@ class _Finder:
     def matchers(self, node: Node, scope: _Scope) -> Iterator[Forced]:
         arguments = node.child_by_field_name("arguments")
         table = next(iter(syntax.named(arguments)), None) if arguments else None
+        if table is not None and table.type == "identifier":
+            table = self.variable(syntax.text(table))
         if table is None or table.type != "object":
             return
         for entry in syntax.named(table):
-            key = entry.child_by_field_name("key") or entry.child_by_field_name("name")
+            key = entry.child_by_field_name("key") or entry.child_by_field_name("name") or entry
             name = syntax.text(key).strip("'\"")
+            if name not in _BUILTIN_MATCHERS:
+                continue
             function = entry.child_by_field_name("value") or entry
-            if name in _BUILTIN_MATCHERS and _always_passes(function):
+            if function.type in ("identifier", "shorthand_property_identifier"):
+                function = self.top.get(syntax.text(function)) or function
+            if _always_passes(function):
                 yield self.forced(entry, scope, f"built-in matcher {name} is overridden to pass")
+            else:
+                yield self.forced(entry, scope, f"built-in matcher {name} is overridden", False)
+
+    def variable(self, name: str) -> Node | None:
+        found = [
+            n.child_by_field_name("value")
+            for n in _descendants(self.root)
+            if n.type == "variable_declarator"
+            and syntax.text(n.child_by_field_name("name")) == name
+        ]
+        return found[0] if len(found) == 1 else None
+
+
+def is_builtin(holder: str, name: str) -> bool:
+    """A builtin that code computes with, unlike a name somebody adds or ``input``."""
+    if holder == "builtins":
+        return hasattr(builtins, name) and name not in _OUTSIDE
+    return bool(_JS_BUILTIN.fullmatch(f"{holder}.{name}"))
 
 
 def _is_namespace(node: Expr) -> bool:
-    """``x.__dict__`` or ``vars(x)``."""
-    return (node.kind == "attr" and node.value == "__dict__") or (
-        node.kind == "call" and node.callee() == "vars"
+    """``x.__dict__``, ``vars(x)`` or ``__builtins__``."""
+    return (
+        (node.kind == "attr" and node.value == "__dict__")
+        or (node.kind == "call" and node.callee() == "vars")
+        or node == Expr("name", "__builtins__")
     )
 
 

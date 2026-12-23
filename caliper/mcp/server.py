@@ -34,12 +34,14 @@ from caliper.core.pipeline import (
     analyze,
     default_base,
     default_head,
+    is_commit,
     shared_engine_factories,
 )
 from caliper.core.redact import redactor
 from caliper.engines.base import engine_home
 from caliper.errors import CaliperError, GitError, UsageError
-from caliper.ingest.context import build_pr_context
+from caliper.ingest.content_cache import ContentCache
+from caliper.ingest.context import build_full_context, build_pr_context
 from caliper.ingest.gitio import GitRepo
 from caliper.ingest.manifests import Ecosystem, valid_name
 from caliper.ingest.prmeta import build_metadata
@@ -260,6 +262,8 @@ class CaliperService:
         self._offline = offline
         self._lock = threading.Lock()
         self._last: Report | None = None
+        self._cache = ContentCache()
+        self._called = threading.Event()
 
     # -- helpers -------------------------------------------------------------
 
@@ -280,9 +284,27 @@ class CaliperService:
         except CaliperError:
             return load_default_policy()
 
+    def read_ahead(self) -> None:
+        """Parse the files of ``HEAD`` before the first call needs them.
+
+        Gives way to that call as soon as it comes.
+        """
+        git = self._repository(None)
+        if not is_commit(git, "HEAD"):
+            return
+        ctx = build_full_context(git.root, "HEAD", profile="mcp", cache=self._cache)
+        try:
+            for path in ctx.all_source_files():
+                if self._called.is_set() or self._cache.is_full:
+                    return
+                ctx.head_module(path)
+        finally:
+            ctx.close()
+
     # -- tools ---------------------------------------------------------------
 
     def gate_diff(self, arguments: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        self._called.set()
         git = self._repository(arguments.get("repo"))
         base = arguments.get("base") or default_base(git)
         requested = arguments.get("head")
@@ -296,12 +318,13 @@ class CaliperService:
             scope=arguments.get("scope") or (),
         )
         metrics = arguments.get("metrics") or self._metrics
-        ctx = build_pr_context(git.root, base, head, pr=pr, profile="mcp")
+        ctx = build_pr_context(git.root, base, head, pr=pr, profile="mcp", cache=self._cache)
         if self._offline:
             registry = ctx.policy.registry.model_copy(update={"live_lookup": False})
             ctx.policy = ctx.policy.model_copy(update={"registry": registry})
-        # Never replayed from a cache: the result also depends on the project's installed
-        # libraries, the registries and the offline indexes, which change without a commit.
+        # Only what file contents say is kept between calls, never a result: that also
+        # depends on the project's installed libraries, the registries and the offline
+        # indexes, which change without a commit.
         report = analyze(ctx, metrics, engines=self._engines)
         self._last = report
         return _summary(report), trim_report(report).model_dump(mode="json")
@@ -511,8 +534,9 @@ def build_server(service: CaliperService) -> Server:
     return server
 
 
-def _warm_up() -> None:
-    """Import metrics and grammars in the background so the first call is fast."""
+def _warm_up(service: CaliperService) -> None:
+    """Import metrics and grammars and parse the repository in the background so the first
+    call is fast."""
     try:
         from caliper.core.metrics import load_metrics
         from caliper.graph import parse_module
@@ -520,6 +544,8 @@ def _warm_up() -> None:
         load_metrics()
         parse_module("warm.py", b"x = 1\n", "python")
         parse_module("warm.ts", b"const x = 1;\n", "typescript")
+        with contextlib.suppress(CaliperError):  # the root may hold several repositories
+            service.read_ahead()
     except Exception as exc:  # the same failure is reported properly by the first call
         print(f"caliper: warm-up failed: {type(exc).__name__}: {exc}", file=sys.stderr)
 
@@ -541,7 +567,7 @@ async def _serve_stdio(server: Server) -> None:
 def serve(root: Path, *, offline: bool = False) -> None:
     service = CaliperService(root, offline=offline)
     print(f"caliper: MCP server {__version__} on stdio, root {service.root}", file=sys.stderr)
-    threading.Thread(target=_warm_up, name="warm-up", daemon=True).start()
+    threading.Thread(target=_warm_up, args=(service,), name="warm-up", daemon=True).start()
     anyio.run(_serve_stdio, build_server(service))
 
 

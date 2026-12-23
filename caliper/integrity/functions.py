@@ -167,8 +167,12 @@ class _Place:
         return replace(self, guards=guards, anchor=anchor)
 
 
+Wanted = Callable[[Code], bool]
+"""Decides on a function by its names, lines and number of statements; the rest is not read yet."""
+
+
 class _Reader:
-    def __init__(self, lang: str, wanted: Callable[[str, int, int], bool]) -> None:
+    def __init__(self, lang: str, wanted: Wanted) -> None:
         self.python = lang == "python"
         self.expr = py_expr if self.python else js_expr
         self.kinds = PY_FUNCTIONS if self.python else JS_FUNCTIONS
@@ -258,16 +262,17 @@ class _Reader:
     def function(self, node: Node, name: str, owner: str) -> None:
         body = node.child_by_field_name("body")
         start, end = syntax.start_line(node), syntax.end_line(node)
-        if body is None or not self.wanted(name, start, end):
+        if body is None:
             return
         code = Code(f"{owner}.{name}" if owner else name, name, owner, (), start, end)
+        statements = syntax.named(body) if body.type in _BLOCKS else None
+        code.statements = 1 if statements is None else len(statements)
+        if not self.wanted(code):
+            return
         self.parameters(node, code)
-        if body.type in _BLOCKS:
-            statements = syntax.named(body)
-            code.statements = len(statements)
+        if statements is not None:
             self.block(statements, code, _Place())
         else:
-            code.statements = 1
             self.result(body, code, _Place(), "")
         own = {code.name, f"self.{code.name}", f"this.{code.name}"}
         code.recursive = any(
@@ -627,16 +632,16 @@ def is_data(node: Expr) -> bool:
     return values.is_value(node) or bool(values.entries(node))
 
 
-def _everything(_name: str, _start: int, _end: int) -> bool:
+def _everything(_code: Code) -> bool:
     return True
 
 
 def read(
     ir: ModuleIR,
-    wanted: Callable[[str, int, int], bool] = _everything,
+    wanted: Wanted = _everything,
     imported: Mapping[str, Expr] | None = None,
 ) -> Source:
-    """The functions ``wanted(name, first line, last line)`` and the module-level code.
+    """The ``wanted`` functions and the module-level code.
 
     ``imported`` are values of names that come from other modules.
     """

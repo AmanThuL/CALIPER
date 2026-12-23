@@ -388,3 +388,8 @@ def test_many_imports_and_definitions_take_linear_time(repo):
     started = time.process_time()
     dead(repo, files)
     assert time.process_time() - started < 20
+
+
+def test_white_space_in_a_dotted_import_does_not_make_it_unused(repo):
+    source = "import infra . db\nimport other . thing\n\ninfra.db.connect()\n"
+    assert {s.symbol for s in dead(repo, {"app.py": source})} == {"other"}

@@ -34,12 +34,15 @@ _BAND_LEVELS = {
     "warning": "note",
     "info": "note",
 }
-# GitHub derives the displayed security severity of a rule from this number.
+# GitHub derives the displayed security severity of a rule from this number. From 7.0 on
+# (high), its check fails like for the level ``error``, so only a BLOCK that is enforced may
+# go there.
+_REVIEW_SECURITY_SEVERITY = "6.9"
 _SECURITY_SEVERITY = {
     "PHR-001": "9.8",
     "SVD-005": "9.8",
     "SVD-001": "9.5",
-    "SVD-002": "7.5",
+    "SVD-002": _REVIEW_SECURITY_SEVERITY,
     "SVD-003": "5.0",
 }
 _CWE = re.compile(r"CWE-(\d{1,5})", re.IGNORECASE)
@@ -91,7 +94,10 @@ def _rule(rule_id: str, findings: Iterable[Finding], unenforced: Collection[str]
     )
     properties: dict[str, Any] = {"tags": sorted(tags)}
     if rule_id in _SECURITY_SEVERITY:
-        properties["security-severity"] = _SECURITY_SEVERITY[rule_id]
+        enforced = rule_id not in unenforced
+        properties["security-severity"] = (
+            _SECURITY_SEVERITY[rule_id] if enforced else _REVIEW_SECURITY_SEVERITY
+        )
     name = "".join(p.capitalize() for p in (spec.code if spec else rule_id).split("_"))
     return {
         "id": rule_id,

@@ -24,6 +24,24 @@ flowchart TD
 - Label it `false_alert`, so that the [accuracy report](Rolling-Out.md) counts it.
 - Generated or copied-in code can be excluded with `extend_exclude` in the settings on the base branch.
 
+## A note says something was not checked
+
+| Note | Meaning |
+| :- | :- |
+| `TIR_LOOKUP_CUT_SHORT` | The code around the change is too large to follow every import. A hidden test hack may be missed |
+| `SCRIPT_NOT_ANALYSED` | A script has a file extension Caliper does not know. Rename it to have it checked |
+
+## A very large repository times out
+
+Above roughly 10,000 source files, reading all imports can take more than a minute. Give it more time in
+`caliper.policy.yaml`:
+
+```yaml
+engines:
+  import_graph: {timeout_s: 180}
+  clones: {timeout_s: 180}
+```
+
 ## Working without a network
 
 ```bash

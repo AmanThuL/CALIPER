@@ -92,8 +92,10 @@ class _Production:
     def source(self, path: str, lines: frozenset[int] | None, names: frozenset[str]) -> Source:
         """The functions that touch ``lines`` (all if None) or are called ``names``."""
 
-        def wanted(name: str, start: int, end: int) -> bool:
-            return lines is None or name in names or any(start <= n <= end for n in lines)
+        def wanted(code: Code) -> bool:
+            if lines is None or code.name in names:
+                return True
+            return any(code.line <= n <= code.end_line for n in lines)
 
         ir = self.ir(path)
         assert ir is not None
@@ -101,9 +103,8 @@ class _Production:
 
     def imported(self, path: str) -> dict[str, Expr]:
         """Plain data that a module imports from another production module."""
-        module = self.workspace.module(path)
         found: dict[str, Expr] = {}
-        for local, item in sorted(module.imports.items()) if module is not None else ():
+        for local, item in sorted((self.workspace.imports(path) or {}).items()):
             target, symbol = self.workspace.target(path, item)
             changed = target is not None and target in self.ctx.changes
             if target is None or not changed or self.workspace.is_support(target):
@@ -119,7 +120,7 @@ class _Production:
         return found
 
     def looks_at_process(self, path: str) -> bool:
-        if runner.mentions(self.workspace.read(path) or b""):
+        if runner.mentions(self.workspace, path):
             return True
         detector = self.detectors.module(path)
         return bool(detector.flags or detector.functions)
@@ -715,6 +716,12 @@ def analyze(
             if path not in suspected:
                 message = f"added both the input and the expected value of {test_path}: `{snippet}`"
                 emit(path, _suspect("test-data", message, line, "<module>", snippet))
+    if budget.cut_short:
+        report.note(
+            "TIR_LOOKUP_CUT_SHORT",
+            "names that the changed files take from unchanged ones were not all followed: "
+            "the repository around the change is too large",
+        )
 
 
 def _unused_reads(

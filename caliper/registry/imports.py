@@ -11,15 +11,21 @@ import posixpath
 import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator
+from functools import cached_property
 from typing import Any
 
 from packaging.utils import canonicalize_name
 
+from caliper.graph import python_frontend, ts_frontend
+from caliper.graph.frontend import grammar_for, language_of
 from caliper.graph.imports import build_import_graph
 from caliper.graph.ir import ImportIR, ModuleIR
 from caliper.ingest.context import AnalysisContext
+from caliper.ingest.manifest_model import JSR_SCOPE
 from caliper.ingest.manifests import Ecosystem, Manifests, valid_name
 from caliper.ingest.projects import is_fixture, is_inside
+from caliper.ingest.snapshot import Snapshot
+from caliper.registry.coverage import listed
 from caliper.registry.evidence import (
     NOTHING,
     Candidate,
@@ -54,12 +60,14 @@ _IMPORT_NODES = frozenset(
 )
 # A generator writes the module from a file that is in the repository.
 _GENERATED = (
+    (re.compile(r"^(.*)_pb2(?:_grpc)?$"), ".proto"),
     (re.compile(r"^(.*)_rc$"), ".qrc"),
     (re.compile(r"^ui_(.*)$"), ".ui"),
 )
 _PACKAGE_JSON_MARKERS = ("moduleNameMapper", "_moduleAliases", "module-resolver")
 _IMPORT_MAPS = ("import_map.json", "importmap.json", "deno.json", "deno.jsonc")
 _MAX_VARIANT_NAME = 40
+_ADDED_PATH = Evidence(Strength.NEW, "this change adds a path of that name")
 _INSTALLED = re.compile(r"(?:^|/)(?:node_modules|site-packages)/")
 
 
@@ -149,8 +157,10 @@ class ImportCollector:
         self.data = import_data()
         # What a committed environment holds is not the repository's own code.
         self.files = [p for p in ctx.head.files() if not _INSTALLED.search(p)]
-        links = getattr(ctx.head, "links", None)
-        self.links = tuple(links()) if links is not None else ()
+        self.links = _links(ctx.head)
+        known = (explainer.base or explainer.head).local_names
+        self.packages = [p for p in self.head.packages if (p.ecosystem, p.name) in known]
+        self.packages_added = self.head.packages.difference(self.packages)
         self._python_files: dict[str, _PythonFile] = {}
         self._ends: dict[str, dict[int, int]] = {}
 
@@ -159,6 +169,7 @@ class ImportCollector:
         return self.base is not None
 
     def collect(self) -> Iterator[Candidate]:
+        self._unchecked()
         yield from self._python()
         yield from self._npm()
 
@@ -245,12 +256,53 @@ class ImportCollector:
             return NOTHING
         return Evidence(Strength.NEW if self._pr else Strength.KNOWN, reason)
 
+    def _unchecked(self) -> None:
+        """Note the new imports that nobody can look up."""
+        computed, foreign = [], []
+        for path in self.scoped:
+            module = None if self.ctx.is_test(path) else self.ctx.head_module(path)
+            if module is None:
+                continue
+            root = module.tree.root_node  # type: ignore[attr-defined]
+            if module.lang == "python":
+                lines = python_frontend.computed_imports(root)
+            else:
+                lines = ts_frontend.computed_imports(root, grammar_for(path, module.lang))
+            computed += [f"{path}:{n}" for n in lines if self.ctx.touches(path, n, n)]
+            foreign += [i.module for i in module.imports if _on_jsr(i) and self._is_new(path, i)]
+        if foreign:
+            self.note("JSR_IMPORT_NOT_CHECKED", f"jsr.io was not asked about {listed(foreign)}")
+        if computed:
+            self.note(
+                "IMPORT_NAME_COMPUTED",
+                f"{len(computed)} import(s) compute the name of the module, so neither its package "
+                f"nor its layer was checked: {listed(computed)}",
+            )
+
+    @cached_property
+    def _paths_before(self) -> set[str]:
+        """Names that the paths of the base explain, or those of a whole tree."""
+        if self.ctx.base is None or not self._pr:
+            return self._path_names(self.files, self.links)
+        files = [p for p in self.ctx.base.files() if not _INSTALLED.search(p)]
+        return self._path_names(files, _links(self.ctx.base))
+
+    def _path_names(self, files: Iterable[str], links: Iterable[str]) -> set[str]:
+        files = list(files)
+        scripts = {
+            p.rsplit("/", 1)[-1].split(".")[0]
+            for p in files
+            if language_of(p) in ("typescript", "javascript")
+        }
+        return first_party_modules(files, links) | scripts
+
     # -- Python --------------------------------------------------------------
 
     def _python(self) -> Iterator[Candidate]:
-        local = first_party_modules(self.files, self.links) | self.head.modules
-        local |= {p.name.replace("-", "_") for p in self.head.packages if p.ecosystem == "pypi"}
         with_source = self._modules_with_source()
+        bare = first_party_modules(self.files, self.links) - with_source
+        added = {p.name.replace("-", "_") for p in self.packages_added}
+        added = (added | bare) - self._paths_before
         hand_declared = {
             d.name for d in self.head.declarations if d.ecosystem == "pypi" and not d.constraint
         } | self.head.foreign_names
@@ -261,10 +313,12 @@ class ImportCollector:
                 top = item.module.split(".")[0]
                 if item.level or not top or top in self.data.stdlib | self.data.host_modules:
                     continue
-                if self._generated(top) or not valid_name(top, "pypi"):
+                if top in with_source or not valid_name(top, "pypi"):
                     continue
-                if top in local:
-                    if top not in with_source and self._is_new(path, item):
+                if self._generated(path, item, top):
+                    continue
+                if top in bare - added:
+                    if self._is_new(path, item):
                         self.note(
                             "IMPORT_MATCHES_DIRECTORY",
                             f"{top} was taken for a directory of the repository without Python "
@@ -273,10 +327,10 @@ class ImportCollector:
                     continue
                 if not self._provided(path, item, top, hand_declared):
                     unknown.setdefault(top, []).append((path, item))
-        yield from self._python_candidates(unknown)
+        yield from self._python_candidates(unknown, added)
 
     def _python_candidates(
-        self, unknown: dict[str, list[tuple[str, ImportIR]]]
+        self, unknown: dict[str, list[tuple[str, ImportIR]]], added: set[str]
     ) -> Iterator[Candidate]:
         new = {
             top: sites
@@ -290,7 +344,8 @@ class ImportCollector:
             name = str(canonicalize_name(top))
             if top in before or self.exempt("pypi", name):
                 continue
-            candidate = self._candidate("pypi", name, top, sites)
+            shared = [_ADDED_PATH] if top in added else []
+            candidate = self._candidate("pypi", name, top, sites, shared)
             candidate.providers = self._possible_providers(top)
             yield candidate
 
@@ -300,15 +355,24 @@ class ImportCollector:
             p for p in self.files if p.endswith((".py", ".pyi", ".pyx", ".pxd", ".so", ".pyd"))
         ]
         found |= first_party_modules(sources, self.links)
-        return found | {p.name.replace("-", "_") for p in self.head.packages}
+        return found | {p.name.replace("-", "_") for p in self.packages}
 
-    def _generated(self, top: str) -> bool:
-        if top.endswith(("_pb2", "_pb2_grpc")):
-            return True  # written at build time, often from the .proto files of others
+    def _generated(self, path: str, item: ImportIR, top: str) -> bool:
         for pattern, suffix in _GENERATED:
-            if match := pattern.match(top):
-                wanted = f"{match.group(1)}{suffix}".lower()
-                return any(posixpath.basename(p).lower() == wanted for p in self.files)
+            if not (match := pattern.match(top)):
+                continue
+            wanted = f"{match.group(1)}{suffix}".lower()
+            names = (posixpath.basename(p).lower().replace("-", "_") for p in self.files)
+            if wanted in names:
+                return True
+            # The .proto files of others are often fetched when the project is built.
+            if suffix == ".proto" and self._is_new(path, item):
+                self.note(
+                    "GENERATED_IMPORT_NOT_CHECKED",
+                    f"{top} was taken for code generated from a .proto file, which is not in the "
+                    "repository",
+                )
+            return suffix == ".proto"
         return False
 
     def _provided(self, path: str, item: ImportIR, top: str, declared: set[str]) -> bool:
@@ -369,7 +433,7 @@ class ImportCollector:
             read=self.ctx.head.read,
         )
         declared = self.head.names("npm") | self.head.aliases
-        declared |= {p.name for p in self.head.packages if p.ecosystem == "npm"}
+        declared |= {p.name for p in self.packages if p.ecosystem == "npm"}
         new: dict[str, list[tuple[str, ImportIR]]] = {}
         for external, uses in sorted(graph.external.items()):
             name = npm_package_of(external)
@@ -377,6 +441,7 @@ class ImportCollector:
                 name is None
                 or name in declared
                 or name in self.data.node_builtins | self.data.node_host_modules
+                or name.startswith(JSR_SCOPE)
                 or external.startswith(self.data.virtual_prefixes)
                 or self.exempt("npm", name)
             ):
@@ -394,14 +459,17 @@ class ImportCollector:
         if not any(posixpath.basename(p) == "package.json" for p in self.files):
             strength = Strength.NEW if self._pr else Strength.KNOWN
             shared = Evidence(strength, "the repository has no package.json")
-        first_party = {part.lower() for part in first_party_modules(self.files, self.links)}
-        first_party |= {p.rsplit("/", 1)[-1].split(".")[0].lower() for p in scripts}
+        before_change = {part.lower() for part in self._paths_before}
+        first_party = {part.lower() for part in self._path_names(self.files, self.links)}
         for name, sites in sorted(new.items()):
             if name in before:
                 continue
             evidence = [shared]
-            if name.lstrip("@").split("/")[0].lower() in first_party:
+            top = name.lstrip("@").split("/")[0].lower()
+            if top in first_party & before_change:
                 evidence.append(Evidence(Strength.KNOWN, "it matches a path in the repository"))
+            elif top in first_party:
+                evidence.append(_ADDED_PATH)
             for path, _ in sites:
                 manifest = self.explainer.layout.nearest(path, "npm")
                 evidence.append(self.explainer.scope_evidence(name, manifest, "npm"))
@@ -411,6 +479,11 @@ class ImportCollector:
     def _installed(self, name: str, path: str, declared: set[str]) -> bool:
         types = f"@types/{name.lstrip('@').replace('/', '__')}"
         if types in declared and self.ctx.language(path) == "typescript":
+            return True
+        layout = self.explainer.layout
+        manifest = layout.nearest(path, "npm")
+        members = [p for p in self.packages_added if (p.ecosystem, p.name) == ("npm", name)]
+        if any(layout.together(p.path, manifest, "npm") for p in members):
             return True
         parts = path.split("/")[:-1]
         for size in range(len(parts) + 1):
@@ -455,6 +528,15 @@ class ImportCollector:
         if filename == "package.json":
             return _PACKAGE_JSON_MARKERS
         return self.data.alias_markers if filename in self.data.alias_config_files else None
+
+
+def _on_jsr(item: ImportIR) -> bool:
+    return item.module.startswith(("jsr:", JSR_SCOPE))
+
+
+def _links(snapshot: Snapshot) -> tuple[str, ...]:
+    links = getattr(snapshot, "links", None)
+    return tuple(links()) if links is not None else ()
 
 
 def _hand_declared(manifests: Manifests) -> set[str]:

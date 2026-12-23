@@ -96,13 +96,13 @@ rules:
                         ...
                   where: &text-type
                     - metavariable: $T
-                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?[Ll]ist\[str\]|(typing\.)?Annotated\[\s*(str|Optional\[str\]|List\[str\])\b(?!.*\b(Depends|Security)\b).*\])$
+                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?([Ll]ist|[Dd]ict|Mapping)(\[.*\])?(\s*\|\s*None)?|(typing\.)?Annotated\[\s*(str|Optional\[str\]|[Ll]ist|[Dd]ict)\b(?!.*\b(Depends|Security)\b).*\])$
                 - pattern: |
                     def $F(..., $P: $T = $D, ...):
                         ...
                   where:
                     - metavariable: $T
-                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?[Ll]ist\[str\]|(typing\.)?Annotated\[\s*(str|Optional\[str\]|List\[str\])\b(?!.*\b(Depends|Security)\b).*\])$
+                      regex: ^(typing\.)?(str|(typing\.)?Optional\[str\]|str\s*\|\s*None|None\s*\|\s*str|(typing\.)?([Ll]ist|[Dd]ict|Mapping)(\[.*\])?(\s*\|\s*None)?|(typing\.)?Annotated\[\s*(str|Optional\[str\]|[Ll]ist|[Dd]ict)\b(?!.*\b(Depends|Security)\b).*\])$
                     - metavariable: $D
                       regex: ^(?!(\w+\.)?(Depends|Security)\()
                 - all:
@@ -133,7 +133,7 @@ rules:
             - $BODY.$FIELD
           where:
             - *route
-            - {metavariable: $MODEL, regex: '^(?!(Request|WebSocket|Response|UploadFile)$)[A-Z]\w*$'}
+            - {metavariable: $MODEL, regex: '^(?!.*\b(Depends|Security|Request|WebSocket|Response|UploadFile)\b).*\b[A-Z]'}
         # The name of an uploaded file
         - all:
             - any: *handler

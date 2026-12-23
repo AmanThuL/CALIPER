@@ -8,10 +8,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from caliper.core.unread import unread_causes
 from caliper.engines.import_graph import ImportGraphData
 from caliper.graph.syntax import meets
 from caliper.schema.v1_1 import (
-    Criticality,
     IncompleteCause,
     MetricResult,
     MetricStatus,
@@ -22,7 +22,7 @@ from caliper.schema.v1_1 import (
 
 if TYPE_CHECKING:
     from caliper.engines.hub import EngineHub
-    from caliper.graph.ir import FunctionIR, ModuleIR
+    from caliper.graph.ir import FunctionIR, ModuleIR, Token
     from caliper.ingest.context import AnalysisContext
 
 Key = tuple[str, int]
@@ -47,7 +47,8 @@ class Sources:
 
     modules: list[ModuleIR]
     failed: list[str]
-    """In scope but the parser crashed on them."""
+    """In scope but the parser crashed on them; for the import graph also the configuration
+    files it could not read."""
     total: int
     """Files in scope, parsed or not."""
 
@@ -76,19 +77,21 @@ class Sources:
         """
         status = MetricStatus.OK
         notes = list(fields.pop("notes", ()))
-        causes = []
+        crashed = ctx.parse_failures.intersection(self.failed)
+        causes = unread_causes(ctx, crashed)
         if self.failed:
             status, score = MetricStatus.INCOMPLETE, None
             notes += [
                 Note(code="PARSE_FAILED", message="not measured", metric=abbr, path=path)
                 for path in self.failed
             ]
+        if configs := [p for p in self.failed if p not in crashed]:
             causes.append(
                 IncompleteCause(
                     engine="parser",
                     code="ENGINE_FAILURE",
-                    criticality=Criticality.SECURITY,
-                    detail=f"{abbr} could not parse: {', '.join(self.failed[:5])}",
+                    criticality=ctx.policy.engine("import_graph").criticality,
+                    detail=f"the change makes import settings unreadable: {', '.join(configs[:5])}",
                 )
             )
         return MetricResult(
@@ -142,23 +145,39 @@ def _keyed(functions: list[FunctionIR]) -> dict[Key, FunctionIR]:
     return keyed
 
 
+def _bodies(module: ModuleIR) -> Callable[[FunctionIR], list[Token]]:
+    tokens = module.tokens()
+    lines = [token.line for token in tokens]
+    return lambda f: tokens[bisect_left(lines, f.start_line) : bisect_right(lines, f.end_line)]
+
+
 def _shapes(module: ModuleIR) -> Callable[[FunctionIR], Shape]:
     """What a function says, ignoring its place, layout and comments.
 
     The measures are part of it because moving a Python line between blocks changes them
     without changing a token.
     """
-    tokens = module.tokens()
-    lines = [token.line for token in tokens]
+    body = _bodies(module)
 
     def shape(function: FunctionIR) -> Shape:
-        body = tokens[
-            bisect_left(lines, function.start_line) : bisect_right(lines, function.end_line)
-        ]
-        code = tuple((t.kind, t.text) for t in body)
+        code = tuple((t.kind, t.text) for t in body(function))
         return function.name, function.cognitive, function.nesting, code
 
     return shape
+
+
+def line_counts(module: ModuleIR) -> Callable[[FunctionIR], Counter[str]]:
+    """The code lines of a function, without lines of mere punctuation, to tell how much of
+    it another one shares."""
+    body = _bodies(module)
+
+    def lines(function: FunctionIR) -> Counter[str]:
+        found: dict[int, str] = {}
+        for token in body(function):
+            found[token.line] = f"{found.get(token.line, '')} {token.text}"
+        return Counter(text for text in found.values() if any(map(str.isalnum, text)))
+
+    return lines
 
 
 def _edited(
@@ -172,21 +191,31 @@ def _edited(
     added = sorted(ctx.changed_lines(module.path) & module.code_lines)
     change = ctx.changes.get(module.path)
     deleted = sorted(change.deleted_lines & old.code_lines) if change and old else []
-    edited = [
-        key
+    edited = {
+        key: None
         for key, f in head.items()
         if meets(added, f.start_line, f.end_line)
         or (key in before and meets(deleted, before[key].start_line, before[key].end_line))
-    ]
+    }
     if not edited:
         return {}
     shape = _shapes(module)
-    known = set()
+    known: Counter[tuple[str, Shape]] = Counter()
     if old is not None:
         shape_before = _shapes(old)
-        known = {(f.qualname, shape_before(f)) for f in old.functions}
-    shapes = {key: shape(head[key]) for key in edited}
-    return {key: s for key, s in shapes.items() if (head[key].qualname, s) not in known}
+        known.update((f.qualname, shape_before(f)) for f in old.functions)
+        # Callbacks share one name: a copy of one that stayed is new code.
+        names = {head[key].qualname for key in edited}
+        stayed = [f for key, f in head.items() if f.qualname in names and key not in edited]
+        known.subtract((f.qualname, shape(f)) for f in stayed)
+    shapes = {}
+    for key in edited:
+        what = shape(head[key])
+        if known[head[key].qualname, what] > 0:
+            known[head[key].qualname, what] -= 1
+        else:
+            shapes[key] = what
+    return shapes
 
 
 def _departed(ctx: AnalysisContext, names: set[str]) -> dict[tuple[bool, Shape], list[FunctionIR]]:

@@ -14,11 +14,12 @@ from __future__ import annotations
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from caliper.core import credentials
 from caliper.engines.base import engine_home
 from caliper.engines.secrets import redact, redact_tokens
 from caliper.errors import CaliperError
@@ -106,6 +107,20 @@ def _walk(value: Any, clean: Callable[[str], str]) -> Any:
     return value
 
 
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        yield from _strings([*value, *value.values()])
+
+
+def _quotation(text: str) -> str:
+    return credentials.hide(redact(text))
+
+
 def redact_report(report: Report, repo: Path) -> Report:
     everything, checkout = redactor(repo), redactor(repo, machine=False)
 
@@ -113,14 +128,16 @@ def redact_report(report: Report, repo: Path) -> Report:
         """A finding or trigger. It quotes source, so what surrounds a secret counts too."""
         evidence = item.pop("evidence", None)
         item = _walk(item, everything)
-        item["message"] = redact(item["message"])
+        item["message"] = _quotation(item["message"])
         if item.get("symbol"):
-            item["symbol"] = redact(item["symbol"])
+            item["symbol"] = _quotation(item["symbol"])
         if evidence is not None:
             # A snippet is source text of the repository. Elsewhere only paths that Caliper
             # itself could have put in are replaced.
             item["evidence"] = {
-                key: _walk(value, redact if key == "snippet" else lambda t: redact(checkout(t)))
+                key: _walk(
+                    value, _quotation if key == "snippet" else lambda t: _quotation(checkout(t))
+                )
                 for key, value in evidence.items()
             }
         return item
@@ -128,6 +145,8 @@ def redact_report(report: Report, repo: Path) -> Report:
     data = report.model_dump(mode="json")
     quotes = [holder.pop("findings") for holder in (data, *data["metrics"].values())]
     triggers = data.pop("triggers")
+    # One line may name what another one, or a message about it, quotes without a name.
+    known = {secret for text in _strings([quotes, triggers]) for secret in credentials.find(text)}
     data = _walk(data, everything)
     for holder, findings in zip((data, *data["metrics"].values()), quotes, strict=True):
         holder["findings"] = [quoting(f) for f in findings]
@@ -137,4 +156,4 @@ def redact_report(report: Report, repo: Path) -> Report:
         # A file given from outside the repository is identified by its name.
         if config[key] and config[key].startswith(("/", "~", "<")):
             config[key] = PurePosixPath(config[key]).name
-    return Report.model_validate(data)
+    return Report.model_validate(_walk(data, credentials.hider(known)) if known else data)

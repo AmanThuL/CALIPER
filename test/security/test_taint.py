@@ -120,7 +120,6 @@ _SAFE_PY = {
     "return p.read_text()",
     "commonpath": "p = os.path.realpath(os.path.join(BASE, request.args['f']))\n"
     "if os.path.commonpath([BASE, p]) != BASE:\n    abort(404)\nopen(p)",
-    "named-check": "p = request.args['f']\nif not is_sub_path_of(p, ROOT):\n    abort(404)\nopen(p)",
 }
 for name, body in _SAFE_PY.items():
     before = (
@@ -580,6 +579,235 @@ case(
     "# coding: utf-7\n" + flask("os+AC4-system(request.args['c'])"),
 )
 
+# -- R7-01: a check proves what it was evaluated to prove --------------------------------------
+
+_STOP = "    abort(400)"
+_LOCAL_CHECKS = """
+from contextlib import suppress
+from .limits import RULES, allowed_names, check_quota, is_known, imported, raise_error
+SEEN, KINDS = set(), {'a': 1}
+def log(x):
+    print(x)
+def in_list(x):
+    x = x
+    if not x:
+        return False
+    return x in ALLOWED
+def nearly(x):
+    if len(x) < 3:
+        return True
+    return x in ALLOWED
+def refuse():
+    abort(400)
+def enforce(x):
+    if x not in ALLOWED:
+        refuse()
+def validate_it(x):
+    print(x)
+    return True
+def problem(x):
+    return None if x in ALLOWED else 'bad'
+def limited(x):
+    if x not in ALLOWED:
+        raise ValueError(x)
+    return x
+"""
+_EVALUATED = {
+    # Known by its name alone.
+    "name": (f"if not is_known(v):\n{_STOP}", REVIEW),
+    "name-call": ("check_quota(v)", REVIEW),
+    "name-local": ("validate_it(v)", REVIEW),
+    "name-unrelated": ("check_quota(request.path)", BLOCK),
+    # Functions of the file.
+    "local": (f"if not in_list(v):\n{_STOP}", QUIET),
+    "local-exit": (f"if not nearly(v):\n{_STOP}", REVIEW),
+    "local-raises": ("enforce(v)", QUIET),
+    "local-returns": ("v = limited(v)", QUIET),
+    "local-problem": (f"error = problem(v)\nif error:\n{_STOP}", QUIET),
+    "local-problem-ignored": ("print(problem(v))", BLOCK),
+    "local-log": ("log(v)", BLOCK),
+    # Whether the program leaves.
+    "leaves-not": ("if v not in ALLOWED:\n    redirect('/')", BLOCK),
+    "leaves-local": ("if v not in ALLOWED:\n    refuse()", QUIET),
+    "leaves-name": ("if v not in ALLOWED:\n    raise_error()", REVIEW),
+    "leaves-suppressed": ("with suppress(ValueError):\n    int(v)", BLOCK),
+    "leaves-caught": (f"try:\n    int(v)\nexcept ValueError:\n{_STOP}", QUIET),
+    "leaves-loop": ("for x in v.split():\n    if x not in ALLOWED:\n        break", BLOCK),
+    "leaves-empty-loop": (
+        f"for x in request.args:\n    if v not in ALLOWED:\n    {_STOP}",
+        BLOCK,
+    ),
+    "leaves-else": (
+        f"if v == 'a':\n    n = 1\nelif v == 'b':\n    n = 2\nelse:\n{_STOP}",
+        QUIET,
+    ),
+    "leaves-else-open": (
+        f"if v == 'a':\n    n = 1\nelif request.args.get('n'):\n    n = 2\nelse:\n{_STOP}",
+        BLOCK,
+    ),
+    "leaves-lambda": ("late = lambda: int(v)", BLOCK),
+    # Who chose the list.
+    "list-of-client": (f"if v not in request.args.getlist('ok'):\n{_STOP}", BLOCK),
+    "list-of-client-named": (f"ok = request.get_json()['ok']\nif v not in ok:\n{_STOP}", BLOCK),
+    "list-filled": (f"if v not in SEEN:\n{_STOP}", REVIEW),
+    "list-computed": (f"if v not in allowed_names():\n{_STOP}", REVIEW),
+    "list-imported": (f"if v not in imported:\n{_STOP}", QUIET),
+    "list-keys": (f"if v not in KINDS.keys():\n{_STOP}", QUIET),
+    "list-lookup": (f"if KINDS.get(v) is None:\n{_STOP}", QUIET),
+    "list-derived": (f"if v not in [x.lower() for x in ALLOWED]:\n{_STOP}", QUIET),
+    # What a pattern accepts.
+    "pattern-lines": (f"if not re.match(r'^[a-z]+$', v, re.M):\n{_STOP}", REVIEW),
+    "pattern-case": (f"if not re.match(r'^[a-z]+$', v, re.I):\n{_STOP}", QUIET),
+    "pattern-newline": (f"if not re.fullmatch(r'[\\w\\s-]+', v):\n{_STOP}", REVIEW),
+    "pattern-range": (f"if not re.fullmatch(r'[ -~]+', v):\n{_STOP}", REVIEW),
+    "pattern-group": (f"if not re.fullmatch(r'(.)+', v):\n{_STOP}", REVIEW),
+    "pattern-groups": (f"if not re.fullmatch(r'(\\w+-)*(v|r)\\d{{1,3}}', v):\n{_STOP}", QUIET),
+    "pattern-named": (f"m = re.fullmatch(r'\\w+', v)\nif m is None:\n{_STOP}", QUIET),
+    # The value or a part of it.
+    "part": (f"if v[:3] not in ALLOWED:\n{_STOP}", REVIEW),
+    "part-number": ("int(v[:1])", REVIEW),
+    "part-removed": (f"if not v.replace(';', '').isalnum():\n{_STOP}", REVIEW),
+    "whole-dashes": (f"if not v.replace('-', '').isalnum():\n{_STOP}", QUIET),
+    "whole-split": (f"if not all(x in ALLOWED for x in v.split(',')):\n{_STOP}", QUIET),
+    "part-split": (f"if not all(x in ALLOWED for x in v.split(',')[1:]):\n{_STOP}", REVIEW),
+}
+for name, (check, tier) in _EVALUATED.items():
+    source = flask(f"{_VALUE}\n{check}\n{_SINK}", before=f"import re\n{_ALLOWED}{_LOCAL_CHECKS}")
+    case(f"r01-{name}", "py", tier, source.replace("import Flask", "import redirect, Flask"))
+
+for name, (check, tier) in {
+    "dots": (f"if '..' in v:\n{_STOP}\np = os.path.join(ROOT, v)", REVIEW),
+    "dots-behind-text": (f"if '..' in v:\n{_STOP}\np = f'{{ROOT}}/{{v}}'", QUIET),
+    "dots-and-root": (
+        f"if '..' in v or v.startswith('/'):\n{_STOP}\np = os.path.join(ROOT, v)",
+        QUIET,
+    ),
+    "backslash": (f"if '\\\\' in v:\n{_STOP}\np = os.path.join(ROOT, v)", REVIEW),
+    "slash": (f"if '/' in v:\n{_STOP}\np = os.path.join(ROOT, v)", QUIET),
+    "prefix": (f"p = os.path.join(ROOT, v)\nif not p.startswith(ROOT):\n{_STOP}", REVIEW),
+    "relative": (f"p = Path(ROOT) / v\nif not p.is_relative_to(ROOT):\n{_STOP}", REVIEW),
+    "common": (
+        f"p = os.path.join(ROOT, v)\nif os.path.commonpath([ROOT, p]) != ROOT:\n{_STOP}",
+        REVIEW,
+    ),
+    "name": (f"p = v\nif not is_sub_path_of(p, ROOT):\n{_STOP}", REVIEW),
+    "resolved": (f"p = (Path(ROOT) / v).resolve()\nif not p.is_relative_to(ROOT):\n{_STOP}", QUIET),
+    "resolved-parents": (
+        f"p = Path(ROOT) / v\nif Path(ROOT) not in p.resolve().parents:\n{_STOP}",
+        QUIET,
+    ),
+    "resolved-base": (
+        "base = Path(ROOT).resolve()\np = (base / v).resolve()\n"
+        f"if base not in p.parents and p != base:\n{_STOP}",
+        QUIET,
+    ),
+    "resolved-prefix": (
+        f"p = os.path.realpath(os.path.join(ROOT, v))\nif not p.startswith(ROOT):\n{_STOP}",
+        QUIET,
+    ),
+}.items():
+    before = "from pathlib import Path\nROOT = '/srv/data'\n"
+    case(f"r01-path-{name}", "py", tier, flask(f"{_VALUE}\n{check}\nopen(p)", before=before))
+
+for name, (check, tier) in {
+    "leaves-not": ("if (!OK.includes(v)) res.redirect('/');", BLOCK),
+    "leaves-switch": (
+        "switch (v) { case 'a': case 'b': break; default: return res.end(); }",
+        QUIET,
+    ),
+    "leaves-switch-open": ("switch (v) { case 'a': break; default: break; }", BLOCK),
+    "list-of-client": ("const { ok } = req.body;\nif (!ok.includes(v)) return;", BLOCK),
+    "list-find": ("if (!OK.find((o) => o === v)) return;", QUIET),
+    "list-own": ("if (!Object.prototype.hasOwnProperty.call(MAP, v)) return;", QUIET),
+    "list-lookup": ("const known = MAP[v];\nif (!known) return;", QUIET),
+    "list-filled": ("if (!seen.has(v)) return;", REVIEW),
+    "pattern-lines": ("if (!/^[a-z]+$/m.test(v)) return;", REVIEW),
+    "pattern-part": ("if (/[^a-z]/.test(v.slice(0, 1))) return;", REVIEW),
+    "pattern-dash": ("if (!/^[\\w-.]+$/.test(v)) return;", QUIET),
+    "number": ("if (isNaN(parseInt(v))) return;", REVIEW),
+    "number-whole": ("if (Number.isNaN(Number(v))) return;", QUIET),
+    "schema": ("if (!schema.safeParse(v).success) return;", REVIEW),
+    "assert": ("assert(OK.includes(v));", QUIET),
+    "assert-not": ("console.assert(OK.includes(v));", BLOCK),
+    "async": ("late(v);", BLOCK),
+    "async-awaited": ("await late(v);", QUIET),
+}.items():
+    before = (
+        "const OK = ['a', 'b'], MAP = { a: 1 }, seen = new Set();\nconst schema = require('./s');\n"
+        "async function late(x) { if (!OK.includes(x)) throw new Error(x); }\n"
+    )
+    source = express(f"const v = req.query.v;\n{check}\nexec('run ' + v);", before=before)
+    case(f"r01-js-{name}", "js", tier, source)
+
+for name, (value, tier) in {
+    "stored": ("copy.tempFilePath", QUIET),
+    "named": ("copy.originalname", REVIEW),
+}.items():
+    body = f"const copy = {{ ...req.file }};\nconst p = {value};\nfs.rmSync(p);"
+    case(f"r01-upload-{name}", "js", tier, "const fs = require('fs');\n" + express(body))
+
+# -- R7-10: values that hide behind values that were checked ------------------------------------
+
+
+def _many(checked: int, last: str) -> str:
+    names = [f"a{number}" for number in range(checked)]
+    lines = [f"{n} = request.args['{n}']\nif {n} not in ALLOWED:\n{_STOP}" for n in names]
+    values = " + ".join([*(f"' ' + {n}" for n in names), last])
+    return flask("\n".join([*lines, f"os.system('run' + {values})"]), before=_ALLOWED)
+
+
+case("r10-few", "py", QUIET, _many(4, "' x'"))
+case("r10-behind-a-few", "py", BLOCK, _many(6, "request.args['z']"))
+case("r10-behind-many", "py", REVIEW, _many(9, "request.args['z']"))
+
+# -- R7-11: request bodies of FastAPI -----------------------------------------------------------
+
+_BODY = """
+from enum import Enum
+from typing import Annotated, Literal
+from fastapi import Body, Depends
+from pydantic import Field
+from .models import Command, CurrentUser, DbSession, JobConfig, NewUser, get
+Cmd = str
+Word = Annotated[str, Field(pattern='^[a-z]+$')]
+class Kind(str, Enum):
+    A = 'a'
+class Inner(BaseModel):
+    command: str
+class Job(BaseModel):
+    alias: Cmd
+    word: Word
+    kind: Kind
+    choice: Literal['a', 'b']
+    foreign: Command
+    inner: Inner
+    count: int
+"""
+for number, (type_, value, tier) in enumerate(
+    [
+        ("dict", "j['c']", BLOCK),
+        ("Annotated[dict, Body()]", "j.get('c')", BLOCK),
+        ("dict = Depends(get)", "j['c']", QUIET),
+        ("list[int]", "j[0]", QUIET),
+        ("Job", "j.alias", BLOCK),
+        ("Job", "j.word", QUIET),
+        ("Job", "j.kind.value", QUIET),
+        ("Job", "j.choice", QUIET),
+        ("Job", "j.foreign", REVIEW),
+        ("Job", "j.inner.command", BLOCK),
+        ("Annotated[Job, Body()]", "j.inner.command", BLOCK),
+        ("Job", "j.model_dump()['alias']", BLOCK),
+        ("Job", "j.model_dump()['count']", QUIET),
+        ("JobConfig", "j.command", REVIEW),
+        ("NewUser", "j.name", REVIEW),
+        ("CurrentUser", "j.name", QUIET),
+        ("Annotated[NewUser, Depends(get)]", "j.name", QUIET),
+        ("DbSession", "j.execute('SELECT 1').scalar()", QUIET),
+    ]
+):
+    body = f"@app.post('/x')\ndef x(j: {type_}):\n    os.system('run ' + {value})\n"
+    case(f"r11-{number}", "py", tier, FASTAPI + "app = FastAPI()\n" + _BODY + body)
+
 
 @pytest.fixture(scope="module")
 def tiers(tmp_path_factory) -> dict[str, str]:
@@ -639,6 +867,12 @@ def test_respelling_keeps_the_meaning_and_the_lines(grammar, source, expected):
     out = respell(grammar, source.encode())
     assert expected in out.decode()
     assert out.count(b"\n") == source.count("\n")
+
+
+@pytest.mark.parametrize("codec", ["mac_arabic", "mac_farsi"])
+def test_the_copy_is_decoded_like_python_decodes_it(codec):
+    source = f"# coding: {codec}\ns = ".encode() + b'"\xa2; run(); t = \xa2"\n'
+    assert respell("python", source).endswith(b's = ""; run(); t = ""\n')
 
 
 def test_a_codec_that_moves_lines_is_left_alone():

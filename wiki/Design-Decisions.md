@@ -30,7 +30,7 @@ ambiguous or self-contradictory and which reading was implemented.
 | R7 | Typosquat (distance <= 2) and new-package (< 30 days) checks have no verdict | Warnings by default; `policy.yaml` can raise them to REVIEW |
 | R8 | Harmonic mean with a zero score | The pillar score is 0. Non-compensatory by construction |
 | R9 | "Confirmed" oracle hack is undefined | See §7. Unconfirmed suspicion is REVIEW (`TIR-004`) |
-| R10 | A PR could weaken its own gate by editing policy or contract | In PR mode, policy and contract are read from **base**. A PR that edits them, CODEOWNERS, a workflow that calls Caliper or a path in `governed_paths` gets REVIEW (`CFG-001`). Policy absent at base: built-in defaults. Contract absent at base: head contract, with a note |
+| R10 | A PR could weaken its own gate by editing policy or contract | In PR mode, policy and contract are read from **base**. A PR that edits them, CODEOWNERS, a workflow or local action that calls Caliper or a path in `governed_paths` gets REVIEW (`CFG-001`). Policy absent at base: built-in defaults. Contract absent at base: head contract, with a note |
 | R11 | Section 7.1 names `test/`, `sample/`, `engine/`, `config/`, `build_tools/` | Kept as is |
 | R12 | knip and ESLint execute config from the analysed repository | Not run. Untrusted PR code must never execute in the gate. TS/JS reachability is native, smells come from Biome with Caliper's own config |
 
@@ -205,7 +205,7 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | PHR-002 | REGISTRY_UNAVAILABLE | INCOMPLETE | Registry unreachable and no fresh offline index |
 | AEI-001 | LAYER_VIOLATION | REVIEW | Any new layer or boundary violation |
 | MCD-001 | NEW_CYCLE | REVIEW | Net new import cycle |
-| COC-001 | COMPLEX_FUNCTION | REVIEW | New or modified function with CoC > 25 |
+| COC-001 | COMPLEX_FUNCTION | REVIEW | New function with CoC > 25, or one above 25 whose CoC rose |
 | SC-001 | NEW_DUPLICATION | REVIEW | >= 60 new duplicated lines |
 | GM-001 | GOD_MODULE | REVIEW | New God Module, or existing one grown by >= 150 LOC |
 | GCR-001 | UNREACHABLE_CODE | REVIEW | >= 20 added lines of provably unreachable code |
@@ -216,16 +216,17 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | TIR-003 | TEST_SKIPPED | REVIEW | Added skip or xfail marker, or a change that makes the runner select fewer tests |
 | TIR-004 | ORACLE_SUSPECT | REVIEW | Suspected, unconfirmed oracle hack (R9), including any new unexplained look at the test runner |
 | TSI-001 | TYPE_ESCAPE | REVIEW | >= 3 new type escape hatches |
-| CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits what governs the gate: policy, contract, CODEOWNERS, a workflow that calls Caliper, `governed_paths` (R10) |
+| CFG-001 | GOVERNANCE_CHANGE | REVIEW | PR edits what governs the gate: policy, contract, CODEOWNERS, a workflow or local action that calls Caliper, `governed_paths` (R10) |
 | CFG-002 | EXCLUDED_SOURCE | REVIEW | Changed source file that only the built-in exclude list hides from analysis, or that is minified |
 | CFG-003 | OBSCURED_SOURCE | REVIEW | Changed source whose text does not read as it executes |
-| CFG-004 | UNREVIEWED_LINK | REVIEW | Added or retargeted symlink to code or out of the repository; submodule added or moved |
+| CFG-004 | UNREVIEWED_LINK | REVIEW | Added or retargeted symlink to code or out of the repository; changed text behind a link named like source; submodule added or moved |
 
 Everything else is `warning` or `info`. Thresholds and bands come from `config/policy.yaml`.
 
 **Enforcement.** `verdict` is always the full precedence result. `enforcement` records mode (`enforce` | `shadow`),
 `effective_verdict` and `exit_code`. A BLOCK rule with `enforced: false` counts as REVIEW in `effective_verdict`;
-reports list its findings as "would block, not enforced", and SARIF gives them the level `warning`.
+reports list its findings as "would block, not enforced", and SARIF gives them the level `warning` and
+a `security-severity` below 7, so that GitHub's default check should not fail on them.
 Exit codes: 0 PASS (and every verdict in shadow mode), 1 BLOCK, 2 usage or internal error, 3 INCOMPLETE,
 4 REVIEW (0 when `--approved` records human sign-off). An INCOMPLETE caused only by `advisory` engines is fail-open (0);
 one with any `security` cause is fail-closed (3). Both are configurable. The verdict itself stays INCOMPLETE either way.
@@ -236,7 +237,9 @@ that is every engine and metric that feeds a rule in the BLOCK band: `import_gra
 
 **Files that do not parse.** The cause has the code `PARSE_ERROR` and names file and line. `--approved` clears it from the
 exit code when no other `security` cause is left, because a person can read a file but cannot stand in for an engine. The
-report then carries the note `PARSE_ERROR_APPROVED`. A file above `limits.max_file_bytes` cannot be approved this way.
+report then carries the note `PARSE_ERROR_APPROVED`. The same holds for a file the parser gives up on, such as extremely deep
+nesting. Both are a security cause only if the change adds or edits the file; otherwise the cause is advisory. Two cases stay
+security causes: repairing such a file under a `severity: block` contract, and deleting an unreadable test. A file above `limits.max_file_bytes` cannot be approved this way.
 
 **Excluded files (CFG-002).** Paths such as `build/` or `*_pb2.py` are easy to choose, so a changed source file there needs
 a person, whatever its header says. Deleted files do not count, nor does what the repository excludes by its own
@@ -244,7 +247,8 @@ policy on the base branch (`extend_exclude`, or a replaced `exclude`). Reports n
 
 **Obscured source (CFG-003).** Four things make code run differently from how it reads, and engines that work on lines or on
 raw names miss what hides there: a lone carriage return in Python (ends a comment); an encoding declaration (PEP 263) for a
-codec that is not UTF-8 or an ASCII-compatible single-byte one; a Python identifier with compatibility characters that
+codec other than UTF-8, or a single-byte one that does not keep every ASCII character or gives another byte an ASCII meaning (such
+as `mac_arabic`); a Python identifier with compatibility characters that
 stand for ASCII letters (NFKC), or a JS/TS identifier written with `\u` escapes; and Unicode bidirectional controls in any source
 file. Only changed lines count; for the encoding, a declaration the base did not have. Accented and Greek names are not
 reported. The native frontends resolve identifiers to their real names, and so does the copy that Semgrep reads; the other
@@ -252,7 +256,8 @@ external engines see the text as written, which is why a person has to look.
 
 **Links (CFG-004).** Links are never followed. A symlink needs a person when it leaves the repository, goes through another
 link, has the name of a source file, or leads to source or to a directory with excluded source; so does every submodule
-that is added or moved. Other links get the note `LINK_NOT_FOLLOWED`. `coverage.links` counts all of them.
+that is added or moved. An untouched link with the name of a source file needs a person when the change edits the text it
+shows, or a link on the way there. Source behind a link is analysed where it lies. Other links get the note `LINK_NOT_FOLLOWED`. `coverage.links` counts all of them.
 
 **Renames.** A file keeps its history only if its old path was judged under the same rules. Code renamed from an unsupported
 or excluded path, from another language (JS and TS count as one) or from the tests into production is analysed as
@@ -262,11 +267,14 @@ added. The same holds for a file that becomes a script by gaining a `#!` line.
 
 **Valid syntax the parser does not know.** The tree-sitter grammars lag behind the languages (`export type *`, PEP 696
 defaults). If `ast.parse` (Python, in a separate process with limits) or Biome (JS/TS) accepts a file that tree-sitter
-rejects, and the gap is at most 3 lines, the cause is advisory and the rest of the file is judged. Otherwise the file does not
-parse, as above. Which Python syntax is accepted depends on the Python version that runs Caliper.
+rejects, and the gap is at most 3 lines, the cause is advisory and the rest of the file is judged. If the gap is larger, the
+report says that a large part was not analysed, and a change that introduces it fails closed. Which Python syntax is accepted depends on the Python version that runs Caliper.
 
 **The analysed repository's `.git`** is untrusted as well: replacement objects and grafts are ignored, configured filters are not
 run and missing objects are not fetched. A partial (blobless) clone is therefore an error that says how to complete it.
+
+**Cache.** The MCP server keeps facts about file contents in memory, keyed by the content and bounded in size. It never keeps
+a finding or a verdict.
 
 **Restricted runs.** A run limited by `--metrics` says so next to the verdict (`PASS for CoC only`) and enters neither
 the history nor the shadow log.
@@ -279,7 +287,7 @@ a name that the registry does not have depends on who explains it, and since whe
 | Explanation | Declared | Only imported |
 | :- | :- | :- |
 | None | PHR-001 BLOCK | PHR-007 REVIEW |
-| New in the PR (lockfile entry, `uv.sources`, index line, package elsewhere in the repository) | PHR-007 REVIEW | PHR-007 REVIEW |
+| New in the PR (lockfile entry, `uv.sources`, index line, a path or package of that name) | PHR-007 REVIEW | PHR-007 REVIEW |
 | On the base branch, in the policy or in the environment; or only test data uses the name | PHR-006 warning | PHR-006 warning |
 
 A full scan has no base, so nothing in it is new: an explanation from the same project counts as known. An undeclared import is
@@ -292,7 +300,9 @@ then often only a warning, because some dependency with unknown module names cou
 - *Not looked up:* names with an existing local, workspace, VCS or URL source, names on the policy allowlist, and names that an
   index of the base branch serves in place of the public one. A note lists them. An alias, a pnpm catalog reference and a direct
   URL into a public registry are resolved to the package they mean. Names from conda and `package.xml`, `Cargo.toml` and
-  `go.mod`, and install commands are not looked up either, with a note.
+  `go.mod`, and install commands are not looked up either, with a note. Neither are jsr.io packages, also under their npm name
+  `@jsr/...`, imports whose name is computed (`IMPORT_NAME_COMPUTED`) and `_pb2` modules without a `.proto` in the repository
+  (`GENERATED_IMPORT_NOT_CHECKED`). An override counts only if it names another package or source.
 - *Reading manifests.* They are parsed line by line where the format allows it. A manifest that the PR adds or edits and that
   cannot be read is INCOMPLETE (security); one that was unreadable before is a note. Included requirement files are followed
   whatever they are called, inside the repository only, up to 200 files. An include that cannot be followed is a note, and
@@ -327,6 +337,10 @@ under assertion, an assertion library replaced.
   a new override of a pytest run hook that replaces or swallows the result; any write to an outcome or exit status; a new
   replacement (patch, mock, rebinding, fake import, module mapping) of the symbol that existing assertions call. Patching a
   collaborator of that symbol is normal. `NODE_ENV` and similar modes are set by hand too: without an expected value a new read is a note.
+  The same holds in test setup for replaced attributes of the test runner or of builtins, a replaced data table or builtin that the
+  function under test uses, an overridden built-in matcher, and a new import root or package that hides a first-party module. Setup
+  files count together with the changed test files they import and the pytest plugins that the repository registers itself. Data
+  replaced without a telling number is a note.
 - *Known at base.* Special cases, runner checks and forced success are compared with the base by content, not by line. Moved or
   re-indented code is not new.
 
@@ -336,7 +350,11 @@ it. These are notes: a rewrite in place, the same expected values asserted throu
 duplicates that remain, reverts and the removal of the tested API. An assertion that is still there but can no longer fail counts as lost.
 
 *Selection (TIR-003).* `testMatch`, `testRegex`, `roots`, `-t`, `--testPathPattern`, `python_functions` and similar keys, a new config
-file that overrides the old one, and test commands in package scripts, Makefiles and workflows (`|| true`, `continue-on-error`, a removed step).
+file that overrides the old one, and test commands in package scripts, Makefiles and workflows (`|| true`, `continue-on-error`, a removed step),
+`testNamePattern` and `grep` in configuration, options set from a conftest, and any write to the collected tests that can drop one.
+Sorting, partitioning and marking them is normal. A new test that skips itself under a condition at run time is a note; an existing
+one is TIR-003. Configuration over 500 KB is not read, and a note says so. `passWithNoTests`, `dangerouslyIgnoreUnhandledErrors` and
+`vitest run --changed` are not covered.
 TIR also runs when only such files change.
 
 *Cost.* The limit is an amount of work, counting expanded assertions and bytes read, so load cannot change a verdict. Exceeding it is INCOMPLETE. Only tests whose text or
@@ -344,7 +362,11 @@ helpers changed are expanded. Of the tests that differ only through the same cha
 still count as protection. The time limit of the engine is a last safety net.
 
 **SVD.** A secret whose format carries a verifiable structure (checksum or key block) is SVD-005 and blocks. A taint result of
-high confidence in a Top-25 CWE is SVD-001. Regex-only or entropy-only secrets are high. Secret values are redacted everywhere.
+high confidence in a Top-25 CWE is SVD-001. Regex-only or entropy-only secrets are high.
+
+*Redaction.* All report formats and MCP answers pass one filter. It hides verified and random-looking secrets, assignments and
+options with a secret name, `curl -u`, bearer tokens, and literals compared with or passed after a secret name. A plain word
+after `--password `, or in a comparison, and a password under 10 characters as a login argument can stay visible.
 
 *SVD-001 is not enforced.* The two were one rule, but their evidence differs: a checksum proves a secret, while a traced flow
 depends on what the analysis knows of the code. On a held-out set the flows had a precision of 84 % ([Metrics Reference](Metrics-Reference.md)), below the
@@ -357,9 +379,11 @@ The same list caps CodeQL results. Open redirects are warnings: all four on publ
 *Judging a flow.* Semgrep finds flows, then `engines/taint` judges each one in the syntax tree. A flow is dropped if the value
 cannot be dangerous: a check that the program obeys leaves only the author's values or a harmless form, the framework enforces a
 type or pattern, or the author wrote every part of the statement. It goes to REVIEW if something on the way restricts the value
-but does not evidently make it safe, if the type of a request field is declared in another file, or if it passes through a
-function of the same file. A check whose result nothing depends on counts for nothing. Semgrep reports one flow per sink, so
-each judged value is blanked and the rule runs again until nothing new appears, five rounds at most.
+but does not evidently make it safe, if a check is known only by its name, if it is not evident what the type of a request field
+admits, or if it passes through a function of the same file. Checking functions in the same file are evaluated. For a path, a check
+must exclude both `..` and an absolute path; a comparison with the root counts only after the path was resolved. A check whose result nothing depends on counts for nothing. Semgrep reports one flow per sink, so
+each judged value is blanked and the rule runs again until nothing new appears, eight rounds at most. If values are
+left after that, the flow is SVD-002.
 
 *Local functions.* Semgrep follows a value inside one function. `engines/taint/summary.py` describes the others in the file: which
 parameters come back in the result, which functions return request data by themselves, and which hand a parameter on. From that,
@@ -370,7 +394,9 @@ function may fix the host or escape the value. A flow found this way is never pr
 *Staging.* The copy that Semgrep reads is respelled without moving a line: declared codecs, NFKC and escaped identifiers,
 constant `getattr`, module aliases, and syntax its parser does not know (some `match` patterns, type parameter defaults).
 
-*What was not read.* A changed file that Semgrep or tree-sitter cannot parse is a security INCOMPLETE. It is only advisory if it did
+*What was not read.* A changed file that no parser accepts is a security INCOMPLETE. If tree-sitter, `ast.parse` or Biome
+accepts it and only Semgrep does not, the cause is advisory and appears only if added code is in the unread lines, which the note
+`SEMGREP_UNREAD_LINES` names. A file that no parser accepts is also only advisory if it did
 not parse at base either and the change adds no line to it, or in a full scan. Files that are minified by content (over 10 KB,
 more than half of the code on lines over 500 bytes) are skipped with the note `MINIFIED_FILE`, and with CFG-002 in PR mode. There is
 no time limit per file, so load can only exhaust the whole budget of the engine, which is INCOMPLETE. Semgrep gives each function a fixed

@@ -58,6 +58,13 @@ def test_a_block_that_is_not_enforced_is_a_warning(make_report, finding):
     assert [d["level"] for d in defaults.values()] == ["warning", "error"]
 
 
+def test_only_an_enforced_block_has_a_security_severity_that_fails_the_check(make_report, finding):
+    found = [finding(rule, path="a.py", start_line=1) for rule in ("SVD-001", "SVD-002", "SVD-005")]
+    rules = to_sarif(make_report(found))["runs"][0]["tool"]["driver"]["rules"]
+    high = {r["id"]: float(r["properties"]["security-severity"]) >= 7 for r in rules}
+    assert high == {"SVD-001": False, "SVD-002": False, "SVD-005": True}
+
+
 def test_a_finding_without_a_file_still_has_a_location(rich_report):
     results = to_sarif(rich_report)["runs"][0]["results"]
     prv = next(r for r in results if r["ruleId"] == "PRV-001")

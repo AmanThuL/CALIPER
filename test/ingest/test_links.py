@@ -79,7 +79,24 @@ def test_untouched_removed_and_retargeted_links(make_repo) -> None:
         assert [(c.path, c.target, c.old_target) for c in ctx.links] == [
             ("turned.py", "b.txt", "a.txt")
         ]
-        assert [link.path for link in suspicious_links(ctx)] == ["turned.py"]
+        assert [link.path for link in suspicious_links(ctx)] == ["same.py", "turned.py"]
+
+
+def test_what_an_approved_link_shows_is_edited(make_repo) -> None:
+    repo = make_repo({"data/a.txt": "1\n", "data/b.txt": "1\n", "src/c.py": "x = 1\n"})
+    targets = {"cfg": "data", "app/a.py": "../cfg/a.txt", "app/b.py": "../data/b.txt",
+               "app/c.py": "../src/c.py", "notes.md": "data/a.txt", "out.py": "../a.txt"}  # fmt: skip
+    (repo.path / "app").mkdir()
+    for name, target in targets.items():
+        (repo.path / name).symlink_to(target)
+    repo.commit()
+    repo.write("data/a.txt", "2\n")
+    repo.write("src/c.py", "x = 2\n")
+    for ctx in contexts(repo):
+        [link] = suspicious_links(ctx)
+        assert (link.path, link.target) == ("app/a.py", "../cfg/a.txt")
+        assert link.reason.endswith("the change edits what it shows, data/a.txt")
+        assert ctx.coverage().links == 0
 
 
 def test_file_replaced_by_a_link_is_a_deletion_and_a_link(make_repo) -> None:

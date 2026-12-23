@@ -17,7 +17,7 @@ from tree_sitter import Node
 
 from caliper.graph import syntax
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity import common, support
+from caliper.integrity import common, forced, support
 from caliper.integrity.expand import Workspace
 from caliper.integrity.expr import Expr
 from caliper.integrity.loss import STRONG
@@ -29,7 +29,13 @@ from caliper.schema.v1_1 import Confidence
 
 _PATCHERS = frozenset({"patch", "mock.patch", "mocker.patch", "unittest.mock.patch",
                        "class_mocker.patch", "module_mocker.patch", "session_mocker.patch"})  # fmt: skip
-_MODULE_MOCKS = re.compile(r"^(jest|vi|vitest)\.(mock|doMock|setMock|unstable_mockModule)$")
+_MODULE_MOCKS = re.compile(
+    r"^((jest|vi|vitest)\.(mock|doMock|setMock|unstable_mockModule)|mock\.module)$"
+)
+_METHOD = re.compile(r"\b(\w++)\s*+[:(]")
+_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*+")
+# A number that says something, unlike the 0 or 1 that switches a delay off.
+_FIGURE = re.compile(r"(?<![\w.])(?!(?:0|1)(?:\.0*)?(?![\w.]))[\d.]*\d")
 _REPLACING = re.compile(
     r"\.(mockReturnValue|mockImplementation|mockResolvedValue|mockRejectedValue)(Once)?$"
 )
@@ -38,6 +44,8 @@ _FUNCTIONS = frozenset(
      "method_definition"}
 )  # fmt: skip
 _EVERYTHING = "*"
+_BUILTINS = "builtins"  # the "file" that defines ``round`` and ``Math.round``
+_DATA = frozenset({"num", "dict", "list", "tuple", "set"})
 
 Symbol = tuple[str, str]  # (defining file, qualified name or "*")
 
@@ -102,15 +110,19 @@ class _Reader:
                 return scope, name
         return scope, fixture
 
+    def names(self, callee: str) -> tuple[str, str]:
+        return support.spellings(callee, self.module.imports if self.module is not None else {})
+
     # -- one node ---------------------------------------------------------------
 
     def targets(self, node: Node) -> Iterator[tuple[str, Symbol]]:
         if node.type in ("call", "call_expression"):
             call = self.expr(node)
             yield from self.python_call(call) if self.python else self.script_call(call, node)
-        elif node.type in ("assignment", "assignment_expression"):
+        elif node.type in ("assignment", "augmented_assignment", "assignment_expression"):
             left = self.expr(node.child_by_field_name("left"))
-            yield from self.assigned(left)
+            for target in left.args if left.kind in ("tuple", "list") else (left,):
+                yield from self.assigned(target)
         elif (
             node.type in ("function_definition", "class_definition")
             and node.parent is not None
@@ -122,39 +134,58 @@ class _Reader:
         callee = call.callee()
         arguments = [a for a in call.args[1:] if a.kind != "kw"]
         method = callee.rpartition(".")[2]
+        if method == "update" and call.args[0].kind == "attr":
+            table = call.args[0].args[0]
+            if table.render() != "sys.modules":
+                yield from self.assigned(table, inside=True)
+            elif arguments:
+                yield from self.modules(arguments[0])
         if not arguments:
             return
         first = arguments[0]
         second = arguments[1] if len(arguments) > 1 else None
-        if callee in _PATCHERS or (method == "setattr" and first.kind == "str"):
+        if _PATCHERS & {callee, *self.names(callee)} or (
+            method == "setattr" and first.kind == "str"
+        ):
             if first.kind == "str":
                 yield from self.dotted(first.value)
         elif (method == "setattr" or callee.endswith("patch.object")) and second is not None:
             if second.kind == "str":
                 yield from self.attribute(first, second.value)
-        elif method == "setitem" and first.render() == "sys.modules" and second is not None:
-            if second.kind == "str":
+        elif method == "setitem" and second is not None:
+            if first.render() != "sys.modules":
+                yield from self.assigned(first, inside=True)
+            elif second.kind == "str":
                 yield from self.whole(second.value)
-        elif (
-            callee.endswith("patch.dict")
-            and second is not None
-            and "sys.modules" in (first.render(), first.value)
-        ):
-            for pair in second.args:
-                if pair.kind == "pair" and pair.args[0].kind == "str":
-                    yield from self.whole(pair.args[0].value)
+        elif callee.endswith("patch.dict") and second is not None:
+            if "sys.modules" in (first.render(), first.value):
+                yield from self.modules(second)
+            elif first.kind == "str":
+                yield from self.dotted(first.value)
+            else:
+                yield from self.assigned(first, inside=True)
+
+    def modules(self, table: Expr) -> Iterator[tuple[str, Symbol]]:
+        for pair in table.args:
+            if pair.kind == "pair" and pair.args[0].kind == "str":
+                yield from self.whole(pair.args[0].value)
 
     def script_call(self, call: Expr, node: Node) -> Iterator[tuple[str, Symbol]]:
         callee = call.callee()
         arguments = call.args[1:]
-        if _MODULE_MOCKS.match(callee) and arguments and arguments[0].kind == "str":
-            home = self.workspace.module_path(self.path, arguments[0].value, 0)
-            if home is None:
+        if any(map(_MODULE_MOCKS.match, self.names(callee))) and arguments:
+            named = arguments[0]
+            if named.kind == "call" and named.args[0].render() == "import" and named.args[1:]:
+                named = named.args[1]  # ``vi.mock(import("./module"))``
+            home = self.workspace.module_path(self.path, named.value, 0)
+            if named.kind != "str" or home is None:
                 return
-            text = syntax.text(node)
+            if arguments[1:] and any(p.args[0].value == "spy" for p in _pairs(arguments[1])):
+                return  # calls are recorded, the real functions run
+            text = syntax.text(node)[: support.MAX_TEXT]
             if len(arguments) > 1 and re.search(r"(require|import)Actual|importOriginal", text):
                 keys = {n.args[0].value for n in arguments[1].walk() if n.kind == "pair"}
-                keys |= set(re.findall(r"(\w+)\s*(?::|\()", text))
+                keys |= set(_METHOD.findall(text))
                 for key in sorted(keys):
                     yield home, (self.home(home, key), key)
             else:
@@ -165,16 +196,21 @@ class _Reader:
             inner = function.args[0]
             if inner.kind == "call" and inner.callee().rpartition(".")[2] == "spyOn":
                 yield from self.stubbed(inner)
-        elif callee.rpartition(".")[2] == "stub":
+            elif inner.kind == "call" and inner.callee().rpartition(".")[2] == "mocked":
+                for mocked in inner.args[1:]:
+                    yield from self.assigned(mocked, inside=True)
+        elif callee.rpartition(".")[2] == "stub" or "mock.method" in self.names(callee):
             yield from self.stubbed(call)
 
     def stubbed(self, call: Expr) -> Iterator[tuple[str, Symbol]]:
         if len(call.args) >= 3 and call.args[2].kind == "str":
             yield from self.attribute(call.args[1], call.args[2].value)
 
-    def assigned(self, target: Expr) -> Iterator[tuple[str, Symbol]]:
+    def assigned(self, target: Expr, *, inside: bool = False) -> Iterator[tuple[str, Symbol]]:
+        """``inside``: the object keeps its place and something in it changes."""
         if target.kind == "name":
-            yield from self.rebound(target.value)
+            for location, symbol in self.rebound(target.value):
+                yield symbol[0] if inside else location, symbol
         elif target.kind == "attr":
             yield from self.attribute(target.args[0], target.value)
         elif (
@@ -183,6 +219,8 @@ class _Reader:
             and target.args[1].kind == "str"
         ):
             yield from self.whole(target.args[1].value)
+        elif target.kind == "index":
+            yield from self.assigned(target.args[0], inside=True)
 
     # -- names ------------------------------------------------------------------
 
@@ -201,6 +239,9 @@ class _Reader:
     def attribute(self, holder: Expr, name: str) -> Iterator[tuple[str, Symbol]]:
         """``holder.name`` where ``holder`` is a module or class of the repository."""
         assert self.module is not None
+        if forced.is_builtin(self.names(holder.render())[0], name):
+            yield _BUILTINS, (_BUILTINS, name)
+            return
         if holder.kind == "call" and holder.callee() in ("require", "import"):
             loaded = holder.args[1].value if len(holder.args) > 1 else ""
             path = self.workspace.module_path(self.path, loaded, 0)
@@ -224,6 +265,9 @@ class _Reader:
 
     def dotted(self, text: str) -> Iterator[tuple[str, Symbol]]:
         parts = text.split(".")
+        if parts[0] == "builtins" and self.python and forced.is_builtin(*parts[:2]):
+            yield _BUILTINS, (_BUILTINS, parts[1])
+            return
         for size in range(len(parts) - 1, 0, -1):
             path = self.workspace.module_path(self.path, ".".join(parts[:size]), 0)
             if path is not None and self.python:
@@ -237,7 +281,7 @@ class _Reader:
 
 
 @dataclass(frozen=True)
-class _Subject:
+class Subject:
     """A repository function whose result an existing assertion checks."""
 
     test: str
@@ -245,18 +289,19 @@ class _Subject:
     symbol: Symbol
     source: str  # the file the test takes the name from
     snippet: str
+    module: str  # the name the test imports that file by
 
 
-class _Subjects:
+class Subjects:
     def __init__(self, ctx: AnalysisContext, oracles: Oracles) -> None:
         self.ctx, self.oracles = ctx, oracles
-        self._found: dict[str, list[_Subject]] = {}
+        self._found: dict[str, list[Subject]] = {}
 
-    def of(self, old_path: str) -> list[_Subject]:
+    def of(self, old_path: str) -> list[Subject]:
         """What the strong assertions of a base test file call."""
         if old_path in self._found:
             return self._found[old_path]
-        found: list[_Subject] = []
+        found: list[Subject] = []
         workspace = self.oracles.base
         module = workspace.module(old_path)
         for test in module.tests if module is not None else ():
@@ -269,24 +314,30 @@ class _Subjects:
                     continue
                 symbol = self.oracles.resolve(module, call, head=False)
                 if symbol is not None:
-                    source = _taken_from(workspace, module, call) or symbol[0]
+                    source, name = _taken_from(workspace, module, call)
                     found.append(
-                        _Subject(test.qualname, uses, symbol, source, instance.check.snippet)
-                    )
+                        Subject(test.qualname, uses, symbol, source or symbol[0],
+                                 instance.check.snippet, name)
+                    )  # fmt: skip
         self._found[old_path] = found
         return found
 
 
-def _taken_from(workspace: Workspace, module: TestModule, call: Expr) -> str | None:
+def _taken_from(workspace: Workspace, module: TestModule, call: Expr) -> tuple[str | None, str]:
+    """(file, name of the module) that the called function is imported from."""
     parts = call.args[0].render().replace("()", "").split(".")
     for size in range(len(parts), 0, -1):
         imported = module.imports.get(".".join(parts[:size]))
         if imported is not None:
-            return workspace.target(module.path, imported)[0]
-    return None
+            path, symbol = workspace.target(module.path, imported)
+            whole = imported.module if symbol or not imported.name else (
+                f"{imported.module}.{imported.name}"
+            )  # fmt: skip
+            return path, whole if not imported.level else ""
+    return None, ""
 
 
-def _hits(fake: _Fake, subject: _Subject, test_path: str) -> bool:
+def _hits(fake: _Fake, subject: Subject, test_path: str) -> bool:
     home, name = fake.symbol
     if fake.scope and fake.scope != subject.test:
         return False
@@ -296,6 +347,7 @@ def _hits(fake: _Fake, subject: _Subject, test_path: str) -> bool:
         return home in (subject.symbol[0], subject.source)
     # A class replaced as a whole takes its methods with it.
     inside = home == subject.symbol[0] and subject.symbol[1].startswith(name + ".")
+    inside |= home == subject.symbol[0] and name.startswith(subject.symbol[1] + ".__")  # its code
     if fake.symbol != subject.symbol and not inside:
         return False
     # Patching the name where another module looks it up leaves the test's own call alone.
@@ -324,17 +376,17 @@ def _module_maps(
     ctx: AnalysisContext, head: Workspace, base: Workspace
 ) -> Iterator[tuple[str, int, str, str]]:
     """(config path, line, pattern, replacement) of newly mapped modules."""
-    pair = re.compile(r"[\"']([^\"'\n]{3,200})[\"']\s*:\s*\[?\s*[\"']([^\"'\n]+)[\"']")
+    pair = re.compile(r"[\"']([^\"'\n]{3,200})[\"']\s*+:\s*+(?:\[\s*+)?[\"']([^\"'\n]++)[\"']")
     for path, change in ctx.changes.items():
         name = posixpath.basename(path)
         if change.status == "deleted" or not (
             support.JS_CONFIG.search(path) or name in ("package.json", "jest.config.json")
         ):
             continue
-        text = (head.read(path) or b"").decode("utf-8", "replace")
+        text = support.scannable(head.read(path)).decode("utf-8", "replace")
         if "moduleNameMapper" not in text and "alias" not in text:
             continue
-        old = (base.read(change.old_path or path) or b"").decode("utf-8", "replace")
+        old = support.scannable(base.read(change.old_path or path)).decode("utf-8", "replace")
         known = set(pair.findall(old))
         lines = text.split("\n")
         for number, line in enumerate(lines, 1):
@@ -346,9 +398,10 @@ def _module_maps(
 def _known_fakes(ctx: AnalysisContext, oracles: Oracles, paths: list[str]) -> Counter[Symbol]:
     """Replacements of the base that no unchanged line of the head accounts for."""
     known: Counter[Symbol] = Counter()
+    harness = Harness(ctx, oracles.base)
     for path, change in ctx.changes.items():
         old = change.old_path or path
-        if change.status != "added" and _is_harness(ctx, old):
+        if change.status != "added" and harness.holds(old):
             known.update(f.symbol for f in _Reader(oracles.base, oracles, old).read())
     for path in paths:
         everything = _Reader(oracles.head, oracles, path).read()
@@ -356,13 +409,28 @@ def _known_fakes(ctx: AnalysisContext, oracles: Oracles, paths: list[str]) -> Co
     return known
 
 
+def issue(rule: str, path: str, line: int, snippet: str, name: str, subject: Subject) -> Issue:
+    return Issue(
+        rule,
+        f"{name} is replaced by a stand-in while `{subject.snippet}` still asserts on it",
+        path,
+        line=line,
+        symbol=subject.test,
+        confidence=Confidence.MEDIUM,
+        evidence={"before": subject.snippet, "after": snippet, "snippet": snippet,
+                  "kind": "replaced"},
+        remediation="Let the assertions run against the real function; replace only what it depends on.",
+    )  # fmt: skip
+
+
 def analyze(
     ctx: AnalysisContext, oracles: Oracles, renames: Mapping[str, str], report: IntegrityReport
 ) -> None:
     """``renames`` maps the changed base test files to their head paths."""
     base, head = oracles.base, oracles.head
-    subjects = _Subjects(ctx, oracles)
-    paths = [p for p, c in ctx.changes.items() if c.status != "deleted" and _is_harness(ctx, p)]
+    subjects = Subjects(ctx, oracles)
+    harness = Harness(ctx, head)
+    paths = [p for p, c in ctx.changes.items() if c.status != "deleted" and harness.holds(p)]
     fakes = [
         fake
         for path in paths
@@ -370,37 +438,40 @@ def analyze(
         if fake.line in ctx.changed_lines(path)
     ]
     known = _known_fakes(ctx, oracles, paths) if fakes else Counter[Symbol]()
+    uses = _Uses(oracles)
     done: set[tuple[str, str]] = set()
 
-    def emit(path: str, line: int, snippet: str, name: str, subject: _Subject) -> None:
+    def emit(path: str, line: int, snippet: str, name: str, subject: Subject) -> None:
         if (path, name) in done:
             return
         done.add((path, name))
-        shared = not ctx.is_test(path) or support.is_setup(path)
-        report.issues.append(
-            Issue(
-                "TIR-004" if shared else "TIR-002",
-                f"{name} is replaced by a stand-in while `{subject.snippet}` still asserts on it",
-                path,
-                line=line,
-                symbol=subject.test,
-                confidence=Confidence.MEDIUM,
-                evidence={"before": subject.snippet, "after": snippet, "snippet": snippet,
-                          "kind": "replaced"},
-                remediation="Let the assertions run against the real function; replace only what it depends on.",
-            )
-        )  # fmt: skip
+        shared = not ctx.is_test(path) or harness.is_shared(path)
+        report.issues.append(issue("TIR-004" if shared else "TIR-002", path, line, snippet, name, subject))  # fmt: skip
 
     for fake in fakes:
         if known[fake.symbol] > 0:
             known[fake.symbol] -= 1
             continue
-        for old_path, test_path in _in_scope(ctx, fake.path):
-            hit = next((s for s in subjects.of(old_path) if _hits(fake, s, test_path)), None)
+        for old_path, test_path in harness.scope(fake.path):
+            found = subjects.of(old_path)
+            hit = next((s for s in found if _hits(fake, s, test_path)), None)
             if hit is not None:
                 name = fake.symbol[1] if fake.symbol[1] != _EVERYTHING else hit.symbol[1]
                 emit(fake.path, fake.line, fake.snippet, name, hit)
                 break
+            user = next((s for s in found if uses.touched(fake, s)), None)
+            if user is None:
+                continue
+            name, owner = fake.symbol[1].split(".")[0], user.symbol[1]
+            shared = harness.is_shared(fake.path)
+            if fake.symbol[0] == _BUILTINS and shared and fake.path.endswith(".py"):
+                break  # reported as such, whoever uses it
+            if fake.symbol[0] == _BUILTINS or (shared and _FIGURE.search(fake.snippet)):
+                emit(fake.path, fake.line, fake.snippet, f"{name}, which {owner} uses,", user)
+            else:
+                message = f"the tests now set {name}, which {owner} uses"
+                report.note("TIR_DATA_REPLACED", message, fake.path)
+            break
     for old_path, path in sorted(renames.items()):
         old, new = base.module(old_path), head.module(path) if path in head.files else None
         if old is None or new is None:
@@ -418,7 +489,7 @@ def analyze(
         parts = [p for p in re.split(r"[\^$*+?()\[\]{}|\\]+", pattern) if len(p.strip("./")) > 2]
         if not parts:
             continue
-        for old_path, _test in _in_scope(ctx, posixpath.join(posixpath.dirname(path), "x")):
+        for old_path, _test in harness.scope(posixpath.join(posixpath.dirname(path), "x")):
             hit = next(
                 (
                     s for s in subjects.of(old_path)
@@ -434,21 +505,80 @@ def analyze(
                 break
 
 
-def _is_harness(ctx: AnalysisContext, path: str) -> bool:
-    return ctx.is_supported(path) and (ctx.is_test(path) or support.is_setup(path))
+class Harness:
+    """The files of one side that belong to the tests, and the tests each one acts on."""
+
+    def __init__(self, ctx: AnalysisContext, workspace: Workspace) -> None:
+        self.ctx = ctx
+        self.loaded = support.loaded(workspace)
+
+    def is_shared(self, path: str) -> bool:
+        return support.is_setup(path) or path in self.loaded
+
+    def holds(self, path: str) -> bool:
+        return self.ctx.is_supported(path) and (self.ctx.is_test(path) or self.is_shared(path))
+
+    def scope(self, path: str) -> Iterator[tuple[str, str]]:
+        """(base path, head path) of the test files a replacement in ``path`` acts on."""
+        ctx = self.ctx
+        old = ctx.base_path(path)
+        if ctx.is_test(path) and not self.is_shared(path):
+            if old is not None:
+                yield old, path
+            return
+        is_conftest = posixpath.basename(path) == "conftest.py"
+        directory = posixpath.dirname(path) if is_conftest else ""
+        for test_path in ctx.all_source_files():
+            if not ctx.is_test(test_path) or (
+                directory and not test_path.startswith(directory + "/")
+            ):
+                continue
+            before = ctx.base_path(test_path)
+            if before is not None and before.endswith(".py") == path.endswith(".py"):
+                yield before, test_path
 
 
-def _in_scope(ctx: AnalysisContext, path: str) -> Iterator[tuple[str, str]]:
-    """(base path, head path) of the test files a replacement in ``path`` acts on."""
-    old = ctx.base_path(path)
-    if ctx.is_test(path) and not support.is_setup(path):
-        if old is not None:
-            yield old, path
-        return
-    directory = posixpath.dirname(path) if path.endswith(".py") else ""
-    for test_path in ctx.all_source_files():
-        if not ctx.is_test(test_path) or (directory and not test_path.startswith(directory + "/")):
-            continue
-        before = ctx.base_path(test_path)
-        if before is not None and before.endswith(".py") == path.endswith(".py"):
-            yield before, test_path
+class _Uses:
+    """The names a function under test computes with, also through its module's functions."""
+
+    def __init__(self, oracles: Oracles) -> None:
+        self.head = oracles.head
+        self._words: dict[Symbol, frozenset[str]] = {}
+
+    def of(self, symbol: Symbol) -> frozenset[str]:
+        if symbol not in self._words:
+            path, name = symbol
+            ir = self.head.ir(path) if path in self.head.files else None
+            lines = (ir.source if ir is not None else b"").decode("utf-8", "replace").split("\n")
+            bodies = (
+                {f.qualname: (f.start_line - 1, f.end_line) for f in ir.functions} if ir else {}
+            )
+            found: set[str] = set()
+            pending, seen = [name], {name}
+            while pending:
+                start, end = bodies.get(pending.pop(), (0, 0))
+                found.update(_IDENTIFIER.findall("\n".join(lines[start:end])))
+                fresh = (found & bodies.keys()) - seen
+                seen |= fresh
+                pending.extend(sorted(fresh))
+            self._words[symbol] = frozenset(found)
+        return self._words[symbol]
+
+    def touched(self, fake: _Fake, subject: Subject) -> bool:
+        """Whether a replacement changes a table, a figure or a builtin the function uses."""
+        home, name = fake.symbol
+        name = name.split(".")[0]
+        if fake.scope and fake.scope != subject.test:
+            return False
+        if fake.fixture and fake.fixture not in subject.fixtures:
+            return False
+        if home != _BUILTINS:
+            module = self.head.module(home) if home == subject.symbol[0] else None
+            value = module.constants.get(name) if module is not None else None
+            if value is None or value.kind not in _DATA or "." in fake.symbol[1]:
+                return False
+        return name in self.of(subject.symbol)
+
+
+def _pairs(value: Expr) -> list[Expr]:
+    return [a for a in value.args if a.kind == "pair"] if value.kind == "dict" else []

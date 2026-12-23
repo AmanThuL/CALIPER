@@ -31,10 +31,12 @@ _NPM_NAME = re.compile(
     r"^(?:@[A-Za-z0-9\-*~!'()][\w\-.*~!'()]*/)?[A-Za-z0-9\-~!'()][\w\-.*~!'()]*$"
 )
 _PYPI_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+# How jsr.io names its packages for npm clients.
+JSR_SCOPE = "@jsr/"
 _PLACEHOLDER = re.compile(r"[{}$<>%]")
 # The name of a requirement whose version part is computed or misspelt.
 _LEADING_NAME = re.compile(
-    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(?:[=<>!~]=?|;|@|$)"
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*+(?:\[[^\]]*\]\s*+)?(?:[=<>!~]=?|;|@|$)"
 )
 _CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 _BOMS = (
@@ -52,6 +54,8 @@ class SourceKind(StrEnum):
     LOCAL = "local"
     VCS = "vcs"
     URL = "url"
+    JSR = "jsr"
+    """The registry of Deno, which nobody asks."""
 
 
 @dataclass(frozen=True)
@@ -200,7 +204,7 @@ def redact_url(url: str) -> str:
     """The URL without user, password, query values or fragment secrets."""
     url = url.strip()
     if "://" not in url:
-        return re.sub(r"^[^/@\s]+:[^/@\s]+@", "", url)
+        return re.sub(r"^[^/@:\s]*:[^/@\s]+@", "", url)
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -255,7 +259,8 @@ def name_in_archive(url: str) -> str:
         return ""
     if filename.endswith(".whl"):
         return filename.split("-")[0]
-    match = re.match(r"^(.+?)-v?\d[^/]*\.(?:tar\.\w+|zip|tgz)$", filename)
+    suffix = re.search(r"\.(?:tar\.\w+|zip|tgz)$", filename)
+    match = re.match(r"(.+?)-v?\d", filename[: suffix.start()]) if suffix else None
     return match.group(1) if match else ""
 
 
@@ -364,6 +369,8 @@ class Builder:
             return
         if ecosystem == "pypi":
             name = canonicalize_name(name)
+        elif name.startswith(JSR_SCOPE):
+            fields["kind"] = SourceKind.JSR
         self.result.declarations.append(Declaration(ecosystem, name, source.path, line, **fields))
 
     def problem(self, source: Source, reason: str, line: int = 0) -> None:

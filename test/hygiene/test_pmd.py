@@ -68,6 +68,19 @@ def test_broken_pmd_is_a_crash_and_the_native_detector_takes_over(
     assert result.values["duplicated_lines"] == 28
 
 
+def test_the_error_of_pmd_is_reported_not_the_notice_of_the_jvm(
+    make_ctx, monkeypatch, tmp_path
+) -> None:
+    fake = tmp_path / "pmd"
+    notice = "Picked up JAVA_TOOL_OPTIONS: -Dhttps.proxyHost=proxy.invalid"
+    fake.write_text(f"#!/bin/sh\necho '{notice}' >&2\necho 'Picked up trouble' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(pmd, "find_tool", lambda *a, **k: fake)
+    monkeypatch.setattr(pmd.shutil, "which", lambda name: "/usr/bin/java")
+    result = pmd.PmdEngine().run(make_ctx({"a.py": FUNCTION.format(name="a")}))
+    assert result.detail.strip() == "exit 1: Picked up trouble"
+
+
 def test_real_pmd_finds_copies_despite_its_suppression_comments(make_ctx, need_tool) -> None:
     need_tool("pmd")
     body = FUNCTION.format(name="same")

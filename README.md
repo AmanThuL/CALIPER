@@ -88,7 +88,7 @@ verdict but fails open: the run can exit 0. The 0-5 scores in the report are an 
 `caliper.policy.yaml` overrides any part of `config/policy.yaml`; `caliper.arch.yaml` declares
 layers, forbidden imports and cycle severity. In `gate`, both are read from the base ref, so a
 change cannot weaken the gate that judges it. A change to either file, to CODEOWNERS, to a
-workflow that calls Caliper or to a file listed in the policy key `governed_paths` raises CFG-001
+workflow or local action that calls Caliper or to a file listed in the policy key `governed_paths` raises CFG-001
 (REVIEW). Protect these files, and all of `.github/`, with CODEOWNERS.
 
 ## Use from a coding agent

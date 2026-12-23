@@ -6,7 +6,6 @@ copy it gets spells names the way the language resolves them. Lines never move.
 
 from __future__ import annotations
 
-import encodings.aliases
 import re
 from collections.abc import Callable, Iterator
 
@@ -15,7 +14,7 @@ from tree_sitter import Node
 from caliper.engines.taint import tree as t
 from caliper.graph import syntax
 from caliper.graph.identifiers import resolve_names
-from caliper.ingest.obscured import declared_codec
+from caliper.ingest.obscured import decoded
 
 __all__ = ["respell"]
 
@@ -60,25 +59,6 @@ _KEYWORDS = frozenset(
         "yield",
     ]
 )
-# The core reads these itself. Multi-byte codecs of legacy files matter for their strings.
-_PLAIN_CODECS = frozenset({"utf_8", "utf_8_sig", "ascii"})
-_TEXT_CODECS = frozenset(encodings.aliases.aliases.values()) - {
-    *("base64_codec", "bz2_codec", "hex_codec", "quopri_codec", "rot_13", "uu_codec"),
-    *("zlib_codec", "mbcs"),
-}
-
-
-def _decoded(source: bytes) -> bytes:
-    """Python source in UTF-8, if it declares another encoding."""
-    declared = declared_codec(source)
-    if declared is None or declared[1] in _PLAIN_CODECS or declared[1] not in _TEXT_CODECS:
-        return source
-    try:
-        text = source.decode(declared[1]).encode()
-    except (UnicodeError, LookupError):
-        return source
-    # An encoded line break would move every line behind it. CFG-003 reports such a file.
-    return text if text.count(b"\n") == source.count(b"\n") else source
 
 
 def _replace(node: Node, text: str) -> _Edit:
@@ -142,7 +122,7 @@ _TYPE_DEFAULTS = re.compile(
 
 
 def _without_defaults(match: re.Match[bytes]) -> bytes:
-    return match[1] + re.sub(rb"[ \t]*=[^,]*", b"", match[2]) + match[3]
+    return match[1] + re.sub(rb"(?<![ \t])[ \t]*=[^,]*", b"", match[2]) + match[3]
 
 
 # -- JavaScript and TypeScript -----------------------------------------------
@@ -210,7 +190,7 @@ def _rewrite(grammar: str, source: bytes, passes: list[Callable[[Node], Iterator
 def respell(grammar: str, source: bytes) -> bytes:
     """The copy of a file that the engine analyses."""
     if grammar == "python":
-        source = _decoded(source)
+        source = decoded(source)
     if not source.isascii() or b"\\u" in source:
         tree = syntax.parse_tree(grammar, source)
         if not syntax.is_wreck(tree.root_node):

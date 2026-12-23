@@ -14,7 +14,7 @@ _MAX_LISTED = 20
 _MIN_PRODUCTION_LINES = 10
 # Template headings, HTML comments, trailers and tool signatures are not a description.
 _BOILERPLATE = re.compile(
-    r"^[ \t]*(#+ .*|[-*] \[[ xX]\].*|(Co-Authored-By|Signed-off-by|Caliper-Scope|[\w-]+-Session):.*|"
+    r"^[ \t]*+(#+ .*|[-*] \[[ xX]\].*|(Co-Authored-By|Signed-off-by|Caliper-Scope|[\w-]+-Session):.*|"
     r".*Generated with .*)$",
     re.MULTILINE,
 )

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from caliper.graph.ir import ModuleIR
 from caliper.integrity.expand import Workspace
 from caliper.integrity.expr import Env, Expr, name, string
 from caliper.integrity.functions import Code, Source, read
@@ -55,13 +56,29 @@ _SYSTEM = frozenset({"os", "sys", "inspect", "traceback", "builtins", "process"}
 _EQUAL = frozenset({"==", "===", "is"})
 _UNEQUAL = frozenset({"!=", "!==", "is not"})
 _EXPORTS = re.compile(r"^(module\.)?exports\.")
+_WORD = re.compile(r"[\w$]+")
 _ROUNDS = 3
 # A function that only answers whether a runner is there fits into this many lines.
 _MAX_HELPER_LINES = 30
+_MAX_STATEMENTS = 6
 
 
-def mentions(source: bytes) -> bool:
-    return bool(_MENTION.search(source))
+def _is_helper(code: Code) -> bool:
+    short = code.end_line - code.line < _MAX_HELPER_LINES and code.statements <= _MAX_STATEMENTS
+    return short and not code.owner
+
+
+def _helpers(ir: ModuleIR) -> Source:
+    """The functions that could be nothing but a look for the runner."""
+    return read(ir, _is_helper)
+
+
+def mentions(workspace: Workspace, path: str) -> bool:
+    """Whether a file holds any text that could be a look at the process."""
+    source = workspace.read(path) or b""
+    return workspace.ctx.cache.get(
+        ("mentions", source), len(source), lambda: bool(_MENTION.search(source))
+    )
 
 
 def fold(node: Expr) -> Expr:
@@ -224,49 +241,86 @@ def _import_path(imported: Imported) -> Expr:
 
 
 class Detectors:
-    """Detectors of the production modules of one side, built on demand."""
+    """Detectors of the production modules of one side, built on demand.
+
+    A changed file is read whole. Of the modules it imports, only what it can name is worked
+    out, and of theirs only what that depends on: following every import instead would lead
+    through most of a large repository.
+    """
 
     def __init__(self, workspace: Workspace, private: frozenset[str] = frozenset()) -> None:
         self.workspace = workspace
         self.private = private
         self._modules: dict[str, Detector] = {}
+        self._symbols: dict[tuple[str, str], Detector] = {}
 
-    def module(self, path: str, source: Source | None = None) -> Detector:
+    def module(self, path: str) -> Detector:
         """What the module-level names of a file say about the runner."""
-        if path in self._modules:
-            return self._modules[path]
-        detector = Detector(private=self.private)
-        self._modules[path] = detector  # a cyclic import adds nothing of its own
-        module = self.workspace.module(path)
-        ir = self.workspace.ir(path)
-        if module is None or ir is None:
-            return detector
-        for local, imported in sorted(module.imports.items()):
-            target, symbol = self.workspace.target(path, imported)
+        if path not in self._modules:
+            self._modules[path] = Detector(private=self.private)
+            ir = self.workspace.ir(path)
+            if ir is not None:
+                self._read(self._modules[path], ir, None)
+        return self._modules[path]
+
+    def _symbol(self, path: str, symbol: str) -> Detector:
+        """The part of a module's detector that one of its names depends on."""
+        key = (path, symbol)
+        if key not in self._symbols:
+            # A name that is defined by itself, through a cyclic import, has no meaning.
+            self._symbols[key] = Detector(private=self.private)
+            ir = self.workspace.glance(path)
+            if ir is not None:
+                self._read(self._symbols[key], ir, symbol.split(".")[0])
+        return self._symbols[key]
+
+    def _read(self, detector: Detector, ir: ModuleIR, symbol: str | None) -> None:
+        path = ir.path
+        source = ir.fact("helpers", _helpers) if symbol is not None else None
+        needed = _dependencies(source, symbol) if source is not None and symbol else None
+        for local, imported in sorted((self.workspace.imports(path) or {}).items()):
+            if needed is not None and local.split(".")[0] not in needed:
+                continue
+            target, name = self.workspace.target(path, imported)
             if target is None:
                 if imported.level == 0 and imported.module.removeprefix("node:") in _SYSTEM:
                     detector.aliases.bind(local, _import_path(imported))
-            elif not self.workspace.is_support(target) and mentions(
-                self.workspace.read(target) or b""
-            ):
-                self._inherit(detector, local, symbol, self.module(target))
+            elif not self.workspace.is_support(target) and mentions(self.workspace, target):
+                for exported in [name] if name else self._named(ir, target):
+                    self._inherit(detector, local, exported, name, self._symbol(target, exported))
         if source is None:
-            if not mentions(self.workspace.read(path) or b"") and not detector.functions:
-                return detector
-            source = read(ir, lambda _name, start, end: end - start < _MAX_HELPER_LINES)
-        self.scan(detector, source.module, source.functions)
-        return detector
+            if not mentions(self.workspace, path) and not detector.functions:
+                return
+            source = ir.fact("helpers", _helpers)
+        module, functions = source.module, source.functions
+        if needed is not None:
+            kept = {k: v for k, v in module.locals.items() if not needed.isdisjoint(_heads(k))}
+            module = replace(module, locals=kept)
+            functions = [f for f in functions if f.name in needed]
+        self.scan(detector, module, functions)
 
-    def _inherit(self, detector: Detector, local: str, symbol: str, other: Detector) -> None:
+    def _named(self, importer: ModuleIR, target: str) -> list[str]:
+        """What a file that imports a whole module can use of it, judged by the words in it."""
+        ir = self.workspace.glance(target)
+        if ir is None:
+            return []
+        source = ir.fact("helpers", _helpers)
+        words = set(_WORD.findall(importer.source.decode("utf-8", "replace")))
+        names = {
+            *(_EXPORTS.sub("", local) for local in source.module.locals),
+            *(f.name for f in source.functions),
+            *(self.workspace.imports(target) or ()),
+        }
+        return sorted(n for n in names if words.issuperset(n.split(".")))
+
+    def _inherit(
+        self, detector: Detector, local: str, exported: str, symbol: str, other: Detector
+    ) -> None:
         for table in ("flags", "functions"):
-            mine: dict[str, bool] = getattr(detector, table)
-            exported: Mapping[str, bool] = getattr(other, table)
-            theirs = {_EXPORTS.sub("", k): v for k, v in exported.items()}
-            if symbol:
-                if symbol in theirs:
-                    mine[local] = theirs[symbol]
-            else:
-                mine.update({f"{local}.{k}": v for k, v in theirs.items()})
+            found: Mapping[str, bool] = getattr(other, table)
+            for key, value in found.items():
+                if _EXPORTS.sub("", key) == exported:
+                    getattr(detector, table)[local if symbol else f"{local}.{exported}"] = value
         if symbol and symbol in other.aliases:
             detector.aliases.bind(local, other.aliases[symbol])
 
@@ -297,6 +351,30 @@ class Detectors:
         return inner
 
 
+def _heads(local: str) -> set[str]:
+    """The names under which code reaches a module-level name."""
+    return {re.split(r"[.\[]", name, maxsplit=1)[0] for name in (local, _EXPORTS.sub("", local))}
+
+
+def _dependencies(source: Source, symbol: str) -> set[str]:
+    """The module-level names that the meaning of ``symbol`` depends on, itself included."""
+    values: dict[str, list[Expr]] = {}
+    for local, value in source.module.locals.items():
+        for head in _heads(local):
+            values.setdefault(head, []).append(value)
+    for function in source.functions:
+        conditions = [branch.condition for branch in function.branches]
+        used = [*function.locals.values(), *function.returns, *conditions]
+        values.setdefault(function.name, []).extend(used)
+    found, pending = {symbol}, [symbol]
+    while pending:
+        for value in values.get(pending.pop(), ()):
+            fresh = value.roots() - found
+            found |= fresh
+            pending.extend(fresh)
+    return found
+
+
 def _learn(detector: Detector, code: Code) -> None:
     for local, value in code.locals.items():
         if local in detector.flags or local in detector.aliases:
@@ -315,7 +393,7 @@ def _reads_text(detector: Detector, value: Expr) -> bool:
 
 def _answers(detector: Detector, function: Code) -> bool | None:
     """What a function that does nothing but look for the runner returns under one."""
-    if not function.returns or function.statements > 6:
+    if not function.returns or function.statements > _MAX_STATEMENTS:
         return None
     if len(function.returns) == 1 and not function.branches:
         return detector.detects(function.returns[0])

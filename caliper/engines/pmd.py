@@ -33,6 +33,8 @@ _LANGUAGES = {
 }
 _EXTENSIONS = (".pyi", ".tsx", ".mts", ".cts", ".jsx", ".mjs", ".cjs", ".py", ".ts", ".js")
 _INVALID_XML = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# The JVM announces options it takes from the environment, before any error of PMD.
+_JVM_NOTICE = re.compile(r"^(?:NOTE: )?Picked up \w+:.*\n?", re.MULTILINE)
 # 0: no duplication, 4: duplication found, 5: some file could not be tokenised.
 _EXIT_CODES = (0, 4, 5)
 
@@ -128,7 +130,7 @@ class PmdEngine:
             duration += proc.duration_ms
             pairs: list[ClonePair] = []
             unparsed: list[str] = []
-            status, detail = proc.failure_status, proc.stderr_text
+            status, detail = proc.failure_status, _JVM_NOTICE.sub("", proc.stderr_text)
             if status is None and proc.returncode not in _EXIT_CODES:
                 status, detail = EngineStatus.CRASHED, f"exit {proc.returncode}: {detail}"
             if status is None:

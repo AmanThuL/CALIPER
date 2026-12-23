@@ -7,7 +7,14 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from caliper.graph import ImportIR, language_of, parse_module, syntax
+from caliper.graph import (
+    ImportIR,
+    language_of,
+    parse_module,
+    python_frontend,
+    syntax,
+    ts_frontend,
+)
 from caliper.graph.syntax import TooComplexError
 
 
@@ -185,6 +192,22 @@ def test_python_imports(parse):
     assert found["fast", 0].optional and found["slow", 0].optional and found["maybe", 0].optional
     assert not found["u", 0].optional
     assert found["late", 0].in_function
+
+
+@pytest.mark.parametrize(
+    ("source", "module", "level"),
+    [
+        ("import infra . db", "infra.db", 0),
+        ("import infra.\\\n  db as x", "infra.db", 0),
+        ("from infra . db import q", "infra.db", 0),
+        ("from . . infra . db import q", "infra.db", 2),
+        ("from .\\\n. \\\n infra.db import q", "infra.db", 2),
+        ("from ... . import q", "", 4),
+    ],
+)
+def test_white_space_inside_python_import_names(parse, source, module, level):
+    [found] = parse(source).imports
+    assert (found.module, found.level) == (module, level)
 
 
 def test_script_imports(parse):
@@ -384,10 +407,22 @@ def test_python_dynamic_imports_with_literal_names(parse):
         importlib.import_module(name)
         __import__("infra." + name)
         registry.import_module("not.this")
+        importlib . import_module(name="infra.named")
+        import_module(package=__package__, name=".near")
+        import_module("infra" ".split")
+        registry.import_module(name)
+        import_module()
     """
-    found = [(i.level, i.module) for i in parse(source).imports if i.module != "importlib"]
+    module = parse(source)
+    found = [(i.level, i.module) for i in module.imports if i.module != "importlib"]
     assert found == [
         (0, "infra.db"), (0, "infra.queue"), (0, "infra.mail"), (1, "local"),
+        (0, "infra.named"), (1, "near"), (0, "infra.split"),
+    ]  # fmt: skip
+    lines = module.source.split(b"\n")
+    computed = python_frontend.computed_imports(module.tree.root_node)
+    assert [lines[n - 1].strip() for n in computed] == [
+        b"importlib.import_module(name)", b'__import__("infra." + name)',
     ]  # fmt: skip
 
 
@@ -411,9 +446,43 @@ def test_script_imports_in_disguise(parse, source):
     assert "../infra/db" in [i.module for i in parse(source, "a.js").imports]
 
 
-@pytest.mark.parametrize("source", ["load('../infra/db');", "a.require('../infra/db');"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(require as any)('../infra/db');",
+        "(<any>require)('../infra/db');",
+        "require!('../infra/db');",
+        "(module as any).require('../infra/db');",
+        "module['require']('../infra/db');",
+        "const load = module.require as any; load('../infra/db');",
+        "export import db = require('../infra/db');",
+        "export import db = require\n  ('../infra/db')",
+        "declare module 'x' { export import db = require('../infra/db'); }",
+    ],
+)
+def test_typescript_imports_in_disguise(parse, source):
+    assert [i.module for i in parse(source, "a.ts").imports] == ["../infra/db"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "load('../infra/db');",
+        "a.require('../infra/db');",
+        "(load as any)('../infra/db');",
+        "module[require]('../infra/db');",
+        "export import db = other.db;\n('../infra/db');",
+        "export import db = require;\n('../infra/db');",
+    ],
+)
 def test_other_calls_with_a_path_are_no_imports(parse, source):
-    assert parse(source, "a.js").imports == []
+    assert parse(source, "a.ts").imports == []
+
+
+def test_script_imports_of_a_computed_path(parse):
+    source = "import(p);\nrequire(`./${p}`);\nimport(`./a`);\nrequire('b');\nload(p);\nrequire();\n"
+    root = parse(source, "a.ts").tree.root_node
+    assert ts_frontend.computed_imports(root, "typescript") == [1, 2]
 
 
 @pytest.mark.parametrize(

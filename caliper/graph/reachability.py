@@ -26,7 +26,7 @@ from tree_sitter import Node, Tree
 from caliper.graph import syntax
 from caliper.graph.frontend import grammar_for, is_test_path
 from caliper.graph.ir import ClassIR, FunctionIR, ModuleIR
-from caliper.graph.python_frontend import module_symbols
+from caliper.graph.python_frontend import dotted_name, module_symbols
 
 
 @dataclass(frozen=True)
@@ -566,11 +566,11 @@ def _import_bindings(statement: Node) -> Iterator[tuple[Node, str, str, bool]]:
     """(name node, bound name, imported name, explicit re-export) for one import."""
     for node in statement.children_by_field_name("name"):
         if node.type == "aliased_import":
-            imported = syntax.text(node.child_by_field_name("name"))
+            imported = dotted_name(node)
             alias = syntax.text(node.child_by_field_name("alias"))
             yield node, alias, imported, alias == imported
         else:
-            imported = syntax.text(node)
+            imported = dotted_name(node)
             yield node, imported.split(".")[0], imported, False
 
 

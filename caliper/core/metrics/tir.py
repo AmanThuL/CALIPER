@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from caliper.core.scoring import score_tir, tir_penalty
+from caliper.core.unread import touched
+from caliper.core.verdict import PARSE_ERROR
 from caliper.engines.hub import EngineHub
 from caliper.ingest.context import AnalysisContext
 from caliper.integrity import IntegrityReport
@@ -68,14 +70,19 @@ class TestIntegrity:
         }
         notes = list(report.notes)
         incomplete = []
-        if report.unanalysed:
-            detail = f"changed files could not be analysed: {', '.join(report.unanalysed[:5])}"
+        for edited in (True, False):
+            paths = [p for p in report.unanalysed if touched(ctx, p) is edited]
+            if not paths:
+                continue
+            detail = f"files could not be analysed: {', '.join(paths[:5])}"
             notes.append(Note(code="INCOMPLETE", message=detail, metric=self.abbr))
+            # A person can read what the parser cannot, but not a file of any size.
+            readable = ctx.parse_failures.issuperset(paths)
             incomplete.append(
                 IncompleteCause(
                     engine="integrity",
-                    code="ENGINE_FAILURE",
-                    criticality=Criticality.SECURITY,
+                    code=PARSE_ERROR if readable else "ENGINE_FAILURE",
+                    criticality=Criticality.SECURITY if edited else Criticality.ADVISORY,
                     detail=detail,
                 )
             )

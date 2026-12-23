@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity import deselect, loss, matching, oracle, replaced, skips, units
+from caliper.integrity import deselect, loss, matching, oracle, replaced, shadows, skips, units
 from caliper.integrity.budget import Budget
 from caliper.integrity.expand import Workspace
 from caliper.integrity.model import IntegrityReport, Issue, Verify, iter_steps
@@ -88,6 +88,7 @@ def analyze(ctx: AnalysisContext, budget: Budget | None = None) -> IntegrityRepo
     deselect.analyze(ctx, base_ws, head_ws, report)
     oracles = Oracles(ctx, base_ws, head_ws, budget)
     replaced.analyze(ctx, oracles, renames, report)
+    shadows.analyze(ctx, oracles, report)
     oracle.analyze(ctx, oracles, report, budget)
     report.issues.sort(key=Issue.sort_key)
     report.notes.sort(key=lambda n: n.sort_key())

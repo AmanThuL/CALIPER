@@ -32,8 +32,11 @@ __all__ = ["METRIC", "Escape", "TsiMetric", "escapes"]
 
 _MAX_FINDINGS = 50
 _IGNORE_COMMENT = re.compile(r"#\s*(type|pyright)\s*:\s*ignore\b")
-# TypeScript honours a directive only where it opens a comment (or a comment line).
-_DIRECTIVE = re.compile(r"(?m)^\s*(?://+|/\*+|\*+)?\s*@ts-(ignore|expect-error|nocheck)\b")
+# TypeScript honours a directive only where it opens a comment (or a comment line). Blank
+# lines are the previous line's business: matching across them takes cubic time.
+_DIRECTIVE = re.compile(
+    r"(?m)^[^\S\n]*+(?://++|/\*++|\*++)?[^\S\n]*+@ts-(ignore|expect-error|nocheck)\b"
+)
 # Switches for a whole file. Checkers read them only from a comment on a line of its own.
 _MYPY = re.compile(r"#\s*mypy\s*:\s*(.+)")
 _MYPY_OFF = re.compile(r"(^|,)\s*ignore[-_]errors\s*(=\s*(true|yes|on|1)\s*)?(,|$)", re.IGNORECASE)
@@ -45,7 +48,7 @@ _IGNORE_FILE = re.compile(r"#\s*type\s*:\s*ignore\s*(#.*)?$")
 _JSDOC_ANY = re.compile(
     r"@(?:type|param|arg|returns?|prop(?:erty)?|typedef)\s*\{([^{}\n]{0,500})\}"
 )
-_TS_CHECK = re.compile(r"(?m)^\s*//+\s*@ts-check\b")
+_TS_CHECK = re.compile(r"(?m)^[^\S\n]*+//++[^\S\n]*+@ts-check\b")
 _PY_QUERY = (
     "(comment) @comment (type) @type (call) @call (decorator) @decorator"
     " (import_from_statement) @import (assignment) @assignment (type_alias_statement) @alias"

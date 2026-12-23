@@ -120,7 +120,7 @@ _UNREAD = frozenset(
         "Cargo.toml", "Cargo.lock", "go.mod", "Gemfile", "Gemfile.lock", "composer.json",
         "composer.lock", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift",
         "Podfile", "pubspec.yaml", "mix.exs", "bun.lockb", "conda-lock.yml", "pixi.lock",
-        "deno.lock", "meta.yaml", "conanfile.txt", "vcpkg.json",
+        "deno.lock", "meta.yaml", "conanfile.txt", "vcpkg.json", "bower.json", "hatch.toml",
     }
 )  # fmt: skip
 

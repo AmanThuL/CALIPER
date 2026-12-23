@@ -471,6 +471,17 @@ class _Body:
         self.option: int | None = None
         # Whether the test can end before a callback that nobody waits for has run.
         self.ends_early = False
+        # What the framework hands to the function: the test, or only its ``skip``.
+        self.context = ""
+        self.skippers: frozenset[str] = frozenset()
+
+    def receive(self, function: Node) -> None:
+        for declared in _parameters(function)[:1]:
+            parameter = declared.child_by_field_name("pattern") or declared
+            if parameter.type == "identifier":
+                self.context = syntax.text(parameter)
+            paths = _pattern_paths(parameter)
+            self.skippers = frozenset(n for n, path in paths if path == ("skip",))
 
     def block(self, node: Node | None, neutral: str = "", conditional: str = "") -> list[Step]:
         if node is None:
@@ -806,17 +817,23 @@ class _Body:
 
         if segments and segments[-1].name in ("test", "step", "it") and name in ("t", "test"):
             return self.callbacks(segments[-1].args or [], neutral, conditional)
-        if (
-            segments
-            and name in ("t", "this", "test")
-            and segments[-1].name in ("skip", "todo", "fixme")
+        # ``t.skip()``, or ``skip()`` with the method taken out of the context.
+        called = segments[-1].name if segments else "skip"
+        if called in ("skip", "todo", "fixme") and (
+            (segments and name in ("t", "this", "test"))
+            or (len(segments) == 1 and name == self.context)
+            or (not segments and name in self.skippers and root_args is not None)
         ):
+            args = (segments[-1].args if segments else root_args) or []
+            condition = self.conditions[-1] if self.conditions else ""
+            chosen = js_expr(args[0]) if args else UNDEFINED
+            stated = chosen.kind not in ("str", "none") and chosen.value != "template"
+            if stated and common.constant_truth(chosen) is False:
+                return []
             if not neutral:
-                kind = "todo" if segments[-1].name == "todo" else "skip"
-                condition = self.conditions[-1] if self.conditions else ""
-                args = segments[-1].args or []
-                if args and args[0].type not in ("string", "template_string"):
-                    condition = js_expr(args[0]).render()
+                kind = "todo" if called == "todo" else "skip"
+                if stated and common.constant_truth(chosen) is None:
+                    condition = chosen.render()
                 if condition and kind == "skip":
                     kind = "skipif"
                 self.skips.append(
@@ -1238,7 +1255,9 @@ class _Module:
                     if call.kind == "hook":
                         if call.function is not None:
                             walker = _Body(self)
+                            walker.receive(call.function)
                             setup.extend(walker.block(call.function.child_by_field_name("body")))
+                            context = replace(context, skips=(*context.skips, *walker.skips))
                     else:
                         calls.append(call)
                 elif not self.generated(expression, replace(context, setup=tuple(setup))):
@@ -1345,6 +1364,8 @@ class _Module:
         if call.function is not None:
             body = call.function.child_by_field_name("body")
             text = syntax.text(body) if body is not None else ""
+            if call.table is None:
+                walker.receive(call.function)
             walker.ends_early = not _parameters(call.function) and not _WAITED.search(text)
             steps = walker.block(body)
             params = tuple(n for p in _parameters(call.function) for n in _pattern_names(p))

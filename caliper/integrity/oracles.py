@@ -125,6 +125,11 @@ def expected_value(instance: Instance) -> Expr | None:
     return {"is_none": value, "truthy": TRUE, "falsy": FALSE}.get(check.op)
 
 
+# ``import *``, ``export *`` and ``module.exports = require(...)`` pass on names that they do
+# not write, and an escape or a letter outside ASCII may spell a name in another way.
+_PASSES_ON = re.compile(rb"\b(?:im|ex)port\b[^\"'`;(]{0,80}\*|\brequire\b|\\[uN]|[^\x00-\x7f]")
+
+
 class Oracles:
     """Expectations of the tests of both sides, extracted only for the files asked about.
 
@@ -148,6 +153,7 @@ class Oracles:
         self._signatures: dict[str, frozenset[tuple[str, ...]]] = {}
         self._found: dict[tuple[str, str, tuple[frozenset[str], ...]], list[Oracle]] = {}
         self._texts: dict[tuple[bool, str], _Text] = {}
+        self._homes: dict[tuple[bool, str, str], str | None] = {}
         self._modules: dict[str, list[str]] = defaultdict(list)
         for path in sorted({*self.tests, *self.old_tests}):
             self._modules[_module_name(path)].append(path)
@@ -184,9 +190,18 @@ class Oracles:
         self.instances(path, head=False)
         return self._by_test.get((path, qualname), [])
 
-    def define_in(self, workspace: Workspace, path: str, symbol: str, depth: int = 0) -> str | None:
+    def define_in(self, workspace: Workspace, path: str, symbol: str) -> str | None:
         """The file that really defines ``symbol``, following re-exports."""
-        ir = workspace.ir(path)
+        key = (workspace.head, path, symbol)
+        if key not in self._homes:
+            self._homes[key] = self._define_in(workspace, path, symbol, 0)
+        return self._homes[key]
+
+    def _define_in(self, workspace: Workspace, path: str, symbol: str, depth: int) -> str | None:
+        text = workspace.read(path) or b""
+        if symbol.rpartition(".")[2].encode() not in text and not _PASSES_ON.search(text):
+            return None
+        ir = workspace.glance(path)
         if ir is None:
             return None
         if any(e.qualname == symbol or e.name == symbol for e in (*ir.functions, *ir.classes)):
@@ -201,7 +216,9 @@ class Oracles:
             ):
                 target = workspace.module_path(path, item.module, item.level)
                 elsewhere = target if target != path else None
-                if elsewhere and (found := self.define_in(workspace, elsewhere, symbol, depth + 1)):
+                if elsewhere and (
+                    found := self._define_in(workspace, elsewhere, symbol, depth + 1)
+                ):
                     return found
         return None
 

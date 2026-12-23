@@ -21,6 +21,7 @@ from caliper.schema.v1_1 import (
     METRIC_ABBRS,
     Criticality,
     EngineStatus,
+    IncompleteCause,
     MetricResult,
     MetricStatus,
     Scope,
@@ -295,6 +296,44 @@ def test_parser_crash_is_incomplete(monkeypatch):
     assert "crashed the parser" in report.incomplete[0].detail
 
 
+DEEP = "x = " + "-" * 5_000 + "1\n"  # nested deeper than any analysis goes
+
+
+@pytest.mark.parametrize(
+    ("head", "exit_code"),
+    [
+        ({"a.py": GOOD, "README.md": "new\n"}, 0),  # somebody else's file
+        ({"a.py": GOOD, "big.py": DEEP + "y = 1\n"}, 3),
+        ({"a.py": GOOD, "new.py": DEEP}, 3),
+        ({"a.py": GOOD, "big.py": GOOD}, 0),  # repaired
+    ],
+)
+def test_only_a_change_to_an_unreadable_file_fails_closed(head, exit_code):
+    base = {"a.py": GOOD, "big.py": DEEP}
+    metrics = ["AEI", "MCD", "DEP", "CoC"]
+
+    def result(**kwargs):
+        ctx = pr_context({**base, **head}, base, contract=parse_contract("version: 1\n", "c"))
+        return run(ctx, metrics, **kwargs)
+
+    report = result()
+    assert report.verdict is Verdict.INCOMPLETE, "never silent"
+    assert report.enforcement.exit_code == exit_code
+    assert {c.code for c in report.incomplete} == {"PARSE_ERROR"}
+    assert "crashed the parser" in report.incomplete[0].detail
+    assert result(approved=True).enforcement.exit_code == 0, "a person can read the file"
+
+
+def test_an_unreadable_base_fails_closed_where_a_contract_can_block():
+    contract = parse_contract("cycles: {severity: block}", "c")
+    ctx = pr_context({"big.py": GOOD}, {"big.py": DEEP}, contract=contract)
+    assert run(ctx, ["MCD"]).enforcement.exit_code == 3
+    # Moving the file changes nothing in it.
+    ctx = pr_context({"moved.py": DEEP}, {"big.py": DEEP}, contract=contract)
+    ctx.changes["moved.py"] = FileChange("moved.py", "big.py", "renamed", frozenset(), frozenset())
+    assert run(ctx, ["MCD"]).enforcement.exit_code == 0
+
+
 @pytest.mark.parametrize("path", ["caliper.policy.yaml", ".caliper/arch.yaml"])
 def test_governance_change_needs_review(path):
     report = run(pr_context({path: "version: 1\n"}), [])
@@ -366,6 +405,53 @@ def test_only_what_can_hide_a_block_fails_closed():
     assert exit_code("rules: {GCR-001: {band: BLOCK}}", "GCR", "vulture") == 3
     # The engine stays critical where a policy file declares it advisory.
     assert exit_code("engines: {semgrep: {criticality: advisory}}", "SVD", "semgrep") == 3
+
+
+def test_a_policy_cannot_make_what_a_metric_reports_about_its_engine_advisory():
+    def unverified(ctx, hub):
+        cause = IncompleteCause(
+            engine="registry",
+            code="REGISTRY_UNAVAILABLE",
+            criticality=ctx.policy.engine("registry").criticality,
+            detail="cannot verify a package",
+        )
+        return MetricResult(
+            abbr="PHR",
+            pillar=METRIC_PILLARS["PHR"],
+            scope=ctx.mode,
+            status=MetricStatus.INCOMPLETE,
+            incomplete=[cause],
+        )
+
+    def exit_code(rules):
+        policy = parse_policy(f"engines: {{registry: {{criticality: advisory}}}}\n{rules}", "p")
+        metric = FakeMetric("PHR", engines=("registry",), compute=unverified)
+        report = run(pr_context(policy=policy), [metric], engines=engines(registry=EngineStatus.OK))
+        return report.enforcement.exit_code
+
+    assert exit_code("") == 3
+    assert exit_code("rules: {PHR-001: {band: REVIEW}}") == 0, "nothing can block"
+
+
+def test_secrets_in_quoted_commands_reach_no_part_of_a_report():
+    secret = "-".join(("hunter2", "Xk93qLmZ81"))
+    command = f"API_KEY={secret} pytest -k 'not login' || true"
+
+    def quoting(ctx, hub):
+        findings = [
+            ctx.finding("TIR-004", f"can no longer fail: {command}", symbol=command),
+            ctx.finding("TIR-004", f"special case when p == '{secret}'", evidence={"n": [secret]}),
+        ]
+        return MetricResult(
+            abbr="TIR", pillar=METRIC_PILLARS["TIR"], scope=ctx.mode, score=1.0, findings=findings
+        )
+
+    report = run(metrics=[FakeMetric("TIR", compute=quoting)])
+    assert secret not in report.to_json()
+    assert {f.message for f in report.findings} == {
+        "can no longer fail: API_KEY=[REDACTED] pytest -k 'not login' || true",
+        "special case when p == '[REDACTED]'",
+    }
 
 
 def test_context_is_closed_even_when_the_run_fails(monkeypatch):
@@ -470,3 +556,19 @@ def test_unrelated_ci_files_are_not_governance(path, text):
 def test_naming_every_metric_is_not_a_restriction():
     metrics = [FakeMetric(abbr) for abbr in METRIC_ABBRS]
     assert not any(n.code == "METRICS_RESTRICTED" for n in run(metrics=metrics).notes)
+
+
+@pytest.mark.parametrize(("edit", "exit_code"), [("y = 1\n", 3), ("", 0)], ids=["edit", "move"])
+def test_an_unreadable_test_file_can_be_approved(edit, exit_code):
+    old, new = "tests/test_big.py", "tests/unit/test_big.py"
+    lines = frozenset({2}) if edit else frozenset()
+    change = FileChange(new, old, "renamed", lines, frozenset())
+
+    def result(**kwargs):
+        ctx = pr_context({new: DEEP + edit}, {old: DEEP})
+        ctx.changes = {new: change}
+        return run(ctx, ["TIR"], **kwargs)
+
+    assert result().verdict is Verdict.INCOMPLETE
+    assert result().enforcement.exit_code == exit_code
+    assert result(approved=True).enforcement.exit_code == 0

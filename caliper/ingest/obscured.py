@@ -8,12 +8,17 @@ analysis says about the file.
 from __future__ import annotations
 
 import encodings.aliases
+import pkgutil
 import re
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cache
+from importlib import import_module
 from typing import TYPE_CHECKING
 
+from caliper.graph import syntax
+from caliper.graph.identifiers import resolve_names
 from caliper.graph.ir import Alias
 
 if TYPE_CHECKING:
@@ -31,12 +36,9 @@ _COOKIE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)")
 # Python reads `utf-8-unix`, as Emacs writes it, as `utf-8`.
 _EDITOR_SUFFIX = re.compile(r"^(utf_8|latin_1|iso_8859_1|iso_latin_1)_.*$")
 _BLANK = re.compile(rb"^[ \t\f]*(?:[#\r\n]|$)")
-# Codecs that read every ASCII byte as itself and never join two bytes: what they do to
-# the other bytes cannot change the structure of the program.
-_READABLE = re.compile(
-    r"utf_8(_sig)?|ascii|latin_1|iso8859_\d+|koi8_[rtu]|kz1048|ptcp154|tis_620|hp_roman8|"
-    r"mac_\w+|cp(?!037$|273$|424$|500$|875$|932$|949$|950$|1026$|1140$|65001$)\d+"
-)
+CODECS = frozenset(m.name for m in pkgutil.iter_modules(encodings.__path__)) - {"aliases"}
+"""The encodings that come with Python. The analysed file names no other module to import."""
+_ASCII = "".join(map(chr, range(128)))
 # Multi-byte codecs of legacy source files. They read a line break as a line break.
 _LEGACY = re.compile(r"big5(hkscs)?|cp9(32|49|50)|euc_\w+|gb\w+|johab|shift_jis\w*")
 
@@ -64,6 +66,36 @@ def declared_codec(source: bytes) -> tuple[int, str] | None:
     return None
 
 
+@cache
+def _is_readable(codec: str) -> bool:
+    """Whether a codec reads every ASCII byte as itself and all others as something else, so
+    that it cannot change the structure of the program."""
+    if codec in ("utf_8", "utf_8_sig", "ascii", "latin_1"):
+        return True
+    if codec not in CODECS:
+        return False
+    try:
+        table = getattr(import_module(f"encodings.{codec}"), "decoding_table", "")
+    except ImportError:  # the ones of Windows
+        return False
+    return table[:128] == _ASCII and not any(c.isascii() for c in table[128:])
+
+
+def decoded(source: bytes) -> bytes:
+    """Python source in UTF-8, if it declares another encoding."""
+    declared = declared_codec(source)
+    if declared is None or declared[1] in ("utf_8", "utf_8_sig", "ascii"):
+        return source
+    if declared[1] not in CODECS:
+        return source
+    try:
+        text = source.decode(declared[1]).encode()
+    except (UnicodeError, LookupError):
+        return source
+    # An encoded line break would move every line behind it. CFG-003 reports such a file.
+    return text if text.count(b"\n") == source.count(b"\n") else source
+
+
 def _line_of(source: bytes, offset: int) -> int:
     return source.count(b"\n", 0, offset) + 1
 
@@ -84,7 +116,7 @@ def _encoding(
     source: bytes, before: bytes | None, added: frozenset[int]
 ) -> Iterator[tuple[int, str]]:
     declared = declared_codec(source)
-    if declared is None or _READABLE.fullmatch(declared[1]):
+    if declared is None or _is_readable(declared[1]):
         return
     line, codec = declared
     known = declared_codec(before) if before else None
@@ -148,6 +180,11 @@ def obscured_sources(ctx: AnalysisContext) -> list[Obscured]:
             continue
         module = ctx.head_module(path)
         aliases = module.aliases if module is not None else ()
+        if language == "python" and (text := decoded(source)) != source:
+            # The module was read as UTF-8, where `\xaa` of Latin-1 is no letter.
+            tree = syntax.parse_tree("python", text)
+            if not syntax.is_wreck(tree.root_node):
+                aliases = resolve_names("python", text, tree)[2]
         added = ctx.changed_lines(path)
         for line, kind, detail in _in_file(language, source, aliases):
             if line in added:

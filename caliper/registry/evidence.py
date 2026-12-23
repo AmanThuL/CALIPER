@@ -263,6 +263,8 @@ class Explainer:
         """Evidence from the source the declaration names itself."""
         if item.kind is SourceKind.REGISTRY:
             return NOTHING
+        if item.kind is SourceKind.JSR:
+            return Evidence(Strength.RESOLVED)
         if item.workspace:
             if self.layout.member(item):
                 return Evidence(Strength.RESOLVED)

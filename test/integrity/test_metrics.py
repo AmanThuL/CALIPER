@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from caliper.core.metrics import get_metric
 from caliper.engines.base import EngineStatus
 from caliper.engines.hub import EngineHub
 from caliper.engines.integrity import IntegrityEngine
+from caliper.graph.frontend import parse_module
+from caliper.ingest.content_cache import ContentCache
 from caliper.ingest.context import build_pr_context
-from caliper.integrity import analyze
+from caliper.integrity import analyze, python_tests
 from caliper.integrity.budget import Budget, BudgetExceeded
 from caliper.schema.v1_1 import MetricStatus
 
@@ -101,6 +105,61 @@ def test_the_work_limit_does_not_depend_on_the_clock(make_repo):
     analyze(ctx, first)
     analyze(ctx, second)
     assert first.spent == second.spent > 0
+
+
+def test_the_work_does_not_depend_on_what_earlier_runs_left_behind(make_repo):
+    repo = make_repo({**BASE, "conftest.py": "import os\nfrom calc import add\n"})
+    repo.write("test_calc.py", TESTS.replace("    assert add(-4, 1) == -3\n", ""))
+    cache, spent, issues = ContentCache(), [], []
+    for shared in (ContentCache(), cache, cache):
+        budget = Budget()
+        ctx = build_pr_context(repo.path, "HEAD", None, cache=shared)
+        issues.append(analyze(ctx, budget).issues)
+        spent.append(budget.spent)
+        ctx.close()
+    assert spent[0] == spent[1] == spent[2] > 0
+    assert issues[0] == issues[1] == issues[2] != []
+
+
+@given(
+    st.lists(
+        st.sampled_from(
+            [
+                "import os, sys as s",
+                "import a.b.c",
+                "from . import x",
+                "from ..p import (q as r, t)",
+                "def f():\n    import hidden",
+                "class C:\n    from hidden import y",
+                "@dec\ndef g():\n    import hidden",
+                "try:\n    import fast\nexcept ImportError:\n    import slow as fast\nelse:\n"
+                "    import more\nfinally:\n    import last",
+                "if x:\n    import one\nelif y:\n    import two\nelse:\n    from three import four",
+                "if __name__ == '__main__':\n    import script",
+                "with open(p) as h:\n    import held",
+                "for i in j:\n    import looped",
+                "pytest = pytest.importorskip('numpy')",
+                "import (broken",
+            ]
+        ),
+        max_size=6,
+    )
+)
+def test_imports_can_be_read_without_the_definitions(statements):
+    source = "\n".join(statements).encode() + b"\n"
+    module = parse_module("test_a.py", source, "python")
+    assert python_tests.imports(module) == python_tests.extract(module).imports
+
+
+def test_white_space_inside_import_names_does_not_hide_the_module():
+    source = b"import os . path\nimport a \\\n . b as c\nfrom . . pkg . sub import x as y\n"
+    found = python_tests.imports(parse_module("test_a.py", source, "python"))
+    assert {k: (v.module, v.name, v.level) for k, v in found.items()} == {
+        "os": ("os", "", 0),
+        "os.path": ("os.path", "", 0),
+        "c": ("a.b", "", 0),
+        "y": ("pkg.sub", "x", 2),
+    }
 
 
 def test_the_work_counts_what_has_to_be_read(make_repo):

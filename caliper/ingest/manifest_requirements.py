@@ -57,9 +57,9 @@ _SHORT = {
     "-C": "",
 }
 _URL_PREFIX = re.compile(r"^(?:(?:git|hg|svn|bzr)\+|[A-Za-z][A-Za-z0-9+.-]*://|file:)")
-_DIRECT = re.compile(r"^[A-Za-z0-9][\w.-]*\s*(?:\[[^\]]*\])?\s*@")
+_DIRECT = re.compile(r"^[A-Za-z0-9][\w.-]*\s*+(?:\[[^\]]*\]\s*+)?@")
 _DIGEST = re.compile(r"^[0-9a-fA-F]{32,}$")
-_PROSE = re.compile(r"^[^=<>~@;\[]*\w[^=<>~@;\[\w]*\s+[^=<>~@;\[]*\w[^=<>~@;\[]*$")
+_NOT_PROSE = re.compile(r"[=<>~@;\[]")
 _ARCHIVE = (".whl", ".tar.gz", ".zip", ".tar.bz2", ".tgz")
 # Generated and unrelated files often end in "requirements.txt"; these names are pip's own.
 _STRICT_NAME = re.compile(r"^(?:requirements|constraints)[^/]*$")
@@ -79,6 +79,12 @@ def _logical_lines(source: Source) -> Iterator[tuple[int, str]]:
         start, pending = 0, ""
     if pending.strip():
         yield start, pending.strip()
+
+
+def _is_prose(text: str) -> bool:
+    """At least two words and nothing that a requirement would have."""
+    words = [word for word in text.split() if re.search(r"\w", word)]
+    return len(words) > 1 and _NOT_PROSE.search(text) is None
 
 
 def _split_options(text: str) -> tuple[str, list[str]]:
@@ -183,7 +189,7 @@ class Reader:
                     source, line, requirement, constraint
                 ):
                     bad.append(line)
-                    prose += _PROSE.match(requirement) is not None
+                    prose += _is_prose(requirement)
             if not self._line_options(source, line, words, constraint):
                 bad.append(line)
         if not bad:

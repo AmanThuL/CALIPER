@@ -47,6 +47,9 @@ _TRANSPARENT_EXPRESSIONS = frozenset(
     }
 )
 
+# Expressions with the value of their last part: ``(a, b)`` and ``<T>b``.
+_LAST_PART = frozenset({"sequence_expression", "type_assertion"})
+
 _ESCAPE = re.compile(
     r"\\(?:x(?P<hex>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|u\{(?P<long>[0-9a-fA-F]{1,8})\}"
     r"|(?P<octal>[0-7]{1,3})|(?P<line>\r\n|[\n\r\u2028\u2029])|(?P<other>.))",
@@ -270,7 +273,7 @@ class _Extractor:
     def __init__(self, source: bytes, test: bool) -> None:
         self.test = test
         self.imports: list[ImportIR] = []
-        self.requirers: set[str] = set()  # names bound to a ``require`` function
+        self.requirers = {"require"}  # names of a ``require`` function
         self.functions: list[_Record] = []
         self.classes: list[_Record] = []
         self.bindings: dict[tuple[int, int], _Binding] = {}
@@ -353,10 +356,7 @@ class _Extractor:
             return False
         if value.type == "call_expression":
             self.required[syntax.span(value)] = _required_names(pattern)
-        if pattern.type == "identifier" and (
-            (value.type == "call_expression" and _makes_require(value))
-            or (value.type == "identifier" and syntax.text(value) == "require")
-        ):
+        if pattern.type == "identifier" and self.requires(value):
             self.requirers.add(syntax.text(pattern))
         if pattern.type != "identifier":
             return False
@@ -412,6 +412,7 @@ class _Extractor:
                 self.public.add(syntax.text(child.child_by_field_name("name")))
 
     def export(self, node: Node, scope: _Scope) -> None:
+        self.exported_require(node, scope)
         source = node.child_by_field_name("source")
         clause = next((c for c in node.named_children if c.type == "export_clause"), None)
         namespace = next((c for c in node.named_children if c.type == "namespace_export"), None)
@@ -509,6 +510,20 @@ class _Extractor:
         type_only = syntax.has_token(node, "type") or (bool(typed) and all(typed))
         self.add_import(node, scope, _literal(source) or "", tuple(names), type_only)
 
+    def exported_require(self, node: Node, scope: _Scope) -> None:
+        """``export import a = require("a")``, which the grammar reads as two statements."""
+        alias = next((c for c in node.named_children if c.type == "import_alias"), None)
+        if alias is None or syntax.text(alias.children[-1]) == ";":
+            return
+        rest = node.next_named_sibling
+        while rest is not None and rest.type == "comment":
+            rest = rest.next_named_sibling
+        value = syntax.named(rest)[:1] if rest is not None else []
+        module = _literal(_called(value[0])) if value else None
+        if module is not None and syntax.text(syntax.named(alias)[-1]) == "require":
+            type_only = any(c.is_error for c in alias.children)
+            self.add_import(node, scope, module, (), type_only)
+
     def call(self, node: Node, scope: _Scope) -> None:
         function = node.child_by_field_name("function")
         arguments = node.child_by_field_name("arguments")
@@ -544,10 +559,9 @@ class _Extractor:
         """Whether a callee is CommonJS ``require``, under any of its usual spellings."""
         if callee.type == "call_expression":
             return _makes_require(callee)
-        name = syntax.text(callee)
-        return callee.type in ("identifier", "member_expression") and (
-            name in ("require", "module.require") or name in self.requirers
-        )
+        if callee.type == "identifier":
+            return syntax.text(callee) in self.requirers
+        return _is_module_require(callee)
 
     def member_decorators(self, body: Node) -> None:
         pending: list[str] = []
@@ -635,13 +649,41 @@ def _restricted(node: Node) -> bool:
 
 
 def _called(node: Node) -> Node:
-    """The function a callee expression evaluates to: ``f`` in ``(f)()`` and ``(0, f)()``."""
-    while node.type in ("parenthesized_expression", "sequence_expression"):
+    """What a callee evaluates to: ``f`` in ``(f)()``, ``(0, f)()``, ``f!()`` and ``(f as T)()``."""
+    while node.type in _TRANSPARENT_EXPRESSIONS or node.type in _LAST_PART:
         children = syntax.named(node)
         if not children:
             break
-        node = children[-1]
+        node = children[-1 if node.type in _LAST_PART else 0]
     return node
+
+
+def _is_module_require(callee: Node) -> bool:
+    """``module.require`` and ``module["require"]``."""
+    owner = callee.child_by_field_name("object")
+    if owner is None or syntax.text(_called(owner)) != "module":
+        return False
+    index = callee.child_by_field_name("index")
+    member = callee.child_by_field_name("property")
+    return (_literal(index) if index is not None else syntax.text(member)) == "require"
+
+
+def computed_imports(root: Node, grammar: str) -> list[int]:
+    """Lines that import a module whose name is not written there."""
+    found = []
+    for call in syntax.captures(grammar, "(call_expression) @call", root).get("call", ()):
+        function = call.child_by_field_name("function")
+        arguments = call.child_by_field_name("arguments")
+        if function is None or arguments is None or not syntax.named(arguments):
+            continue
+        callee = _called(function)
+        if (
+            callee.type == "import"
+            or syntax.text(callee) == "require"
+            or _is_module_require(callee)
+        ) and _literal(syntax.named(arguments)[0]) is None:
+            found.append(syntax.start_line(call))
+    return found
 
 
 def _makes_require(call: Node) -> bool:

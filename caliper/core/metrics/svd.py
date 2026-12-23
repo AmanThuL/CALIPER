@@ -19,8 +19,8 @@ In a pull request a result counts only when the change introduces it:
 CodeQL has no base run, so only the second test applies to it, and its results at places
 where another engine found a pre-existing result of the same weakness are dropped too.
 
-A changed file that could not be read completely makes the metric INCOMPLETE, unless it was
-as unreadable before and nothing was added to it. A changed file that is minified asks for
+A changed file that could not be read completely makes the metric INCOMPLETE, unless another
+parser accepts it, or it was as unreadable before and nothing was added to it. A changed file that is minified asks for
 review (CFG-002): it was not analysed.
 """
 
@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 
 from caliper.core import scoring
 from caliper.core.verdict import PARSE_ERROR
+from caliper.engines.second_parser import accepted_elsewhere
 from caliper.engines.secrets import Level, SecurityData, SecurityIssue
 from caliper.engines.semgrep import SemgrepData
 from caliper.schema.v1_1 import (
@@ -338,24 +339,79 @@ def _cap_tests(ctx: AnalysisContext, issue: SecurityIssue) -> SecurityIssue:
 # -- files that were not analysed ---------------------------------------------
 
 
-def _unread(ctx: AnalysisContext, data: SemgrepData) -> list[IncompleteCause]:
+def _overlooked(ctx: AnalysisContext, path: str, gaps: Iterable[tuple[int, int]]) -> list[int]:
+    """Added lines of code that the rules did not see."""
+    change = ctx.changes.get(path)
+    source = ctx.head.read(path) or b""
+    module = ctx.head_module(path)
+    lines = {n for n, line in enumerate(source.split(b"\n"), 1) if line.strip()}
+    if change is not None and not change.binary:
+        lines &= change.added_lines
+    if module is not None and not module.has_syntax_error:
+        lines &= module.code_lines
+    return sorted(n for n in lines if any(first <= n <= last for first, last in gaps))
+
+
+def _ranges(lines: list[int]) -> str:
+    """``3-5, 9``"""
+    parts: list[list[int]] = []
+    for line in lines:
+        if parts and parts[-1][1] == line - 1:
+            parts[-1][1] = line
+        else:
+            parts.append([line, line])
+    shown = [f"{a}-{b}" if b > a else str(a) for a, b in parts[:_MAX_LISTED]]
+    return ", ".join(shown) + (" and more" if len(parts) > _MAX_LISTED else "")
+
+
+def _unread(
+    ctx: AnalysisContext, hub: EngineHub, data: SemgrepData
+) -> tuple[list[IncompleteCause], list[Note]]:
+    """Files that the rules could not read completely, by whose fault it is.
+
+    What another parser accepts is valid, so the change is not to blame. Then only added
+    lines among those left out are worth a mention.
+    """
+    changed = ctx.mode is Scope.PR_DIFF
+    fresh = [p for p in data.unparsed if p not in data.long_unparsed]
+    valid: set[str] = set()
+    if changed:
+        modules = {p: ctx.head_module(p) for p in fresh}
+        valid = {p for p, m in modules.items() if m is not None and not m.has_syntax_error}
+        if rejected := set(fresh) - valid:
+            valid |= accepted_elsewhere(ctx, hub, rejected)
+    missed = {p: _overlooked(ctx, p, data.gaps.get(p, ())) for p in sorted(valid)}
+    notes = [
+        Note(
+            code="SEMGREP_UNREAD_LINES",
+            message="added code in valid syntax that the security rules cannot read, not "
+            f"checked: line {_ranges(lines)}",
+            metric="SVD",
+            path=path,
+        )
+        for path, lines in missed.items()
+        if lines
+    ]
+    advisory = [p for p in data.unparsed if not changed or p not in fresh or missed.get(p)]
+    failed = [p for p in fresh if changed and p not in valid]
     causes = []
-    for excused in (False, True):
-        paths = [p for p in data.unparsed if (p in data.long_unparsed) is excused]
+    for paths, criticality in (
+        (failed, Criticality.SECURITY),
+        (advisory, Criticality.ADVISORY),
+    ):
         if not paths:
             continue
-        advisory = excused or ctx.mode is not Scope.PR_DIFF
         listed = ", ".join(paths[:_MAX_LISTED])
         more = f" and {len(paths) - _MAX_LISTED} more" if len(paths) > _MAX_LISTED else ""
         causes.append(
             IncompleteCause(
                 engine="semgrep",
                 code=PARSE_ERROR,
-                criticality=Criticality.ADVISORY if advisory else Criticality.SECURITY,
+                criticality=criticality,
                 detail=f"cannot be read completely by the security rules: {listed}{more}",
             )
         )
-    return causes
+    return causes, notes
 
 
 def _minified(ctx: AnalysisContext, data: SemgrepData) -> list[Finding]:
@@ -477,7 +533,8 @@ class SvdMetric:
         causes: list[IncompleteCause] = []
         unanalysed: list[Finding] = []
         if isinstance(semgrep, SemgrepData):
-            causes = _unread(ctx, semgrep)
+            causes, unread = _unread(ctx, hub, semgrep)
+            notes += unread
             unanalysed = _minified(ctx, semgrep)
 
         score: float | None = None

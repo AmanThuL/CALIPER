@@ -15,6 +15,7 @@ from tree_sitter import Node
 
 from caliper.graph import syntax
 from caliper.graph.ir import ModuleIR
+from caliper.graph.python_frontend import dotted_name, source_module
 from caliper.integrity import common
 from caliper.integrity.expr import FALSE, NONE, TRUE, Expr, dotted, number
 from caliper.integrity.model import (
@@ -767,21 +768,16 @@ class _Module:
 
     def import_(self, node: Node) -> None:
         for name in node.children_by_field_name("name"):
+            module = dotted_name(name)
             if name.type == "aliased_import":
-                module = syntax.text(name.child_by_field_name("name"))
                 self.imports[syntax.text(name.child_by_field_name("alias"))] = Imported(module, "")
             else:
-                module = syntax.text(name)
                 top = module.split(".")[0]
                 self.imports[top] = Imported(top, "")
                 self.imports[module] = Imported(module, "")
 
     def import_from(self, node: Node) -> None:
-        source = node.child_by_field_name("module_name")
-        module, level = syntax.text(source), 0
-        if source is not None and source.type == "relative_import":
-            level = len(module) - len(module.lstrip("."))
-            module = module.lstrip(". \t")
+        module, level = source_module(node)
         for name in node.children_by_field_name("name"):
             if name.type == "aliased_import":
                 original = syntax.text(name.child_by_field_name("name"))
@@ -825,41 +821,38 @@ class _Module:
                     self.module_skips.append(Skip("skip", "", line, text))
 
     def module_if(self, node: Node) -> None:
-        condition = py_expr(node.child_by_field_name("condition")).render()
+        test = py_expr(node.child_by_field_name("condition"))
+        condition, truth = test.render(), common.constant_truth(test)
         if "__name__" in condition:
             return
-        body = node.child_by_field_name("consequence")
-        for statement in syntax.named(body) if body else []:
-            children = syntax.named(statement)
-            if (
-                statement.type == "expression_statement"
-                and children
-                and children[0].type == "call"
-                and py_expr(children[0]).callee() == "pytest.skip"
-            ):
-                self.module_skips.append(
-                    Skip(
-                        "skipif",
-                        condition,
-                        syntax.start_line(statement),
-                        common.snippet(node),
-                        common.is_environmental(condition),
-                    )
-                )
         known = len(self.result.tests)
+        body = node.child_by_field_name("consequence")
         if body is not None:
-            self.walk(body)
+            self.guarded_walk(body, node, condition if truth is not True else "")
         # A test defined under a condition does not exist without it.
-        guarded = common.guard(py_expr(node.child_by_field_name("condition")))
-        truth = common.constant_truth(py_expr(node.child_by_field_name("condition")))
-        for test in self.result.tests[known:]:
+        guarded = common.guard(test)
+        for case in self.result.tests[known:]:
             if guarded or truth is False:
                 line, text = syntax.start_line(node), common.snippet(node)
                 skip = Skip("skipif" if guarded else "skip", f"not ({guarded})" if guarded else "",
                             line, text)  # fmt: skip
-                test.skips = (*test.skips, skip)
+                case.skips = (*case.skips, skip)
         for clause in node.children_by_field_name("alternative"):
-            self.walk(clause)
+            self.guarded_walk(clause, node, f"not ({condition})" if truth is not False else "")
+
+    def guarded_walk(self, body: Node, statement: Node, condition: str) -> None:
+        """Walk a branch in which a skip of the whole module depends on ``condition``."""
+        start = len(self.module_skips)
+        self.walk(body)
+        for index, skip in enumerate(self.module_skips[start:], start):
+            if skip.kind == "skip" and condition:
+                self.module_skips[index] = replace(
+                    skip,
+                    kind="skipif",
+                    condition=condition,
+                    snippet=common.snippet(statement),
+                    environmental=common.is_environmental(condition),
+                )
 
     def marks(self, value: Expr, line: int, text: str) -> list[Skip]:
         items = value.args if value.kind in ("list", "tuple") else (value,)
@@ -1174,3 +1167,37 @@ def extract(ir: ModuleIR) -> TestModule:
         if test.uncollected:
             test.collected = False
     return module.result
+
+
+class _Imports(_Module):
+    """Follows the module-level statements for the names they import, and nothing else."""
+
+    def module_function(
+        self, node: Node, outer: Node, decorators: Sequence[tuple[Expr, int, str]]
+    ) -> None:
+        pass
+
+    def class_(
+        self,
+        node: Node,
+        _outer: Node,
+        decorators: Sequence[tuple[Expr, int, str]],
+        prefix: str,
+        outer_skips: list[Skip],
+        outer_rows: list[tuple[Expr, int, str]],
+        outer_collected: bool,
+    ) -> None:
+        pass
+
+    def decorated(self, node: Node) -> None:
+        pass
+
+    def module_expression(self, node: Node) -> None:
+        pass
+
+
+def imports(ir: ModuleIR) -> dict[str, Imported]:
+    """``extract(ir).imports`` without reading the definitions."""
+    module = _Imports(ir)
+    module.walk(ir.tree.root_node)  # type: ignore[attr-defined]
+    return module.imports

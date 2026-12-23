@@ -35,7 +35,7 @@ class Piece:
 _CONVERSIONS = frozenset(
     {"str", "String", "bytes", "encodeURI", "decodeURI", "decodeURIComponent", "text"}
 )
-_LAST_STEP = re.compile(r"[\w$]+$")
+_LAST_STEP = re.compile(r"(?<![\w$])[\w$]+$")
 _FORMAT_FIELD = re.compile(r"\{(\w*)[^{}]*\}")
 _PERCENT_FIELD = re.compile(r"%(?:\((\w+)\))?[-+ #0]*[\d*]*(?:\.[\d*]+)?[sdrfixXgGeEa]")
 Step = Callable[[Node], Node | None]
@@ -160,7 +160,7 @@ _SQL = re.compile(
     | pragma\s+\w | explain\s+\w | call\s+\w+\s*\( | grant\s+\w+\s+on\b | set\s+\w+\s*=
     | (?:and|or)\s+[\w.]+\s*(?:=|<|>|like\b|in\s*\() | limit\s+(?:\d|$) | select\s+\w+\s*\(
     )
-    | \b[\w.]+\s*=\s*'\s*$ | ^\s*select\s"""
+    | (?<![\w.])[\w.]++\s*+=\s*+'\s*+$ | ^\s*select\s"""
 )
 _TAGS = (
     "a abbr address article aside audio b base blockquote body br button canvas center code "

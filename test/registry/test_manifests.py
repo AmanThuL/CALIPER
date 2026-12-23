@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -218,6 +220,14 @@ def test_malformed_manifest_is_a_problem_not_a_crash(path: str) -> None:
 ))  # fmt: skip
 def test_arbitrary_bytes_never_raise(data: bytes, path: str) -> None:
     parse_manifests([path], {path: data}.get)
+
+
+def test_inline_script_metadata_starts_after_a_block_that_never_ends() -> None:
+    block = b"# /// script\n# dependencies = ['six']\n# ///\n"
+    started = time.process_time()
+    result = inline_script_manifest("a.py", b"# /// script\n" * 50_000 + b"\n" + block)
+    assert [d.name for d in result.declarations] == ["six"]
+    assert time.process_time() - started < 2
 
 
 def test_inline_script_metadata() -> None:

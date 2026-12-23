@@ -9,6 +9,7 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from queue import Queue
 
 import anyio
@@ -18,7 +19,8 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from caliper.core.metrics import METRIC_PILLARS
+from caliper.core.metrics import METRIC_PILLARS, get_metric
+from caliper.core.pipeline import engine_factory
 from caliper.engines.pyright import PyrightEngine
 from caliper.mcp.server import (
     MAX_FINDINGS,
@@ -173,6 +175,67 @@ def test_an_answer_is_never_older_than_the_environment(repo):
     assert call(service, "caliper_gate_diff").structuredContent["verdict"] == "PASS"
     (repo.path / ".venv" / "vendorkit").unlink()
     assert call(service, "caliper_gate_diff").structuredContent["verdict"] == "BLOCK"
+
+
+STATIC = ("import_graph", "integrity", "clones", "reachability")
+
+
+def _static_service(repo):
+    engines = {name: engine_factory(name) for name in STATIC}
+    metrics = [get_metric(abbr) for abbr in ("SC", "MCD", "GCR", "TIR")]
+    return CaliperService(repo.path, metrics=metrics, engines=engines)
+
+
+def _answer(service):
+    result = call(service, "caliper_gate_diff").structuredContent
+    del result["generated_at"]
+    for engine in result["engines"]:
+        del engine["duration_ms"]
+    return result
+
+
+def test_a_warm_server_answers_like_a_new_one_after_every_edit(repo):
+    sample = Path(__file__).resolve().parents[2] / "sample/py-clone/head/shop"
+    original, copy = ((sample / name).read_text() for name in ("customers.py", "suppliers.py"))
+    test = "from shop.a import x\n\ndef test_x():\n    assert x == 1\n    assert x < 2\n"
+    original += "\nx = 1\n"
+    repo.commit({"shop/__init__.py": "", "shop/a.py": original, "shop/b.py": "", "test_a.py": test})
+    warm = _static_service(repo)
+    edits = [
+        ({"shop/b.py": "from shop.a import x\n"}, set()),
+        ({"shop/a.py": "from shop import b\n" + original}, {"MCD-001"}),
+        ({"shop/a.py": original, "shop/b.py": copy}, {"SC-001", "SC-002"}),
+        ({"shop/b.py": "", "test_a.py": test.replace("    assert x == 1\n", "")}, {"TIR-002"}),
+        ({"test_a.py": test, "shop/a.py": original + "y = 1\n"}, set()),
+    ]
+    for edit, rules in edits:
+        repo.write_all(edit)
+        answer = _answer(warm)
+        assert answer == _answer(_static_service(repo))
+        assert {f["rule_id"] for f in answer["findings"]} == rules
+    repo.commit(message="feat: done")
+    assert _answer(warm) == _answer(_static_service(repo))
+
+
+def test_reading_ahead_changes_no_answer_and_gives_way_to_a_call(repo):
+    repo.commit({f"m{n}.py": f"import m{n + 1}\n" for n in range(5)})
+    repo.write("m4.py", "import m0\n")
+    ahead, fresh = _static_service(repo), _static_service(repo)
+    ahead.read_ahead()
+    read = len(ahead._cache)
+    assert read >= 6
+    answer = _answer(ahead)
+    assert answer == _answer(fresh)
+    assert "MCD-001" in {f["rule_id"] for f in answer["findings"]}
+    late = _static_service(repo)
+    late._called.set()
+    late.read_ahead()
+    assert len(late._cache) < read
+
+
+def test_reading_ahead_of_a_repository_without_commits(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    CaliperService(tmp_path).read_ahead()
 
 
 class ApiMetric(MarkerMetric):

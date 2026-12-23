@@ -19,10 +19,11 @@ from caliper.core.metrics import METRIC_PILLARS, Metric, get_metric
 from caliper.core.profile import build_profile
 from caliper.core.redact import redact_report, repository_name
 from caliper.core.source_rules import link_findings, obscured_findings
+from caliper.core.unread import unread_causes
 from caliper.core.verdict import PARSE_ERROR, decide
 from caliper.engines.base import Engine, EngineResult
 from caliper.engines.hub import EngineHub
-from caliper.engines.second_parser import valid_but_unsupported
+from caliper.engines.second_parser import accepted_elsewhere, valid_but_unsupported
 from caliper.errors import UsageError
 from caliper.ingest.context import CODEOWNERS_PATHS, AnalysisContext
 from caliper.ingest.gitio import GitRepo
@@ -90,6 +91,7 @@ _DEFAULT_BRANCHES = ("origin/main", "origin/master", "main", "master")
 _MAX_DETAIL = 2000
 _SYNTAX_ERROR = "has a syntax error"
 _UNSUPPORTED_SYNTAX = "uses valid syntax that Caliper cannot parse; the rest was analysed"
+_MOSTLY_UNREAD = "uses valid syntax that Caliper cannot parse; a large part was not analysed"
 _TOO_LARGE = "is larger than limits.max_file_bytes"
 
 
@@ -237,6 +239,26 @@ def _without_open_suspects(
     return result.model_copy(update={"status": MetricStatus.INCOMPLETE, "score": None})
 
 
+def _raise_criticality(ctx: AnalysisContext, metrics: Mapping[str, Metric]) -> None:
+    """Make every engine that can hide a BLOCK critical, whatever the policy says.
+
+    A metric that can block is only as good as its engines: without this, crashing one
+    would turn a BLOCK into a fail-open INCOMPLETE. The policy itself is changed, because
+    metrics report failures of their engines too.
+    """
+    critical = {
+        name
+        for abbr, metric in metrics.items()
+        for name in metric.engines
+        if _can_block(ctx, abbr, name)
+    }
+    raised = {
+        name: ctx.policy.engine(name).model_copy(update={"criticality": Criticality.SECURITY})
+        for name in critical
+    }
+    ctx.policy = ctx.policy.model_copy(update={"engines": {**ctx.policy.engines, **raised}})
+
+
 def _run(
     ctx: AnalysisContext,
     selected: Mapping[str, Metric | Exception],
@@ -259,6 +281,7 @@ def _run(
         else:
             runnable[abbr] = metric
 
+    _raise_criticality(ctx, runnable)
     needed = {name for metric in runnable.values() for name in metric.engines}
     known = {*needed, *ENGINE_NAMES} if factories is None else set(factories)
     hub = EngineHub(
@@ -276,22 +299,8 @@ def _run(
     for result in outcome.metrics.values():
         outcome.findings.extend(result.findings)
         outcome.causes.extend(result.incomplete)
-    # A metric that can block is only as good as its engines: without this, crashing one
-    # would turn a BLOCK into a fail-open INCOMPLETE.
-    critical = {
-        name
-        for abbr, metric in runnable.items()
-        for name in metric.engines
-        if _can_block(ctx, abbr, name)
-    }
-    raised = {"criticality": Criticality.SECURITY}
-    outcome.causes.extend(
-        cause.model_copy(update=raised) if cause.engine in critical else cause
-        for cause in hub.incomplete_causes()
-    )
-    outcome.engines = [
-        info.model_copy(update=raised) if info.name in critical else info for info in hub.infos()
-    ]
+    outcome.causes.extend(hub.incomplete_causes())
+    outcome.engines = hub.infos()
     return outcome
 
 
@@ -324,8 +333,8 @@ def _unanalysable(ctx: AnalysisContext, hub: EngineHub | None) -> list[Incomplet
     """Files whose content escaped analysis.
 
     A change that introduces such a file fails closed. It is advisory when the file was
-    already like that at base, when another parser accepts it, or in a whole-tree scan:
-    the change is not at fault.
+    already like that at base, when another parser accepts it and only a small part was
+    not understood, or in a whole-tree scan: the change is not at fault.
     """
     groups: dict[tuple[Criticality, str], dict[str, list[str]]] = {}
 
@@ -344,10 +353,12 @@ def _unanalysable(ctx: AnalysisContext, hub: EngineHub | None) -> list[Incomplet
             before = ctx.base_path(path)
             introduced = before is None or _file_problem(ctx, before, head=False) is None
         found[path] = (problem, introduced)
-    doubtful = [p for p, (what, new) in found.items() if new and what == _SYNTAX_ERROR]
+    doubtful = {p for p, (what, _) in found.items() if what == _SYNTAX_ERROR}
     if hub is not None and doubtful:
-        for path in valid_but_unsupported(ctx, hub, doubtful):
-            found[path] = (_UNSUPPORTED_SYNTAX, False)
+        partly = valid_but_unsupported(ctx, hub, doubtful)
+        found |= dict.fromkeys(partly, (_UNSUPPORTED_SYNTAX, False))
+        for path in accepted_elsewhere(ctx, hub, doubtful - partly):
+            found[path] = (_MOSTLY_UNREAD, found[path][1])
 
     for path, (problem, introduced) in found.items():
         criticality = Criticality.SECURITY if introduced else Criticality.ADVISORY
@@ -356,10 +367,7 @@ def _unanalysable(ctx: AnalysisContext, hub: EngineHub | None) -> list[Incomplet
         add(criticality, problem, f"{path}:{line}" if line else path)
         ctx.add_note("UNANALYSABLE_FILE", f"file {problem}", path=path)
 
-    for path in ctx.parse_failures:
-        add(Criticality.SECURITY, "crashed the parser", path)
-
-    causes = []
+    causes = unread_causes(ctx, ctx.parse_failures)
     for (criticality, code), problems in groups.items():
         detail = "; ".join(f"{p}: {_listed(files)}" for p, files in sorted(problems.items()))
         causes.append(

@@ -23,13 +23,14 @@ flowchart LR
 | Problem | Rule |
 | :- | :- |
 | Code that behaves differently under test, or a memorised test answer | TIR-001, TIR-004 |
-| Assertions removed, tests skipped or replaced by fakes | TIR-002, TIR-003 |
+| Assertions removed, tests skipped | TIR-002, TIR-003 |
+| Test setup that fakes results, such as a rigged matcher or a stand-in module | TIR-004 |
 | Untrusted input that reaches SQL, a shell, `eval`, a file path or a web page | SVD-001, SVD-002 |
 | A package that could not be confirmed, or a Python API that does not exist | PHR-007, PHR-003 |
 | An import that crosses a layer | AEI-001 |
 | A new import cycle | MCD-001 |
 | 60 or more copied lines | SC-001 |
-| A very complex function | COC-001 |
+| A new, very complex function, or one that got worse | COC-001 |
 | A file that has grown too large | GM-001 |
 | 20 or more lines of dead code | GCR-001 |
 | Three or more type checks switched off | TSI-001 |

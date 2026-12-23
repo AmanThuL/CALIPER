@@ -62,6 +62,10 @@ def pyproject(builder: Builder, source: Source, reader: Reader) -> None:
     for name, env in table(table(tool.get("hatch")).get("envs")).items():
         for key in ("dependencies", "extra-dependencies"):
             builder.requirements(table(env).get(key), source, f"hatch:{name}")
+    build = table(table(tool.get("hatch")).get("build"))
+    for target in map(table, [build, *table(build.get("targets")).values()]):
+        for part in map(table, [target, *table(target.get("hooks")).values()]):
+            builder.requirements(part.get("dependencies"), source, "hatch:build")
     builder.requirements(table(tool.get("rye")).get("dev-dependencies"), source, "rye:dev")
     pixi(builder, source, table(tool.get("pixi")))
     module = table(tool.get("maturin")).get("module-name")
@@ -87,6 +91,13 @@ def _named_index(builder: Builder, source: Source, entry: dict[str, Any], **fiel
 
 def uv(builder: Builder, source: Source, settings: dict[str, Any]) -> None:
     builder.requirements(settings.get("dev-dependencies"), source, "uv:dev")
+    for values in table(settings.get("extra-build-dependencies")).values():
+        listed = [table(v).get("requirement", v) for v in items(values)]
+        builder.requirements(listed, source, "uv:build")
+    # An override installs nothing by itself, but it can take a package from elsewhere.
+    overrides = items(settings.get("override-dependencies"))
+    located = [v for v in overrides if isinstance(v, str) and "@" in v]
+    builder.requirements(located, source, "uv:override")
     for item in items(settings.get("index")):
         entry = table(item)
         _named_index(
@@ -332,7 +343,7 @@ class _SetupVisitor:
             first = node.func.value
         if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
             return ""
-        match = re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*[=<>!~]=?", first.value)
+        match = re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*+(?:\[[^\]]*\]\s*+)?[=<>!~]", first.value)
         return match.group(1) if match else ""
 
     def keywords(self, call: ast.Call) -> Iterator[tuple[str, ast.expr]]:
@@ -432,7 +443,7 @@ def conda_environment(builder: Builder, source: Source, reader: Reader) -> None:
                     builder.problem(source, "not a requirement", line)
 
 
-_ROS_NAME = re.compile(r"<(name|[a-z_]*depend)\b[^>]*>\s*([\w-]+)\s*</")
+_ROS_NAME = re.compile(r"<(name|[a-z_]*depend)\b[^<>]*>\s*([\w-]+)\s*</")
 
 
 def ros_package(builder: Builder, source: Source, _reader: Reader) -> None:
@@ -557,8 +568,10 @@ def pip_conf(builder: Builder, source: Source, _reader: Reader) -> None:
 
 # -- inline script metadata --------------------------------------------------
 
+# Without an end, the block lasts as long as the comment: every line is looked at once.
 _SCRIPT_BLOCK = re.compile(
-    r"(?m)^# /// script[ \t]*$\n(?P<content>(?:^#(?:| .*)$\n)+?)^# ///[ \t]*$"
+    r"(?m)^# /// script[ \t]*$\n(?P<content>(?:^#(?:| .*)$\n)*?)"
+    r"(?:(?P<end>^# ///[ \t]*$)|(?!^#(?:| .*)$\n))"
 )
 
 
@@ -568,8 +581,8 @@ def inline_script(path: str, data: bytes) -> Manifests:
     if b"# /// script" not in data:
         return result
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
-    match = _SCRIPT_BLOCK.search(text)
-    if not match:
+    match = next((m for m in _SCRIPT_BLOCK.finditer(text) if m["end"]), None)
+    if match is None:
         return result
     content = "".join(
         line[2:] if line.startswith("# ") else line[1:]

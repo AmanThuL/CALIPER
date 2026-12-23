@@ -79,6 +79,7 @@ class Scope:
     root: Node
     _definitions: dict[str, list[Definition]] | None = None
     _functions: list[Node] = field(default_factory=list)
+    _named: dict[str, list[Node]] = field(default_factory=dict)
     _classes: dict[str, Node] = field(default_factory=dict)
 
     def _index(self) -> dict[str, list[Definition]]:
@@ -97,6 +98,7 @@ class Scope:
                 self._classes.setdefault(t.text(t.field(node, "name")), node)
             if node.type in t.FUNCTIONS:
                 self._functions.append(node)
+                self._named.setdefault(t.name_of(node), []).append(node)
                 function = node
             pending.extend((child, function) for child in reversed(node.children))
         self._definitions = found
@@ -106,13 +108,31 @@ class Scope:
         self._index()
         return self._functions
 
-    def function_named(self, name: str) -> Node | None:
-        """The function that a plain name means, if the file has only one of that name."""
-        found = [f for f in self.functions() if name and t.name_of(f) == name]
-        if len(found) != 1 or found[0].type == "method_definition":
+    def function_named(self, name: str, *, method: bool = False) -> Node | None:
+        """The function (or method) that a name means, if the file has only one of that name."""
+        self._index()
+        found = self._named.get(name, []) if name else []
+        if len(found) != 1:
             return None
         around = next((a.type for a in t.ancestors(found[0]) if a.type in _OWNERS), "")
-        return found[0] if around not in t.CLASSES else None
+        return found[0] if (around in t.CLASSES) is method else None
+
+    def called(self, call: Node) -> Node | None:
+        """The function of this file that a call runs before anything else happens."""
+        owner, _, name = t.call_name(call).rpartition(".")
+        if owner not in ("", "self", "this", "cls") or call.type == "new_expression":
+            return None
+        found = self.function_named(name, method=owner != "")
+        if found is None or found.children[0].type != "async":
+            return found
+        awaited = call.parent is not None and call.parent.type in ("await", "await_expression")
+        return found if awaited else None
+
+    def attribute(self, name: str) -> list[Definition]:
+        """What ``self.name`` can be: set in a method or in the body of the class."""
+        known = self._index()
+        own = [d for owner in ("self", "this", "cls") for d in known.get(f"{owner}.{name}", ())]
+        return own + [d for d in known.get(name, ()) if d.function is None]
 
     def class_named(self, name: str) -> Node | None:
         self._index()

@@ -6,10 +6,14 @@ from datetime import UTC, datetime
 
 import pytest
 
+from caliper.core.metrics.phr import METRIC
+from caliper.ingest.context import build_pr_context
 from caliper.registry.bloom import BloomFilter
 from caliper.schema.v1_1 import MetricResult, MetricStatus
+from test.registry.conftest import configure, hub_for
 
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+OPTIONAL_REGISTRY = "engines:\n  registry: {required: false}\n"
 
 
 def found(result: MetricResult, rule_id: str) -> dict:
@@ -93,6 +97,18 @@ def test_private_index_of_the_base_replaces_blocking_by_a_warning(analyse, regis
     assert result.score == 5.0
 
 
+def test_packages_of_jsr_are_not_looked_up(analyse, registry) -> None:
+    head = {
+        "package.json": '{"dependencies": {"@std/zz": "jsr:^1", "x": "npm:@jsr/std__yy@1"}}',
+        "a.ts": 'import a from "@std/zz";\nimport b from "@jsr/std__xx";\nimport "jsr:@std/ww";\n',
+    }
+    result = analyse({"package.json": "{}"}, head)
+    assert result.findings == [] and result.status is MetricStatus.OK
+    assert registry.requested == []
+    assert "@jsr/std__yy, @std/zz" in notes(result)["NOT_VERIFIED_SOURCES"]
+    assert "@jsr/std__xx, jsr:@std/ww" in notes(result)["JSR_IMPORT_NOT_CHECKED"]
+
+
 def test_unavailable_registry_is_incomplete_never_a_pass(analyse, registry) -> None:
     registry.status = 503
     result = analyse({}, {"requirements.txt": "anything-zz\n"})
@@ -100,6 +116,16 @@ def test_unavailable_registry_is_incomplete_never_a_pass(analyse, registry) -> N
     assert result.score is None
     assert [c.code for c in result.incomplete] == ["REGISTRY_UNAVAILABLE"]
     assert "anything-zz" in result.incomplete[0].detail
+
+
+def test_an_optional_registry_still_says_what_it_did_not_verify(make_repo, registry, tmp_path):
+    repo = make_repo({"requirements.txt": "", "caliper.policy.yaml": OPTIONAL_REGISTRY})
+    repo.commit({"requirements.txt": "anything-zz\n"})
+    registry.status = 503
+    ctx = configure(build_pr_context(repo.path, base="HEAD~1", head="HEAD"), tmp_path / "cache")
+    result = METRIC.compute(ctx, hub_for(ctx, registry))
+    assert result.incomplete == []
+    assert "anything-zz" in notes(result)["PACKAGE_NOT_VERIFIED"]
 
 
 def test_fresh_offline_index_decides_without_network(analyse, registry, tmp_path) -> None:

@@ -16,7 +16,7 @@ shadow mode.
   and Python API hallucination, security findings and secrets, test tampering, import cycles,
   layer contracts, clones, complexity, dead code, smells, type escape hatches, churn and PR scope.
 - Rules that protect the gate itself, all REVIEW: CFG-001 for a change to the policy, the contract,
-  CODEOWNERS, a workflow that calls Caliper or a path in the policy key `governed_paths`; CFG-002
+  CODEOWNERS, a workflow or local action that calls Caliper or a path in the policy key `governed_paths`; CFG-002
   for a changed source file that only the built-in exclude list hides from analysis; CFG-003 for
   source that does not read as it executes; CFG-004 for symlinks and submodules that lead to code
   nobody analysed.

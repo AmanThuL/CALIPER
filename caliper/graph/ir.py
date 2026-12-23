@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -82,6 +82,17 @@ class ModuleIR:
     has_syntax_error: bool
     tree: object  # tree_sitter.Tree, for metric-specific queries
     aliases: tuple[Alias, ...] = ()
+    _facts: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def fact[T](self, name: str, make: Callable[[ModuleIR], T]) -> T:
+        """What ``make`` works out from this module alone, computed once.
+
+        A module may outlive the run and serve both sides of a change, so a fact must not
+        depend on anything else, and nobody may change it.
+        """
+        if name not in self._facts:
+            self._facts[name] = make(self)
+        return self._facts[name]
 
     def tokens(self) -> list[Token]:
         """Leaf tokens in document order, without comments, docstrings or whitespace."""

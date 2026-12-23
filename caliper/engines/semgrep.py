@@ -35,7 +35,7 @@ from caliper.engines.base import (
 from caliper.engines.secrets import Level, Location, SecurityData, SecurityIssue, redact
 from caliper.engines.staging import ECMA, stage
 from caliper.engines.taint.respell import respell
-from caliper.engines.taint.review import Match, Review, Reviewed
+from caliper.engines.taint.review import Lines, Match, Review, Reviewed
 from caliper.engines.taint.rules import Rule, load_rules
 from caliper.graph.frontend import grammar_for
 from caliper.graph.ir import Lang
@@ -60,6 +60,7 @@ _SNIPPET_CHARS = 200
 _PARSE_ERRORS = frozenset(
     {"Syntax error", "Lexical error", "Other syntax error", "AST builder error", "PartialParsing"}
 )
+_WHOLE_FILE: Lines = (1, sys.maxsize)
 _MIGRATION = re.compile(r"(?i)(?:^|/)(?:migrations?|alembic|versions)/")
 
 
@@ -69,7 +70,10 @@ _LONG_LINE = 500
 _MINIFIED_BYTES = 10_000
 # Compilers append the source map as one long comment.
 _LINE_COMMENT = re.compile(rb"^[ \t]*(?://|#).*$", re.MULTILINE)
-_STRING_TEXT = re.compile(rb"""(["'`])(?:\\.|(?!\1)[^\\\n])*\1""")
+# An escape outside of a string is stepped over: a quote that is not closed is then the last of
+# its kind on the line, and the search takes linear time.
+_STRING_TEXT = re.compile(rb"""\\.|(["'`])(?:\\.|(?!\1)[^\\\n])*+\1""")
+_STRING_LITERAL = re.compile(r"""\\.|(["'`])(?:\\.|(?!\1)[^\\])*+\1""")
 
 
 def is_minified(source: bytes) -> bool:
@@ -85,6 +89,8 @@ def is_minified(source: bytes) -> bool:
 class SemgrepData(SecurityData):
     unparsed: list[str] = field(default_factory=list)
     """Head files that the core could not parse completely."""
+    gaps: dict[str, list[Lines]] = field(default_factory=dict)
+    """The lines of each of them that it left out."""
     long_unparsed: list[str] = field(default_factory=list)
     """Those of them that were like that at base, and to which the change adds nothing."""
     minified: list[str] = field(default_factory=list)
@@ -214,17 +220,20 @@ def _run_batch(
 
 def _check_errors(
     output: dict[str, Any], proc: ProcResult, batch: _Batch, names: dict[str, str]
-) -> set[str]:
-    """Paths of files that did not parse completely; anything else fails the engine."""
-    unparsed: set[str] = set()
+) -> dict[str, set[Lines]]:
+    """Files that did not parse completely and the lines left out; any other error fails the
+    engine."""
+    unparsed: dict[str, set[Lines]] = {}
     failures: list[tuple[EngineStatus, str]] = []
     for error in output["errors"]:
-        kind = error.get("error_type")
-        kind = kind[0] if isinstance(kind, list) else str(kind)
+        kind, places = error.get("error_type"), []
+        if isinstance(kind, list):
+            kind, places = kind[0], list(_places(kind[1:]))
         location = (error.get("location") or {}).get("path", "")
         path = names.get(location)
         if kind in _PARSE_ERRORS and path is not None:
-            unparsed.add(path)
+            left_out = [lines for _, lines in places] or [_WHOLE_FILE]
+            unparsed.setdefault(path, set()).update(left_out)
             continue
         status = EngineStatus.TIMEOUT if kind == "Timeout" else EngineStatus.CRASHED
         detail = f"{kind} {error.get('rule_id', '')} {path or location}: {error.get('message', '')}"
@@ -296,7 +305,7 @@ class _Source:
         lines = self._lines[path]
         text = lines[number - 1].strip() if 0 < number <= len(lines) else ""
         if mask_strings:
-            text = re.sub(r"([\"'`])(?:\\.|(?!\1).)*\1", r"\1***\1", text)
+            text = _STRING_LITERAL.sub(lambda m: f"{m[1]}***{m[1]}" if m[1] else m[0], text)
         return redact(text)[:_SNIPPET_CHARS]
 
 
@@ -353,7 +362,7 @@ class _Core:
     ctx: AnalysisContext
     binary: Path
     deadline: float
-    unparsed: set[str] = field(default_factory=set)
+    unparsed: dict[str, set[Lines]] = field(default_factory=dict)
     cut_short: set[str] = field(default_factory=set)
 
     def run(self, contents: Mapping[str, bytes], rules: Sequence[Rule]) -> list[Match]:
@@ -377,7 +386,8 @@ class _Core:
         by_id = {r.id: r for r in rules}
         found = []
         for batch, (output, proc) in zip(batches, outputs, strict=True):
-            self.unparsed |= _check_errors(output, proc, batch, names)
+            for path, gaps in _check_errors(output, proc, batch, names).items():
+                self.unparsed.setdefault(path, set()).update(gaps)
             stopped = _CUT_SHORT.findall(proc.stderr_text)
             self.cut_short |= {names[name] for name in stopped if name in names}
             found += [_match(result, by_id, names) for result in output["results"]]
@@ -457,9 +467,10 @@ class SemgrepEngine:
         data.files = sorted(head)
         data.issues, core = self._scan(ctx, binary, rules, head, deadline)
         data.unparsed = sorted(core.unparsed)
+        data.gaps = {path: sorted(gaps) for path, gaps in core.unparsed.items()}
         # The core only parses files that some rule could match, so check all of them here.
         broken = {p for p in data.files if (m := ctx.head_module(p)) and m.has_syntax_error}
-        for path in sorted(broken | core.unparsed):
+        for path in sorted(broken | core.unparsed.keys()):
             ctx.add_note(
                 "SEMGREP_PARSE_ERROR",
                 "the file does not parse completely; security findings there may be missing",

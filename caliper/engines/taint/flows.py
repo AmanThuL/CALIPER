@@ -13,7 +13,7 @@ from tree_sitter import Node
 from caliper.engines.taint import text
 from caliper.engines.taint import tree as t
 from caliper.engines.taint.guards import Guards, Strength, Subject, cleaned
-from caliper.engines.taint.scope import Scope, parameters
+from caliper.engines.taint.scope import Parameter, Scope, parameters
 from caliper.engines.taint.summary import Summaries
 from caliper.graph import syntax
 
@@ -51,7 +51,7 @@ class Judgement:
 
 _REFUTED = Judgement(Verdict.REFUTED)
 _PROVEN = Judgement(Verdict.PROVEN)
-_UNKNOWN_MODEL = "the type of the request field is declared in another file"
+_UNKNOWN_TYPE = "what the type of the request field admits is not evident"
 _CHECKED = "a condition restricts the value, but does not evidently make it safe"
 _NO_SQL = "no SQL text was seen on the way"
 
@@ -73,10 +73,31 @@ _STORED = frozenset({"path", "tempFilePath", "destination", "size", "buffer"})
 _UNMARKED = frozenset({"unescape", "striptags"})
 # FastAPI injects these by type, or their name says that an alias does.
 _INJECTED = re.compile(
-    r"(?:Request|Response|WebSocket|BackgroundTasks|Session|Connection|Pool|Client|Service|"
-    r"Settings|Config|Repository|Manager|Dep|Deps|Depends|User|Principal|Context|Engine|"
-    r"Database|Redis|Cache|Logger|HTTPConnection|SecurityScopes|UploadFile)$"
+    r"\b(?:Depends|Security)\b|^(?:\w+\.)*(?:Request|Response|WebSocket|HTTPConnection"
+    r"|BackgroundTasks|SecurityScopes|UploadFile|Current\w*|\w*(?:Deps?|Dependency))$"
 )
+# Types in annotations: around others, with a closed form, and with any text.
+_WRAPPING = frozenset(
+    {
+        *("Optional", "Union", "Annotated", "Required", "NotRequired", "ClassVar", "Final", "None"),
+        *("List", "Set", "FrozenSet", "Tuple", "Sequence", "Iterable", "set", "frozenset"),
+        *("tuple", "typing", "typing_extensions", "t", "pydantic", "datetime", "decimal", "uuid"),
+    }
+)
+_CLOSED_TYPE = re.compile(
+    r"^(?:int|float|bool|complex|Decimal|UUID\d?|date|time|timedelta|Literal|con(?:int|float|decimal"
+    r"|date)|(?:Strict)?(?:Int|Float|Bool)|StrictInt|StrictFloat|StrictBool|\w*(?:Date|Datetime)"
+    r"|(?:Non)?(?:Positive|Negative|Finite)(?:Int|Float)|IPv[46](?:Address|Network)|ByteSize)$"
+)
+_TEXT_TYPES = frozenset(
+    {
+        *("str", "bytes", "Any", "object", "constr", "conbytes", "SecretStr", "StrictStr"),
+        *("dict", "Dict", "Mapping", "MutableMapping", "AnyStr", "LiteralString"),
+        *("list", "List"),  # alone: `list[int]` holds only numbers
+    }
+)
+_DUMPS = frozenset({"model_dump", "model_dump_json", "dict", "json", "model_copy", "copy"})
+_DECLARES_FIELDS = re.compile(r"^\(?\s*+(?:\w+\.)?(?:BaseModel|SQLModel|object)?\s*+\)?$")
 
 
 class Statement(Enum):
@@ -288,7 +309,10 @@ class Program:
         if _UPLOADS.search(t.text(source)) and trace.uses[0]:
             # The upload middleware chooses where it stores a file.
             chosen = (t.path_of(use) for use in trace.uses[0])
-            if all(path is not None and path[-1] in _STORED for path in chosen):
+            later = (path for subject, *_ in trace.links() for path in subject.paths)
+            if all(path is not None and path[-1] in _STORED for path in chosen) or any(
+                path[-1] in _STORED for path in later
+            ):
                 return _REFUTED
         if source.type in t.NAMES:
             parameter = next(
@@ -304,7 +328,7 @@ class Program:
             if parameter is None:
                 return _PROVEN
             routes = _routes(parameter.node)
-            if not routes and trace.flow.names.get("$ROUTE"):
+            if _is_injected(parameter) or (not routes and trace.flow.names.get("$ROUTE")):
                 return _REFUTED
             closed = [
                 re.search(_CLOSED_CONVERTER.format(re.escape(parameter.name)), r) for r in routes
@@ -312,44 +336,81 @@ class Program:
             open_ = _OPEN_CONVERTER.format(*[re.escape(parameter.name)] * 2)
             if any(closed) and not any(re.search(open_, r) for r in routes):
                 return _REFUTED
-            return self._declared(parameter.node, parameter.name)
+            if re.search(r"[Dd]ict|Mapping", parameter.annotation) and not _routes(
+                parameter.node, _BODY_ROUTES
+            ):
+                return _REFUTED  # not a body, so something else provides it
+            if not parameter.annotation:
+                return self._declared(parameter.node, parameter.name, trace.flow.kind)
+            type_ = t.field(parameter.node, "type")
+            return self._typed(parameter.node, type_, parameter.name, trace.flow.kind)
         owned = t.member(source)
         if owned is None or not trace.flow.names.get("$MODEL"):
             return _PROVEN
-        return self._model_field(source, *owned)
+        return self._model_field(source, owned[0], trace.flow.kind)
 
-    def _model_field(self, source: Node, owner: Node, name: str) -> Judgement:
+    def _model_field(self, source: Node, owner: Node, kind: str) -> Judgement:
         """``body.name`` of a handler parameter with a declared model."""
         parameter = self.scope.parameter(t.text(owner), source)
-        if parameter is None or not _routes(parameter.node):
+        if parameter is None or _is_injected(parameter):
             return _REFUTED
-        if parameter.default is not None and re.match(
-            r"^(?:fastapi\.)?(?:Depends|Security)\b", t.text(parameter.default)
-        ):
+        routes = _routes(parameter.node, _BODY_ROUTES)
+        in_path = re.compile(rf"[<{{:]\s*{re.escape(parameter.name)}\b")
+        if not _routes(parameter.node) or any(in_path.search(r) for r in routes):
             return _REFUTED
-        declared = _field_of(self.scope, parameter.annotation, name)
-        if declared is None:
-            model = self.scope.class_named(parameter.annotation)
-            if model is not None:
+        used = t.reach(source)
+        steps = list((t.path_of(used) or ("", t.text(t.field(source, "attribute"))))[1:])
+        # An object with behaviour is not a request body: `session.execute(...)`.
+        is_called = t.same(t.callee(used.parent or used), used)
+        declaration, type_ = parameter.node, t.field(parameter.node, "type")
+        while type_ is not None:
+            model = next((m for n in _names(type_) if (m := self.scope.class_named(n))), None)
+            if steps and (steps[0] in _DUMPS or re.match(r"\(\)|\[", steps[0])):
+                steps.pop(0)
+                continue
+            if model is None or not steps:
+                break
+            declared = _field_of(self.scope, t.text(t.field(model, "name")), steps[0])
+            if declared is None:
                 # Declared here without such a field: an enumeration, or an inherited field.
                 bases = t.text(t.field(model, "superclasses"))
-                closed = re.search(r"Enum\b|^\(?\s*(?:\w+\.)?(?:BaseModel|object)?\s*\)?$", bases)
-            else:
-                closed = _INJECTED.search(parameter.annotation) or not _routes(
-                    parameter.node, _BODY_ROUTES
-                )
-            return _REFUTED if closed else Judgement(Verdict.DOUBTFUL, _UNKNOWN_MODEL)
-        annotation = t.text(t.field(declared, "type"))
-        if not re.search(r"\b(?:str|constr|bytes|Any|SecretStr)\b", annotation):
+                closed = re.search(r"Enum\b", bases) or _DECLARES_FIELDS.match(bases)
+                return _REFUTED if closed else Judgement(Verdict.DOUBTFUL, _UNKNOWN_TYPE)
+            if _is_validated(model, declared, steps[0]):
+                return Judgement(Verdict.DOUBTFUL, _CHECKED)
+            steps.pop(0)
+            declaration, type_ = declared, t.field(declared, "type")
+        if declaration is parameter.node and (not routes or (is_called and len(steps) == 1)):
             return _REFUTED
-        model = next((a for a in t.ancestors(declared) if a.type == "class_definition"), None)
-        validated = rf"validator\([^)]*[\"']{re.escape(name)}[\"']"
-        if model is not None and re.search(validated, t.text(model)):
-            return Judgement(Verdict.DOUBTFUL, _CHECKED)
-        return self._declared(declared, name)
+        return self._typed(declaration, type_, t.text(t.field(declaration, "left")), kind)
 
-    def _declared(self, declaration: Node, name: str) -> Judgement:
-        strength = self._guards.declared(declaration, name)
+    def _typed(
+        self, declaration: Node, type_: Node | None, name: str, kind: str, depth: int = 0
+    ) -> Judgement:
+        """Whether a value of the declared type can be any text."""
+        found = self._declared(declaration, name, kind)
+        if found.verdict is Verdict.REFUTED:
+            return found
+        names = _names(type_) if type_ is not None else []
+        unknown = [n for n in names if not _CLOSED_TYPE.match(n)]
+        if not _TEXT_TYPES.isdisjoint(unknown):
+            checked = re.search(r"Validator\b", t.text(type_)) is not None
+            return Judgement(Verdict.DOUBTFUL, _CHECKED) if checked else found
+        doubtful = Judgement(Verdict.DOUBTFUL, _UNKNOWN_TYPE)
+        for unresolved in unknown:
+            model = self.scope.class_named(unresolved)
+            if model is not None and re.search(r"Enum\b", t.text(t.field(model, "superclasses"))):
+                continue
+            alias = [d for d in self.scope.definitions(unresolved, declaration) if d.value]
+            if model is not None or len(alias) != 1 or depth > 5:
+                return doubtful
+            aliased = self._typed(alias[0].node, alias[0].value, name, kind, depth + 1)
+            if aliased.verdict is not Verdict.REFUTED:
+                return aliased if found.verdict is Verdict.PROVEN else found
+        return _REFUTED
+
+    def _declared(self, declaration: Node, name: str, kind: str) -> Judgement:
+        strength = self._guards.declared(declaration, name, _family(kind))
         if strength is Strength.STRONG:
             return _REFUTED
         return Judgement(Verdict.DOUBTFUL, _CHECKED) if strength is Strength.WEAK else _PROVEN
@@ -357,7 +418,7 @@ class Program:
     def _checked(self, trace: _Trace) -> Judgement:
         """Checks on any form that the value takes on its way."""
         weakest = _PROVEN
-        family = {"redirect": "url"}.get(trace.flow.kind, trace.flow.kind)
+        family = _family(trace.flow.kind)
         for uses, region in trace.steps():
             if uses and all(cleaned(use, region, family) for use in uses):
                 return Judgement(Verdict.REFUTED, cut=_spans(uses))
@@ -391,7 +452,7 @@ class Program:
             return _PROVEN
         names = trace.flow.names
         receiver, action = names.get("$DB", ""), names.get("$M", "")
-        last = receiver.rsplit(".", 1)[-1]
+        last = receiver.rsplit(".", 1)[-1][-200:]
         known = _DATABASE.match(last) and _STATEMENT_METHODS.match(action)
         if receiver and not known and not (_QUERIED.search(last) and action == "query"):
             return _REFUTED
@@ -424,6 +485,11 @@ class Program:
         ):
             return _PROVEN
         return _REFUTED
+
+
+def _family(kind: str) -> str:
+    """Which checks make a value harmless, see :class:`Guards`."""
+    return "url" if kind == "redirect" else kind
 
 
 def _spans(nodes: Iterable[Node]) -> tuple[Span, ...]:
@@ -460,6 +526,61 @@ def _routes(parameter: Node, methods: re.Pattern[str] = _ROUTES) -> list[str]:
         if path is None or path == "" or path.startswith(("/", "^", "<", "{")):
             found.append(path or "/")
     return found
+
+
+def _is_injected(parameter: Parameter) -> bool:
+    """Whether FastAPI gets a parameter from somewhere else than the request body."""
+    given = t.call_name(parameter.default) if parameter.default is not None else ""
+    return _INJECTED.search(given) is not None or _INJECTED.search(parameter.annotation) is not None
+
+
+def _names(type_: Node) -> list[str]:
+    """The types in an annotation, without the ones around them and the notes to them."""
+    found = []
+    pending = [type_]
+    while pending:
+        node = pending.pop()
+        if (indexed := t.subscript(node)) is not None or node.type == "generic_type":
+            outer = indexed[0] if indexed is not None else t.named(node)[0]
+            name = t.text(outer).rsplit(".", 1)[-1]
+            if name == "Literal":
+                found.append(name)
+                continue
+            if name not in _WRAPPING | {"list", "List"}:
+                found.append(name)
+            inner = [c for c in t.named(node) if not t.same(c, outer)]
+            if len(inner) == 1 and inner[0].type == "type_parameter":
+                inner = t.named(inner[0])
+            pending += inner[:1] if name == "Annotated" else inner
+        elif node.type in ("identifier", "attribute"):
+            name = t.text(node).rsplit(".", 1)[-1]
+            found += [name] if name not in _WRAPPING else []
+        elif node.type == "string":  # a type that is defined later
+            quoted = re.findall(r"\w+", t.literal(node) or "")
+            found += [name for name in quoted if name not in _WRAPPING]
+        elif node.type not in t.CALLS:
+            pending += t.named(node)
+        else:
+            found.append(t.call_name(node).rsplit(".", 1)[-1])  # constr(...)
+    return found
+
+
+def _is_validated(model: Node, declared: Node, name: str) -> bool:
+    """Whether a method of a model checks a field, or the model as a whole."""
+    owner = next((a for a in t.ancestors(declared) if a.type == "class_definition"), model)
+    for decorator in (n for c in {model.id: model, owner.id: owner}.values() for n in t.walk(c)):
+        if decorator.type != "decorator" or decorator.parent is None:
+            continue
+        given = t.named(decorator)[0]
+        called = t.call_name(given) or t.text(given)
+        if re.search(r"(?:model|root)_validator$", called):
+            if re.search(rf"\b{re.escape(name)}\b", t.text(decorator.parent)):
+                return True
+        elif called.endswith("validator") and any(
+            t.literal(a) in (name, "*") for a in t.arguments(given)
+        ):
+            return True
+    return False
 
 
 def _field_of(scope: Scope, model: str, name: str, depth: int = 0) -> Node | None:

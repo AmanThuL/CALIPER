@@ -202,7 +202,7 @@ class _Collector:
             self.add_note(
                 "NOT_VERIFIED_SOURCES",
                 f"{len(self.skipped)} package(s) were not looked up, because they come from a "
-                "local path, a repository, a URL or a private index, or the policy exempts them: "
+                "local path, a repository, a URL, jsr.io or a private index, or the policy exempts them: "
                 f"{listed(self.skipped)}",
             )
 

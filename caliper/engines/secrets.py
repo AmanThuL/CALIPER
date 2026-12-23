@@ -879,7 +879,7 @@ class SecretsEngine:
 
     def _run(self, ctx: AnalysisContext) -> EngineResult[SecurityData]:
         paths = ctx.scoped_files()
-        if not paths:
+        if not paths and not ctx.links:
             return EngineResult(self.name, VERSION, EngineStatus.SKIPPED, "no file to scan")
         tests = ctx.policy.includes_tests("SVD")
         deadline = time.monotonic() + ctx.policy.engine(self.name).timeout_s
@@ -918,6 +918,10 @@ class SecretsEngine:
         try:
             for path in paths:
                 data.issues += scan(ctx.head, path)
+            for link in ctx.links:
+                for issue in scan_text(link.path, link.target, verified_only=True):
+                    message = f"Verified {issue.rule.replace('-', ' ')} in the target of a link."
+                    data.issues.append(replace(issue, introduced=True, message=message))
             if ctx.base is not None and data.baseline is not None:
                 for change in sorted(ctx.changes.values(), key=lambda c: c.path):
                     if change.status != "added":

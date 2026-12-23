@@ -102,6 +102,35 @@ def test_worktree_pr_context_and_first_time_policy(make_repo) -> None:
     assert {"HEAD_POLICY_IGNORED", "CONTRACT_FROM_HEAD"} <= codes(ctx)
 
 
+@pytest.mark.parametrize(
+    ("path", "before", "after", "governs"),
+    [
+        ("gate/action.yml", "run: caliper gate\n", "run: true\n", True),
+        ("gate/run.sh", "#!/bin/sh\ncaliper gate\n", "#!/bin/sh\ntrue\n", True),
+        ("gate/action.yml", "run: ./check\n", "run: caliper gate --approved\n", True),
+        ("setup/action.yml", "run: npm ci\n", "run: npm install\n", False),
+        ("setup/run.sh", "# caliper runs later\nnpm ci\n", "npm install\n", False),
+    ],
+)
+def test_a_local_action_that_calls_the_gate_governs_it(
+    make_repo, path, before, after, governs
+) -> None:
+    path = f".github/actions/{path}"
+    repo = make_repo({path: before})
+    repo.write(path, after)
+    assert build_pr_context(repo.path).governance_changes == [path] * governs
+
+
+def test_a_script_under_a_foreign_extension_is_named(make_repo) -> None:
+    repo = make_repo({"old.txt": "#!/usr/bin/env python3\nprint(1)\n"})
+    repo.write("run.tpl", "#!/usr/bin/env python3\nprint(1)\n")
+    repo.write("run.py", "#!/usr/bin/env python3\nprint(1)\n")
+    repo.write("notes.tpl", "print(1)\n")
+    repo.write("vendor/run.tpl", "#!/usr/bin/env python3\n")
+    notes = build_pr_context(repo.path).notes
+    assert [n.path for n in notes if n.code == "SCRIPT_NOT_ANALYSED"] == ["run.tpl"]
+
+
 def test_contract_from_base_and_invalid_head_config(make_repo) -> None:
     repo = make_repo({"caliper.arch.yaml": "layers: [{name: a, paths: ['a/**']}]\n", "x.py": FUNC})
     repo.write("caliper.arch.yaml", "layers: []\n")

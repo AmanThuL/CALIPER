@@ -114,6 +114,8 @@ _ARGUMENT_SINKS: dict[str, list[Any]] = {
     ],
     "javascript": ["$CALLEE(..., $X, ...)", "$OBJ.$CALLEE(..., $X, ...)"],
 }
+# The engine rejects a regular expression of 32000 characters.
+_LONGEST_PATTERN = 30_000
 _RESULT_SOURCES: list[Any] = ["$CALLEE(...)", "$OBJ.$CALLEE(...)"]
 _PARAMETER_SOURCES: dict[str, list[Any]] = {
     "python": [
@@ -189,16 +191,24 @@ def argument_rules(rules: tuple[Rule, ...], helpers: Mapping[str, frozenset[str]
         )
         if base is None or not helpers:
             continue
-        where = [_named(helpers), _NOT_A_FUNCTION, {"focus": "$X"}]
-        sinks = [{"any": _ARGUMENT_SINKS[language], "where": where}]
+        where = [_NOT_A_FUNCTION, {"focus": "$X"}]
+        calls = _ARGUMENT_SINKS[language]
+        sinks = [{"any": calls, "where": [named, *where]} for named in _named(helpers)]
         rule = _derived(base, ARGUMENT, sinks=sinks)
         found.append(replace(rule, paths=frozenset(helpers)))
     return found
 
 
-def _named(functions: Mapping[str, frozenset[str]]) -> dict[str, str]:
-    names = "|".join(sorted({re.escape(n) for called in functions.values() for n in called}))
-    return {"metavariable": "$CALLEE", "regex": f"^({names})$"}
+def _named(functions: Mapping[str, frozenset[str]]) -> list[dict[str, str]]:
+    """Conditions of which one holds for every such function."""
+    names = sorted({re.escape(n) for called in functions.values() for n in called})
+    parts: list[str] = []
+    for name in names:
+        if parts and len(parts[-1]) + len(name) < _LONGEST_PATTERN:
+            parts[-1] += f"|{name}"
+        else:
+            parts.append(name)
+    return [{"metavariable": "$CALLEE", "regex": f"^({part})$"} for part in parts]
 
 
 def result_rules(rules: tuple[Rule, ...], functions: Mapping[str, frozenset[str]]) -> list[Rule]:
@@ -207,7 +217,7 @@ def result_rules(rules: tuple[Rule, ...], functions: Mapping[str, frozenset[str]
     Not for URLs and markup: whether the function fixes the host or writes a tag is not visible
     where it is called.
     """
-    sources = [{"any": _RESULT_SOURCES, "where": [_named(functions)]}]
+    sources = [{"any": _RESULT_SOURCES, "where": [named]} for named in _named(functions)]
     return [
         replace(_derived(rule, RESULT, sources=sources), paths=frozenset(functions))
         for rule in followed(rules)

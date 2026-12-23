@@ -24,6 +24,10 @@ def found(repo, base: str = "main", head: str | None = None) -> list[tuple[str, 
         ("# vim: set fileencoding=unicode_escape :\nx = 1\n", [(1, "encoding")]),
         ("# coding: my_codec\nx = 1\n", [(1, "encoding")]),
         ("# coding: cp037\nx = 1\n", [(1, "encoding")]),
+        # 0xA2 is a quote: `s = "\xa2; run(); t = \xa2"` is three statements.
+        ("# coding: mac_arabic\nx = 1\n", [(1, "encoding")]),
+        ("# coding: mac-farsi\nx = 1\n", [(1, "encoding")]),
+        ("# coding: cp864\nx = 1\n", [(1, "encoding")]),
         ("run(cmd, \U0001d634hell=True)\n", [(1, "identifier")]),
         ("\n\uff33 = \u017fend(1)\n", [(2, "identifier")]),
         (f"# {RLO}note\nok = 1\n", [(1, "bidi")]),
@@ -48,6 +52,7 @@ def test_python_that_does_not_read_as_it_runs(make_repo, source: str, expected) 
         "# -*- coding: latin-1 -*-\nx = 1\n",
         "# coding: iso-8859-15\nx = 1\n",
         "# coding: windows-1251\nx = 1\n",
+        "# coding: mac_roman\nx = 1\n",
         "x = 1\n\n# coding: utf-7\n",
         "x = 1\n# coding: utf-7 is only read before the first statement\n",
         "import numpy as np\nµ = 1\nΔt = 2\nnaïve = 3\ncafe\u0301 = 4\n",
@@ -59,6 +64,14 @@ def test_ordinary_python_is_left_alone(make_repo, source: str) -> None:
     repo = make_repo({"app.py": "x = 1\n"})
     repo.write("web.py", source.encode())
     assert found(repo) == []
+
+
+def test_look_alikes_in_a_legacy_encoding(make_repo) -> None:
+    repo = make_repo({"app.py": "x = 1\n"})
+    repo.write(
+        "web.py", "# coding: latin-1\nnaïve = '1ª'  # 2º\nimport infrª.db\n".encode("latin-1")
+    )
+    assert found(repo) == [("web.py", 3, "identifier")]
 
 
 def test_scripts_in_other_languages(make_repo) -> None:

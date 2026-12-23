@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from caliper.graph.ir import ModuleIR
     from caliper.ingest.context import AnalysisContext
 
-__all__ = ["valid_but_unsupported"]
+__all__ = ["accepted_elsewhere", "valid_but_unsupported"]
 
 _MAX_BYTES = 1_000_000
 _TIMEOUT_S = 20.0
@@ -86,19 +86,22 @@ def _is_small_gap(module: ModuleIR) -> bool:
     return True
 
 
-def valid_but_unsupported(
+def accepted_elsewhere(
     ctx: AnalysisContext, hub: EngineHub, paths: Iterable[str]
 ) -> frozenset[str]:
-    """Those of ``paths`` (head files with syntax errors) that a current parser accepts and
-    of which only small parts were not understood."""
-    candidates = []
-    for path in sorted(paths):
-        module = ctx.head_module(path)
-        if module is not None and _is_small_gap(module):
-            candidates.append(path)
-    python = [p for p in candidates if ctx.language(p) == "python"]
-    ecma = [p for p in candidates if ctx.language(p) in ECMA]
+    """Those of ``paths`` (head files with syntax errors) that a current parser accepts."""
+    ordered = sorted(paths)
+    python = [p for p in ordered if ctx.language(p) == "python"]
+    ecma = [p for p in ordered if ctx.language(p) in ECMA]
     accepted = _python_accepts(ctx, python) if python else set()
     if ecma:
         accepted |= _biome_accepts(ctx, hub, ecma)
     return frozenset(accepted)
+
+
+def valid_but_unsupported(
+    ctx: AnalysisContext, hub: EngineHub, paths: Iterable[str]
+) -> frozenset[str]:
+    """Those of :func:`accepted_elsewhere` of which only small parts were not understood."""
+    modules = ((path, ctx.head_module(path)) for path in paths)
+    return accepted_elsewhere(ctx, hub, [p for p, m in modules if m and _is_small_gap(m)])

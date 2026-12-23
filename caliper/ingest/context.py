@@ -21,6 +21,7 @@ from caliper.config.loader import (
 )
 from caliper.config.models import ArchContract, Languages, Policy
 from caliper.errors import ConfigError
+from caliper.ingest.content_cache import ContentCache
 from caliper.ingest.diff import FileChange, LinkChange, diff_snapshots
 from caliper.ingest.gitio import GitRepo
 from caliper.ingest.links import suspicious_links
@@ -36,9 +37,12 @@ if TYPE_CHECKING:
 LatencyProfile = Literal["gate", "mcp", "scan"]
 
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
-_WORKFLOWS = (".github/workflows/*.yml", ".github/workflows/*.yaml")
+_WORKFLOWS = (".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**")
 # A commented-out call no longer runs the gate, so comment lines do not count.
 _RUNS_CALIPER = re.compile(rb"^(?![ \t]*#).*caliper", re.IGNORECASE | re.MULTILINE)
+
+# Memory of a parsed file per byte of source, with the facts engines derive from it.
+_MODULE_BYTES = 51
 
 __all__ = [
     "CODEOWNERS_PATHS",
@@ -78,6 +82,8 @@ class AnalysisContext:
     config: ConfigInfo = field(default_factory=ConfigInfo)
     window_days: int | None = None
     """History window of a LONGITUDINAL run."""
+    cache: ContentCache = field(default_factory=ContentCache, repr=False)
+    """What is known of file contents, possibly from earlier runs."""
 
     def __post_init__(self) -> None:
         self._lock = threading.RLock()
@@ -198,8 +204,8 @@ class AnalysisContext:
     @property
     def governance_changes(self) -> list[str]:
         """Files deciding whether and how this gate runs that the change adds, edits,
-        moves or deletes: policy, contract, CODEOWNERS, workflows that call Caliper, and
-        the ``governed_paths`` of the policy."""
+        moves or deletes: policy, contract, CODEOWNERS, workflows and local actions that call
+        Caliper, and the ``governed_paths`` of the policy."""
         named = {*POLICY_PATHS, *CONTRACT_PATHS, *CODEOWNERS_PATHS}
         touched = {p for c in self.changes.values() for p in (c.path, c.old_path) if p}
         return sorted(
@@ -209,7 +215,7 @@ class AnalysisContext:
         )
 
     def _runs_caliper(self, path: str) -> bool:
-        """Whether a workflow calls Caliper at base or at head."""
+        """Whether a workflow or local action calls Caliper at base or at head."""
         if not match_any(path, _WORKFLOWS):
             return False
         versions = (s.read(path) for s in (self.base, self.head) if s is not None)
@@ -265,7 +271,11 @@ class AnalysisContext:
         from caliper.graph import parse_module
 
         try:
-            return parse_module(path, data, language)
+            return self.cache.get(
+                ("module", path, language, data),
+                len(data) * _MODULE_BYTES,
+                lambda: parse_module(path, data, language),
+            )
         except Exception as exc:
             # Recorded, never silent: parse_failures must make the run INCOMPLETE.
             self._parse_failures.add(path)
@@ -400,6 +410,12 @@ def _scope_notes(ctx: AnalysisContext) -> None:
     for path in ctx.excluded_changes():
         kind = "file" if ctx.language(path) is None else "source file"
         ctx.add_note("EXCLUDED_CHANGE", f"changed {kind} is excluded from analysis", path=path)
+    for path in ctx.scoped_files() if ctx.mode is Scope.PR_DIFF else ():
+        # Under another suffix it may as well be a template, which no parser could read.
+        name = None if ctx.language(path) else interpreter_of(ctx.head.read(path) or b"")
+        if name and ctx.languages.of_interpreter(name) and not ctx.is_excluded(path):
+            message = f"script for {name} was not analysed, because of its file extension"
+            ctx.add_note("SCRIPT_NOT_ANALYSED", message, path=path)
     suspicious = {link.path for link in suspicious_links(ctx)}
     for link in ctx.links:
         if link.path not in suspicious:
@@ -425,13 +441,17 @@ def build_pr_context(
     profile: LatencyProfile = "gate",
     policy_path: Path | None = None,
     contract_path: Path | None = None,
+    cache: ContentCache | None = None,
 ) -> AnalysisContext:
     """PR_DIFF context from the merge base of ``base`` and ``head`` to ``head``.
 
     ``head=None`` analyses the worktree: staged, unstaged and untracked-unignored
-    files. Policy and contract are read from ``base`` (R10).
+    files. Policy and contract are read from ``base`` (R10). A ``cache`` that several runs
+    share spares them reading and parsing the same contents again.
     """
-    git = GitRepo(repo)
+    cache = ContentCache() if cache is None else cache
+    cache.start_run()
+    git = GitRepo(repo, cache)
     head_snapshot = _head_snapshot(git, head)
     base_tip = git.resolve_commit(base)
     head_commit = "HEAD" if head is None else head_snapshot.label
@@ -460,6 +480,7 @@ def build_pr_context(
         pr=pr or PRMetadata(),
         profile=profile,
         config=info,
+        cache=cache,
     )
     ctx.changes = split_laundering_renames(ctx)
     for path in diff.stale:
@@ -488,8 +509,10 @@ def _tree_context(
     profile: LatencyProfile,
     policy_path: Path | None,
     contract_path: Path | None,
+    cache: ContentCache | None = None,
 ) -> AnalysisContext:
-    git = GitRepo(repo)
+    cache = ContentCache() if cache is None else cache
+    git = GitRepo(repo, cache)
     head = _head_snapshot(git, ref)
     source = _config_source(head)
     policy, contract, info = _load_config(head, head, source, source, policy_path, contract_path)
@@ -503,6 +526,7 @@ def _tree_context(
         pr=pr or PRMetadata(),
         profile=profile,
         config=info,
+        cache=cache,
     )
     _scope_notes(ctx)
     return ctx
@@ -516,9 +540,10 @@ def build_full_context(
     profile: LatencyProfile = "scan",
     policy_path: Path | None = None,
     contract_path: Path | None = None,
+    cache: ContentCache | None = None,
 ) -> AnalysisContext:
     """FULL_REPO context of ``ref`` (default: the worktree)."""
-    return _tree_context(Scope.FULL_REPO, repo, ref, pr, profile, policy_path, contract_path)
+    return _tree_context(Scope.FULL_REPO, repo, ref, pr, profile, policy_path, contract_path, cache)
 
 
 def build_longitudinal_context(

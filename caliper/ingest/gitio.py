@@ -9,6 +9,7 @@ contents are read with ``cat-file`` which applies no filters.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from caliper.errors import GitError
+from caliper.ingest.content_cache import ContentCache
 
 _SAFE_CONFIG = (
     "core.hooksPath=/dev/null",
@@ -73,6 +75,8 @@ REGULAR_MODES = frozenset({"100644", "100755"})
 SYMLINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
 LINK_MODES = frozenset({SYMLINK_MODE, SUBMODULE_MODE})
+# Larger objects are data files, which are read once if at all.
+_MAX_CACHED_BLOB = 2_000_000
 
 
 def git_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -116,6 +120,14 @@ class TreeEntry:
     @property
     def is_regular(self) -> bool:
         return self.mode in REGULAR_MODES
+
+
+def _names(oid: str, data: bytes) -> bool:
+    """Whether ``oid`` is the id of a blob with this content. ``cat-file`` does not check."""
+    digest = hashlib.sha256() if len(oid) == 64 else hashlib.sha1(usedforsecurity=False)
+    digest.update(b"blob %d\0" % len(data))
+    digest.update(data)
+    return digest.hexdigest() == oid
 
 
 class _BatchReader:
@@ -179,7 +191,9 @@ class _BatchReader:
 class GitRepo:
     """A non-bare git repository, addressed by any path inside it."""
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, cache: ContentCache | None = None) -> None:
+        """With a ``cache``, blobs are read from the object store once."""
+        self._cache = cache
         start = Path(path)
         if not start.is_dir():
             raise GitError(f"not a directory: {start}")
@@ -307,6 +321,16 @@ class GitRepo:
         return not status
 
     def read_blob(self, oid: str) -> bytes | None:
+        if self._cache is None:
+            return self._read_object(oid)
+        data = self._cache.find(("blob", oid))
+        if data is None:
+            data = self._read_object(oid)
+            if data is not None and len(data) <= _MAX_CACHED_BLOB and _names(oid, data):
+                self._cache.keep(("blob", oid), data, len(data))
+        return data
+
+    def _read_object(self, oid: str) -> bytes | None:
         try:
             return self._reader.read(oid)
         except GitError as exc:

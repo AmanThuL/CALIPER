@@ -16,14 +16,16 @@ from tree_sitter import Node, Tree
 from caliper.graph import cognitive, syntax
 from caliper.graph.ir import ClassIR, FunctionIR, ImportIR
 
-_QUERY = """
+_BY_NAME = """
+(call function: [(identifier) @_callee (attribute attribute: (identifier) @_callee)]
+ (#any-of? @_callee "import_module" "__import__")) @node
+"""
+_QUERY = f"""
 [(function_definition) (class_definition) (decorated_definition) (if_statement)
  (try_statement) (with_statement) (import_statement) (import_from_statement)
  (future_import_statement)] @node
 (comment) @comment
-(call function: [(identifier) @_callee (attribute attribute: (identifier) @_callee)]
- (#any-of? @_callee "import_module" "__import__")) @node
-"""
+{_BY_NAME}"""
 
 _TYPE_CHECKING = frozenset({"TYPE_CHECKING", "typing.TYPE_CHECKING", "t.TYPE_CHECKING"})
 _IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
@@ -114,11 +116,22 @@ def _suppressed_ranges(node: Node) -> tuple[tuple[int, int], ...]:
     return ()
 
 
-def _dotted(node: Node) -> str:
-    if node.type == "aliased_import":
-        inner = node.child_by_field_name("name")
-        return syntax.text(inner)
-    return syntax.text(node)
+def dotted_name(node: Node | None) -> str:
+    """The name an import statement gives, without the white space Python allows in it."""
+    if node is not None and node.type == "aliased_import":
+        node = node.child_by_field_name("name")
+    if node is None:
+        return ""
+    return "".join(syntax.text(c) for c in node.children if c.type in ("identifier", "."))
+
+
+def source_module(statement: Node) -> tuple[str, int]:
+    """Module and level that ``from ... import`` takes names from."""
+    source = statement.child_by_field_name("module_name")
+    if source is None or source.type != "relative_import":
+        return dotted_name(source), 0
+    parts = {child.type: child for child in source.named_children}
+    return dotted_name(parts.get("dotted_name")), syntax.text(parts.get("import_prefix")).count(".")
 
 
 def _imports(node: Node, scope: _Scope) -> list[ImportIR]:
@@ -132,23 +145,19 @@ def _imports(node: Node, scope: _Scope) -> list[ImportIR]:
 
     imported = node.children_by_field_name("name")
     if node.type == "import_statement":
-        return [make(_dotted(name), (), 0) for name in imported]
+        return [make(dotted_name(name), (), 0) for name in imported]
     if node.type == "future_import_statement":
-        return [make("__future__", tuple(_dotted(n) for n in imported), 0)]
-    source = node.child_by_field_name("module_name")
-    module, level = syntax.text(source), 0
-    if source is not None and source.type == "relative_import":
-        level = len(module) - len(module.lstrip("."))
-        module = module.lstrip(". \t")
-    names = tuple(_dotted(name) for name in imported)
+        return [make("__future__", tuple(dotted_name(n) for n in imported), 0)]
+    module, level = source_module(node)
+    names = tuple(dotted_name(name) for name in imported)
     if not names and any(c.type == "wildcard_import" for c in node.named_children):
         names = ("*",)
-    return [make("".join(module.split()), names, level)]
+    return [make(module, names, level)]
 
 
 def _string_value(node: Node | None) -> str | None:
     """The value of a plain string literal."""
-    if node is None or node.type != "string" or b"{" in (node.text or b"{"):
+    if node is None or node.type not in ("string", "concatenated_string"):
         return None
     try:
         value = ast.literal_eval(syntax.text(node))
@@ -157,25 +166,51 @@ def _string_value(node: Node | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _imports_by_name(function: Node | None) -> bool:
+    if function is None or function.type != "attribute":
+        return syntax.text(function) in ("import_module", "__import__")
+    parts = [syntax.text(function.child_by_field_name(f)) for f in ("object", "attribute")]
+    return parts == ["importlib", "import_module"]
+
+
+def _import_arguments(call: Node) -> dict[str, Node | None]:
+    """``name`` and ``package`` of a call that imports by name, empty for any other call."""
+    arguments = call.child_by_field_name("arguments")
+    given: dict[str, Node | None] = {}
+    if arguments is None or not _imports_by_name(call.child_by_field_name("function")):
+        return given
+    for position, value in enumerate(syntax.named(arguments)):
+        if value.type == "keyword_argument":
+            keyword = syntax.text(value.child_by_field_name("name"))
+            given[keyword] = value.child_by_field_name("value")
+        elif position < 2:
+            given["package" if position else "name"] = value
+    return given
+
+
+def computed_imports(root: Node) -> list[int]:
+    """Lines that import a module whose name is not written there."""
+    calls = syntax.captures("python", _BY_NAME, root).get("node", ())
+    return [
+        syntax.start_line(call)
+        for call in calls
+        if (name := _import_arguments(call).get("name")) is not None and _string_value(name) is None
+    ]
+
+
 def _dynamic_import(call: Node, scope: _Scope) -> ImportIR | None:
     """``importlib.import_module("a.b")`` and ``__import__("a.b")`` with a literal name.
 
     Marked optional: code that imports by name usually copes with the module's absence.
     """
-    callee = syntax.text(call.child_by_field_name("function"))
-    if callee not in ("import_module", "importlib.import_module", "__import__"):
-        return None
-    arguments = call.child_by_field_name("arguments")
-    values = syntax.named(arguments) if arguments is not None else []
-    name = _string_value(values[0]) if values else None
+    given = _import_arguments(call)
+    name = _string_value(given.get("name"))
     if not name:
         return None
     module = name.lstrip(".")
     level = len(name) - len(module)
     if level:
-        package = values[1] if len(values) > 1 else None
-        if package is not None and package.type == "keyword_argument":
-            package = package.child_by_field_name("value")
+        package = given.get("package")
         if syntax.text(package) != "__package__":
             anchor = _string_value(package)
             if anchor is None or level > 1:

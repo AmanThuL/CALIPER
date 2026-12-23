@@ -60,7 +60,8 @@ The report lists each cause under `incomplete` with the engine and the reason.
 | :- | :- | :- |
 | Security engine (`semgrep`, `secrets`, `registry`, `integrity`) | fail closed | 3 |
 | Any engine that feeds a BLOCK rule, such as `import_graph` with a `severity: block` contract | fail closed | 3 |
-| File that does not parse (`PARSE_ERROR`) | fail closed | 3, or 0 once approved |
+| File in the change that no parser accepts (`PARSE_ERROR`) | fail closed | 3, or 0 once approved |
+| Untouched file that does not parse | fail open | unchanged |
 | Advisory engine (the others) | fail open | unchanged |
 
 To resolve it: run `caliper doctor`; run `install-engines`; check registry access or refresh the
@@ -141,8 +142,8 @@ The generated workflow could not be tested on GitHub itself. Verify in a trial r
   count. This reads the events of the pull request; if they cannot be read, no approval counts.
 - **Who can disable the gate.** `pull_request` runs the workflow of the pull request itself, so
   CFG-001 cannot report a change that removes the call. Require code owner review for `.github/`, or
-  enforce the workflow with an organization ruleset. Files outside `.github/workflows/` that call
-  Caliper, such as a script or a composite action, belong in `governed_paths`.
+  enforce the workflow with an organization ruleset. Files outside `.github/workflows/` and
+  `.github/actions/` that call Caliper, such as a script, belong in `governed_paths`.
 
 ## Calibration
 

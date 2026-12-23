@@ -389,17 +389,22 @@ class Phr:
 
         causes = _unread_causes(ctx, packages.problems) if packages else []
         complete = complete and not causes
-        if judge.unknown and ctx.policy.engine("registry").required:
-            complete = False
+        if judge.unknown:
             names = _listed(sorted(f"{r.name} ({r.ecosystem})" for r in judge.unknown))
-            causes.append(
-                IncompleteCause(
-                    engine="registry",
-                    code="REGISTRY_UNAVAILABLE",
-                    criticality=ctx.policy.engine("registry").criticality,
-                    detail=f"cannot verify {names}: {judge.unknown[0].lookup.detail}"[:2000],
+            text = f"cannot verify {names}: {judge.unknown[0].lookup.detail}"[:2000]
+            settings = ctx.policy.engine("registry")
+            if not settings.required:
+                judge.note("PACKAGE_NOT_VERIFIED", text)
+            else:
+                complete = False
+                causes.append(
+                    IncompleteCause(
+                        engine="registry",
+                        code="REGISTRY_UNAVAILABLE",
+                        criticality=settings.criticality,
+                        detail=text,
+                    )
                 )
-            )
         n_apis = len({(f.path, f.symbol) for f in api_findings})
         values = {
             "n_halluc_pkg": len(judge.invented),

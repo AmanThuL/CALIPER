@@ -40,7 +40,7 @@ _MAX_LOOP = 60
 # Per test, and per assertion of one case so that a big loop cannot crowd out what follows it.
 _MAX_INSTANCES = 300
 # Parsing and reading a file costs about as much as this many bytes per step of expansion.
-_BYTES_PER_STEP = 4
+_BYTES_PER_STEP = 8
 _MAX_PER_ASSERTION = 60
 
 _SUPPORT_PATH = re.compile(
@@ -59,6 +59,13 @@ _EQUAL_HELPERS = frozenset(
 )  # fmt: skip
 _SYMMETRIC = frozenset({"eq", "strict_eq", "approx"})
 _SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+# Text without which a file does not import a module called NAME. A word such as "config" is
+# everywhere, and parsing a file costs far more than searching it.
+_PYTHON_IMPORT = re.compile(
+    rb"\b(?:from|import|__import__)(?:[^\n\\(]|\((?:[^)#]|#[^\n]*+)*+|\\\r?\n|\\)*+"
+)
+_SCRIPT_IMPORT = rb"[\"'`](?:[^\"'`\n]*/)?NAME(?:/index)?(?:\.[\w-]+)*/?[\"'`]"
+_SCRIPT_DIRECTORY = rb"\b(?:from|import|require)[\s(]*[\"'`](?:\.\.?/)*\.\.?/?[\"'`]"
 
 
 class Workspace:
@@ -74,6 +81,7 @@ class Workspace:
         self._modules: dict[str, TestModule | None] = {}
         self._index: dict[str, list[str]] | None = None
         self._support: dict[str, bool] = {}
+        self._shipped: dict[str, bool] = {}
         self._parsed: set[str] = set()
 
     def read(self, path: str) -> bytes | None:
@@ -99,10 +107,14 @@ class Workspace:
         """A module with a test-like name that holds no tests and that shipped code imports."""
         if posixpath.basename(path) == "conftest.py" or not self.ctx.is_test(path):
             return False
-        module = self.module(path)
-        if module is None or module.tests:
-            return False
-        return any(not self.is_support(p) for p in self.importers(path))
+        if path not in self._shipped:
+            module = self.module(path)
+            self._shipped[path] = (
+                module is not None
+                and not module.tests
+                and any(not self.is_support(p) for p in self.importers(path))
+            )
+        return self._shipped[path]
 
     def _production_imports(self, path: str) -> bool:
         """Whether shipped code reaches ``path``, directly or through other named helpers."""
@@ -116,23 +128,35 @@ class Workspace:
                     pending.append(importer)
         return False
 
+    @cached_property
+    def _sources(self) -> list[str]:
+        ctx = self.ctx
+        return [f for f in sorted(self.files) if not ctx.is_test(f) and ctx.is_supported(f)]
+
     def importers(self, path: str) -> Iterator[str]:
         """Source files outside the tests that import ``path``."""
         stem, directory = posixpath.basename(path).split(".")[0], posixpath.dirname(path)
         name = posixpath.basename(directory) if stem in ("__init__", "index") else stem
-        mention = re.compile(rb"\b" + re.escape(name.encode()) + rb"\b")
-        for candidate in sorted(self.files):
-            if candidate == path or self.ctx.is_test(candidate):
+        word = re.escape(name.encode())
+        mention = re.compile(rb"\b" + word + rb"\b")
+        script = _SCRIPT_IMPORT.replace(b"NAME", word)
+        specifier = re.compile(script + b"|" + _SCRIPT_DIRECTORY if stem == "index" else script)
+        for candidate in self._sources:
+            text = self.read(candidate) or b""
+            if candidate == path or name.encode() not in text:
                 continue
-            if not self.ctx.is_supported(candidate) or not mention.search(
-                self.read(candidate) or b""
-            ):
+            if self.ctx.language(candidate) == "python":
+                statements = _PYTHON_IMPORT.finditer(text)
+                if not any(mention.search(m.group()) for m in statements):
+                    continue
+            elif not specifier.search(text):
                 continue
-            if self.imports(candidate, path):
+            if self.reaches(candidate, path):
                 yield candidate
 
-    def imports(self, importer: str, path: str) -> bool:
-        ir = self.ir(importer)
+    def reaches(self, importer: str, path: str) -> bool:
+        """Whether an import statement of ``importer`` leads to ``path``."""
+        ir = self.glance(importer)
         for item in ir.imports if ir is not None else ():
             if self.module_path(importer, item.module, item.level) == path:
                 return True
@@ -156,6 +180,14 @@ class Workspace:
             self.budget.spend(len(self.read(path) or b"") // _BYTES_PER_STEP)
         return self.ctx.head_module(path) if self.head else self.ctx.base_module(path)
 
+    def glance(self, path: str) -> ModuleIR | None:
+        """Like :meth:`ir`, for a file that a lookup merely passes through."""
+        if path not in self._parsed:
+            if not self.budget.spend_aside(len(self.read(path) or b"") // _BYTES_PER_STEP):
+                return None
+            self._parsed.add(path)
+        return self.ir(path)
+
     def module(self, path: str) -> TestModule | None:
         if path not in self._modules:
             ir = self.ir(path) if path in self.files else None
@@ -163,8 +195,18 @@ class Workspace:
                 self._modules[path] = None
             else:
                 extractor = python_tests if ir.lang == "python" else script_tests
-                self._modules[path] = extractor.extract(ir)
+                self._modules[path] = ir.fact("tests", extractor.extract)
         return self._modules[path]
+
+    def imports(self, path: str) -> Mapping[str, Imported] | None:
+        """The imports of :meth:`module`, None where that is None."""
+        ir = self.ir(path) if path in self.files else None
+        if ir is None:
+            return None
+        if path in self._modules or ir.lang != "python":
+            module = self.module(path)
+            return module.imports if module is not None else None
+        return ir.fact("imports", python_tests.imports)
 
     def _python_index(self) -> dict[str, list[str]]:
         if self._index is None:
@@ -203,6 +245,13 @@ class Workspace:
         candidates = self._python_index().get(module)
         return self._nearest(candidates, importer) if candidates else None
 
+    @cached_property
+    def _by_basename(self) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for path in self.files:
+            found.setdefault(posixpath.basename(path), []).append(path)
+        return found
+
     def _script_path(self, importer: str, specifier: str) -> str | None:
         if specifier.startswith("."):
             stem = posixpath.normpath(posixpath.join(posixpath.dirname(importer), specifier))
@@ -220,8 +269,13 @@ class Workspace:
             if name in self.files:
                 return name
         if specifier.startswith(("@/", "~/")):
-            found = sorted(f for f in self.files if f.endswith(tuple("/" + n for n in names)))
-            return found[0] if found else None
+            found = (
+                f
+                for n in names
+                for f in self._by_basename.get(posixpath.basename(n), ())
+                if f.endswith("/" + n)
+            )
+            return min(found, default=None)
         return None
 
     def target(self, importer: str, imported: Imported) -> tuple[str | None, str]:

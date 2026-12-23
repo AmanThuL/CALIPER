@@ -21,12 +21,7 @@ from caliper.engines.taint.scope import Parameter, Scope, calls_on, parameters
 
 _REQUEST = "<request>"
 """Stands for request data among the names of parameters."""
-_REQUEST_DATA = re.compile(
-    r"^(?:(?:flask\.|self\.)?request\.(?:args|form|values|json|data|cookies|headers|view_args|GET"
-    r"|POST|COOKIES|query_params|path_params|match_info|get_json|get_data|query|body|params)\b"
-    r"|req\.(?:query|body|params|headers|cookies|args|form|GET|POST)\b"
-    r"|(?:ctx|c|context)\.req(?:uest)?\.(?:query|param|header|body|json|parseBody)\b)"
-)
+_REQUEST_DATA = re.compile(f"^{t.REQUEST_DATA}")
 _PASSING = re.compile(
     r"^(?:str|bytes|bytearray|repr|list|tuple|dict|sorted|reversed|next|(?:json\.)?loads|json\.dumps"
     r"|(?:base64\.)?(?:urlsafe_)?b64decode|bytes\.fromhex|(?:urllib\.parse\.)?(?:unquote(?:_plus)?"
@@ -45,6 +40,8 @@ _CONTAINERS = frozenset(
 _FILLERS = frozenset({"append", "extend", "push"})
 _OBJECTS = t.CLASSES | {"object"}
 _MAX_DEPTH = 10
+# Functions that return the result of others.
+_MAX_NESTING = 20
 
 
 @dataclass(frozen=True)
@@ -86,6 +83,7 @@ class Summaries:
     """Which checks make a value harmless, see :class:`Guards`."""
     _known: dict[tuple[int, str], Returned] = field(default_factory=dict)
     _active: set[tuple[str, int]] = field(default_factory=set)
+    _nesting: int = 0
 
     # -- which function is called ----------------------------------------------
 
@@ -150,6 +148,9 @@ class Summaries:
         if known is not None:
             return known
         self._known[function.id, entry] = Returned(frozenset(), request=False)
+        if self._nesting >= _MAX_NESTING:
+            return self._known[function.id, entry]
+        self._nesting += 1
         listed = slots(function)
         roots: set[str] = set()
         for result in t.results(function):
@@ -159,6 +160,7 @@ class Summaries:
         )
         summary = Returned(keywords, _REQUEST in roots)
         self._known[function.id, entry] = summary
+        self._nesting -= 1
         return summary
 
     def handed_on(self, function: Node) -> Iterator[tuple[Parameter, Node, Parameter, bool]]:

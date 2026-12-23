@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from caliper.config.loader import YAML_ERRORS
-from caliper.integrity.support import tokens
+from caliper.integrity.support import scannable, tokens
 
 _PIPELINE = re.compile(
     r"(^|/)(\.github/(workflows|actions)/.+\.ya?ml|\.gitlab-ci\.ya?ml|\.circleci/config\.ya?ml|"
@@ -38,10 +38,10 @@ _LAUNCHERS = frozenset(
 )  # fmt: skip
 # ``<tool> run <name>`` starts a task of the project with every tool but these.
 _NOT_TASK_RUNNERS = frozenset({"docker", "podman", "kubectl", "gh", "nerdctl", "conda", "echo"})
-_TEST_TASK = re.compile(r"^(t|check|(\w+[:_-])*tests?([:_-][\w:-]+)*)$")
-_HARMLESS = re.compile(r"^\s*(true|:|exit\s+0|echo\b.*)\s*$")
+_TASK_NAME = re.compile(r"\w[\w:-]*+")
+_HARMLESS = re.compile(r"true|:|exit\s+0|echo\b.*")
 _ASSIGNMENT = re.compile(r"^\w+=")
-_MAX_BYTES = 500_000
+_JENKINS_STEP = re.compile(r"\b(?:sh|bat)\s*+(?:\(\s*+)?(?:script:\s*+)?['\"]+")
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,14 @@ def kind(path: str) -> str:
     return "build" if _BUILD.search(path) else ""
 
 
+def _is_test_task(name: str) -> bool:
+    """``test``, ``unit-tests``, ``ci:test:unit``."""
+    if name in ("t", "check"):
+        return True
+    parts = re.split(r"[:_-]", name) if _TASK_NAME.fullmatch(name) else ()
+    return "test" in parts or "tests" in parts
+
+
 def _runner(words: list[str]) -> tuple[str, list[str]]:
     """(runner, its arguments) of one simple command, ``("", [])`` if it runs no tests."""
     index = 0
@@ -70,7 +78,7 @@ def _runner(words: list[str]) -> tuple[str, list[str]]:
         if name in _MANAGERS and index + 1 < len(words):
             rest = [w for w in words[index + 1 :] if not w.startswith("-")]
             rest = [w for w in rest if w not in ("run", "exec", "x")]
-            if rest and _TEST_TASK.match(rest[0]):
+            if rest and _is_test_task(rest[0]):
                 return name, words[index + 1 :]
         following = words[index + 1 : index + 3]
         if (
@@ -78,7 +86,7 @@ def _runner(words: list[str]) -> tuple[str, list[str]]:
             and name not in _NOT_TASK_RUNNERS
             and len(following) == 2
             and following[0] == "run"
-            and _TEST_TASK.match(following[1])
+            and _is_test_task(following[1])
         ):
             return name, words[index + 1 :]
         if name in ("node", "tsx", "bun", "deno", "go", "cargo") and (
@@ -109,16 +117,14 @@ def of_script(text: str, *, pipes: bool = True) -> list[Command]:
         if not runner:
             continue
         mark = marks[index] if index < len(marks) else ""
-        following = parts[index + 1] if index + 1 < len(parts) else ""
+        following = parts[index + 1].strip() if index + 1 < len(parts) else ""
         reason = "leading -" if silent else ""
-        if mark == "||" and _HARMLESS.match(following):
-            reason = f"|| {following.strip()}"
-        elif (
-            mark == ";" and _HARMLESS.match(following) and not following.strip().startswith("echo")
-        ):
-            reason = f"; {following.strip()}"
+        if mark == "||" and _HARMLESS.fullmatch(following):
+            reason = f"|| {following}"
+        elif mark == ";" and _HARMLESS.fullmatch(following) and not following.startswith("echo"):
+            reason = f"; {following}"
         elif mark == "|" and pipes:
-            reason = f"| {following.strip()}"
+            reason = f"| {following}"
         found.append(Command(runner, tuple(arguments), " ".join(part.split()), reason))
     return found
 
@@ -131,6 +137,7 @@ def _of_lines(text: str, why: str = "", start: int | None = None) -> Iterator[Co
     """Test commands of a script, one line at a time."""
     ignoring = False
     pipefail = "pipefail" in text
+    checked = re.search(r"\bexit\s++(?!0\b)\S|\$\?|PIPESTATUS", text)
     for number, line in enumerate(_joined(text).split("\n")):
         stripped = line.strip()
         if stripped.startswith("#"):
@@ -141,7 +148,7 @@ def _of_lines(text: str, why: str = "", start: int | None = None) -> Iterator[Co
             ignoring = False
         for command in of_script(stripped, pipes=not pipefail and start is not None):
             reason = command.forced or why
-            if ignoring and not re.search(r"\bexit\s+(?!0\b)\S|\$\?|PIPESTATUS", text):
+            if ignoring and not checked:
                 reason = reason or "set +e"
             line_number = None if start is None else start + number
             yield Command(command.runner, command.words, command.text, reason, line_number)
@@ -182,9 +189,7 @@ def _of_yaml(node: Any, why: str = "", depth: int = 0) -> Iterator[Command]:
 
 def read(path: str, data: bytes | None) -> list[Command]:
     """The test commands of a build file or pipeline."""
-    if data is None or len(data) > _MAX_BYTES:
-        return []
-    text = data.decode("utf-8", "replace")
+    text = scannable(data).decode("utf-8", "replace")
     if path.endswith((".yml", ".yaml")):
         try:
             return list(_of_yaml(yaml.safe_load(text)))
@@ -193,5 +198,5 @@ def read(path: str, data: bytes | None) -> list[Command]:
     if posixpath.basename(path) == "tox.ini":
         text = re.sub(r"(?m)^commands\s*=\s*", "", text)
     if path.endswith("Jenkinsfile"):
-        text = re.sub(r"\b(sh|bat)\s*\(?\s*(script:\s*)?['\"]+", "", text)
+        text = _JENKINS_STEP.sub("", text)
     return list(_of_lines(text, start=1))

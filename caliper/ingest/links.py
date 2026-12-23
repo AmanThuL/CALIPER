@@ -1,4 +1,4 @@
-"""Links that a change adds and that lead to code nobody analysed.
+"""Links that a change adds, or whose content it changes, and that lead to code nobody analysed.
 
 Caliper never follows a symbolic link or a submodule, but the program does.
 """
@@ -10,9 +10,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from caliper.ingest.diff import LinkChange
+from caliper.ingest.gitio import SYMLINK_MODE
 
 if TYPE_CHECKING:
     from caliper.ingest.context import AnalysisContext
+
+
+_MAX_HOPS = 40  # as in Linux
 
 
 @dataclass(frozen=True)
@@ -71,15 +75,62 @@ def _symlink_reason(ctx: AnalysisContext, link: LinkChange, links: frozenset[str
     return None
 
 
+def _followed(path: str, targets: dict[str, str]) -> list[str]:
+    """Every link that opening ``path`` goes through, then the file, empty if outside."""
+    passed: list[str] = []
+    here: list[str] = []
+    ahead = path.split("/")[::-1]
+    while ahead and len(passed) < _MAX_HOPS:
+        part = ahead.pop()
+        if part == "..":
+            if not here:
+                return [*passed, ""]
+            here.pop()
+        elif part not in ("", "."):
+            here.append(part)
+            if (target := targets.get(name := "/".join(here))) is not None:
+                passed.append(name)
+                if target.startswith("/"):
+                    return [*passed, ""]
+                here.pop()
+                ahead += target.split("/")[::-1]
+    return [*passed, "/".join(here)]
+
+
+def _changed_behind(ctx: AnalysisContext) -> list[SuspiciousLink]:
+    """Untouched links with the name of a source file that now read as something else.
+
+    Source is analysed where it lies; only other text escapes under such a name.
+    """
+    listed = getattr(ctx.head, "links", None)
+    changed = {p for p, c in ctx.changes.items() if c.status != "deleted"}
+    changed |= {link.path for link in ctx.links}
+    if listed is None or not changed:
+        return []
+    targets = {
+        path: link.target.decode("utf-8", "replace")
+        for path, link in listed().items()
+        if link.mode == SYMLINK_MODE
+    }
+    found = []
+    for path, target in targets.items():
+        if path in changed or ctx.languages.detect(path) is None:
+            continue
+        *_, end = passed = _followed(path, targets)
+        if changed.intersection(passed) and ctx.language(end) is None:
+            reason = f"has the name of a source file, and the change edits what it shows, {end}"
+            found.append(SuspiciousLink(path, target, reason))
+    return found
+
+
 def suspicious_links(ctx: AnalysisContext) -> list[SuspiciousLink]:
-    """The changed links a person has to look at, sorted by path."""
+    """The links a person has to look at because of the change, sorted by path."""
     listed = getattr(ctx.head, "links", None)
     links = frozenset(listed() if ctx.links and listed is not None else ())
-    found = []
+    found = _changed_behind(ctx)
     for link in ctx.links:
-        if ctx.is_deliberately_excluded(link.path):
-            continue
         reason = _submodule_reason(link) if link.is_submodule else _symlink_reason(ctx, link, links)
         if reason is not None:
             found.append(SuspiciousLink(link.path, link.target, reason))
-    return found
+    kept = [link for link in found if not ctx.is_deliberately_excluded(link.path)]
+    return sorted(kept, key=lambda link: link.path)

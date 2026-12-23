@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from caliper.core.metrics import tsi
@@ -200,3 +202,11 @@ def test_real_tsc_reports_implicit_any_despite_project_settings(make_ctx, need_t
 def test_deeply_nested_annotations_do_not_exhaust_the_stack() -> None:
     source = "x: " + "list[" * 1200 + "Any" + "]" * 1200 + " = 1\n"
     assert kinds("a.py", source) == ["Any"]
+
+
+def test_directives_after_many_blank_lines_take_linear_time() -> None:
+    blank = "\n" * 50_000  # used to take minutes
+    source = f"/*{blank}\t * {TS_IGNORE} */\nfoo();\r\n\r\n  // {TS_EXPECT}\r\nbar();\n"
+    started = time.process_time()
+    assert kinds("a.ts", source) == ["@ts-expect-error", "@ts-ignore"]
+    assert time.process_time() - started < 5

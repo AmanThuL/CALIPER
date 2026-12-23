@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import pytest
 
@@ -197,6 +198,15 @@ def test_what_counts_as_minified(source, expected):
     assert is_minified(source.encode()) is expected
 
 
+def test_quotes_that_nothing_closes_take_linear_time():
+    started = time.monotonic()
+    is_minified(b'\\"' * 20_000)
+    assert time.monotonic() - started < 1  # it was 11 seconds
+    # What stands in a string does not count.
+    assert not is_minified(b"x = '" + b"a\\'" * 9_000 + b"'\n")
+    assert is_minified(b"'a';" * 9_000)
+
+
 def test_no_file_has_a_time_limit_of_its_own(tree, tmp_path, monkeypatch):
     """The core gets the budget of the engine: a smaller limit depends on the load."""
     script = """
@@ -261,6 +271,15 @@ def test_a_broken_core_is_never_a_clean_result(tree, tmp_path, monkeypatch, scri
     _fake_core(tmp_path, monkeypatch, script)
     result = SemgrepEngine().run(tree({"a.py": "x = 1\n"}))
     assert (result.status.value, result.data) == (status, None)
+
+
+def test_a_project_with_very_many_helpers_is_scanned(tree):
+    names = [f"a_function_{'with_a_very_long_name_' * 5}{n}" for n in range(300)]
+    helpers = "".join(f"def {name}(c):\n    os.system(c)\n" for name in names)
+    calls = "".join(f"    {name}(request.args['c'])\n" for name in names)
+    source = f"import os\nfrom flask import request\n{helpers}def view():\n{calls}"
+    found = data_of(SemgrepEngine().run(tree({"a.py": source}))).issues
+    assert len({i.line for i in found if i.trace}) == len(names)
 
 
 def test_per_rule_timeout_is_a_timeout(tree, tmp_path, monkeypatch):

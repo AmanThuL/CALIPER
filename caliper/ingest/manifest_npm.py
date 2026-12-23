@@ -32,6 +32,10 @@ _SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDep
 _RANGE = re.compile(r"^[\^~>=<*]|^\d+(?:\.|$)|^(?:latest|next)$")
 
 
+_OVERRIDDEN = re.compile(r"((?:@[^/@>]+/)?[^/@>]+)(?:@[^>]*)?$")
+_ELSEWHERE = (SourceKind.VCS, SourceKind.URL, SourceKind.JSR)
+
+
 def _split_at_version(text: str) -> tuple[str, str]:
     """``@scope/name@range`` to (name, range)."""
     at = text.find("@", 1)
@@ -57,6 +61,11 @@ def _npm_spec(name: str, spec: str) -> tuple[str, dict[str, Any]]:
             return name, {"spec": value[4:]}
         return target, {"spec": version}
     lowered = value.lower()
+    if lowered.startswith("jsr:"):
+        target, version = _split_at_version(value[4:])
+        named = target.startswith("@")
+        spec = version if named else value[4:]
+        return target if named else name, {"kind": SourceKind.JSR, "spec": spec}
     fields: dict[str, Any] = {"spec": redact_url(value)}
     if lowered.startswith("workspace:"):
         # "workspace:alias@*" names the member that is really meant.
@@ -119,14 +128,21 @@ def _package_document(builder: Builder, source: Source, document: Any) -> None:
 
 
 def _overrides(builder: Builder, source: Source, tables: list[Any]) -> None:
-    """Overrides only retarget existing dependencies, unless they alias another package."""
+    """Overrides only retarget existing dependencies: what counts is another package or source."""
     pending = [t for t in tables if isinstance(t, dict)]
     while pending:
         for name, spec in pending.pop().items():
             if isinstance(spec, dict):
                 pending.append(spec)
-            elif isinstance(spec, str) and spec.startswith("npm:"):
-                _dependency(builder, source, name, spec, "overrides", source.key_line(name))
+            elif isinstance(spec, str):
+                # The package comes last in "parent>name@1" and "**/parent/name".
+                package = match.group(1) if (match := _OVERRIDDEN.search(name)) else name
+                target, fields = _npm_spec(package, spec)
+                if target != package:
+                    builder.result.aliases.add(package)
+                if spec.startswith("npm:") or fields.get("kind") in _ELSEWHERE:
+                    line = source.key_line(name)
+                    builder.add("npm", target, source, line, group="overrides", **fields)
 
 
 def _extensions(builder: Builder, source: Source, extensions: dict[str, Any]) -> None:
@@ -225,8 +241,11 @@ def pnpm_lock(builder: Builder, source: Source, _reader: Reader) -> None:
         importers += [(str(k), table(v)) for k, v in listed.items()]
     key_lines: dict[str, int] = {}
     for number, line in enumerate(source.lines, 1):
-        if match := re.match(r"""^\s+['"]?(/?@?[^\s'"][^'"]*?)['"]?:(?:\s*\{.*\})?\s*$""", line):
-            key_lines.setdefault(match.group(1), number)
+        key = line.strip()
+        if key.endswith("}"):
+            key = key.partition(": {")[0] + ":"
+        if key.endswith(":"):
+            key_lines.setdefault(key[:-1].strip("'\""), number)
     for key, value in packages.items():
         entry = table(value)
         name, version = _pnpm_key(str(key))
@@ -313,6 +332,8 @@ def _yarn_berry(builder: Builder, source: Source) -> None:
         if reference.startswith(("workspace:", "portal:", "link:", "file:")):
             target = reference.split(":", 1)[1].split("::")[0]
             fields = {"kind": SourceKind.LOCAL, "spec": target}
+        elif reference.startswith("jsr:"):
+            _, fields = _npm_spec(name, reference)
         elif reference.startswith(("git", "ssh:")) or "#commit=" in reference:
             fields = {"kind": SourceKind.VCS}
         elif reference.startswith(("http:", "https:")):
@@ -321,7 +342,8 @@ def _yarn_berry(builder: Builder, source: Source) -> None:
         builder.add("npm", name, source, line, locked=True, group="lock", **fields)
 
 
-_JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|,(?=\s*[}\]])', re.DOTALL)
+# A string or comment without an end lasts to the end of the text, which is not valid JSON.
+_JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*+"?|//[^\n]*|/\*.*?(?:\*/|\Z)|,(?=\s*[}\]])', re.DOTALL)
 
 
 def _jsonc(text: str) -> Any:
@@ -351,31 +373,36 @@ def bun_lock(builder: Builder, source: Source, _reader: Reader) -> None:
 
 
 def deno_json(builder: Builder, source: Source, _reader: Reader) -> None:
-    """Import maps name npm packages as ``npm:name@range``."""
+    """Import maps name packages as ``npm:name@range`` and ``jsr:name@range``."""
     document = table(_jsonc(source.text))
     maps = [document.get("imports"), *table(document.get("scopes")).values()]
     for entries in maps:
         for alias, target in table(entries).items():
             builder.result.aliases.add(alias.rstrip("/"))
-            if isinstance(target, str) and target.startswith("npm:"):
-                name = package_of_npm_specifier(target)
-                builder.add("npm", name, source, source.line_of(target), group="imports")
+            if isinstance(target, str) and target.startswith(("npm:", "jsr:")):
+                name, fields = package_of_specifier(target)
+                line = source.line_of(target)
+                builder.add("npm", name, source, line, group="imports", **fields)
     builder.workspace(
         "npm", posixpath.dirname(source.path), document.get("workspace", document.get("workspaces"))
     )
 
 
-def package_of_npm_specifier(specifier: str) -> str:
-    """``@scope/name`` of ``npm:/@scope/name@1/path``."""
-    parts = specifier.removeprefix("npm:").lstrip("/").split("/")
+def package_of_specifier(specifier: str) -> tuple[str, dict[str, Any]]:
+    """``@scope/name`` of ``npm:/@scope/name@1/path`` or ``jsr:...``, and its source."""
+    registry, _, rest = specifier.partition(":")
+    parts = rest.lstrip("/").split("/")
     size = 2 if parts[0].startswith("@") else 1
-    return _split_at_version("/".join(parts[:size]))[0]
+    name = _split_at_version("/".join(parts[:size]))[0]
+    return name, {"kind": SourceKind.JSR} if registry == "jsr" else {}
 
 
 def specifier_declaration(specifier: str, path: str, line: int) -> Declaration | None:
-    """An import of ``npm:name``, which installs the package it names."""
-    name = package_of_npm_specifier(specifier)
-    return Declaration("npm", name, path, line, group="import") if valid_name(name, "npm") else None
+    """An import of ``npm:name`` or ``jsr:name``, which installs the package it names."""
+    name, fields = package_of_specifier(specifier)
+    if not valid_name(name, "npm"):
+        return None
+    return Declaration("npm", name, path, line, group="import", **fields)
 
 
 # -- registry configuration and catalogs -------------------------------------

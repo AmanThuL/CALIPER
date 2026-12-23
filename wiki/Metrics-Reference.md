@@ -52,8 +52,8 @@ R     = 0.60 * (max e_i / 15) + 0.40 * (10 * sum e_i / max(100, LOC))
 score = 5 * exp(-0.45 * R)
 ```
 
-- COC-001 (REVIEW): a new or modified function with CoC > 25. Comment, layout and in-file moves
-  are not modifications.
+- COC-001 (REVIEW): a new function with CoC > 25, or one above 25 that became more complex. A
+  moved, renamed or edited function keeps its history as long as half of its lines remain.
 - COC-002 (info): any other function above 15.
 
 ### SC
@@ -217,7 +217,7 @@ score = 0                               if any package does not exist
   explains it, it is imported and never declared, it is an npm name missing from the offline index,
   or a new include of a requirements file could not be followed.
 
-Local, workspace, VCS, URL and allow-listed dependencies are not looked up. [Design Decisions](Design-Decisions.md) §7 says
+Local, workspace, VCS, URL, jsr.io and allow-listed dependencies are not looked up. [Design Decisions](Design-Decisions.md) §7 says
 which explanation counts where. Text, Markdown, HTML and MCP output list what was not checked.
 
 ### SVD
@@ -235,7 +235,8 @@ score = 5 * exp(-0.85 * W / max(0.1, KLOC))
   qualifies if it is critical, of high precision, has a path and is in one of these classes.
 - SVD-002 (REVIEW): high severity, or critical without that proof. That includes a flow through a
   function of the same file, one behind a check that does not evidently make the value safe, and
-  one from a request field whose type is declared in another file.
+  one from a request field whose type does not show what it admits, and one behind more checked
+  values than are followed.
 - SVD-003 (warning): medium, including open redirects. SVD-004 (info): low.
 
 In PR mode a result counts only if the change introduces it: it has no counterpart in the base
@@ -243,8 +244,9 @@ versions of the changed files, and its sink or taint path is on an added line, o
 removed from the function holding the sink. In test files a finding with a taint path counts as
 high at most and any other code finding as medium at most.
 
-A changed file that does not parse makes the metric INCOMPLETE, unless it did not parse at base either
-and the change adds nothing to it. Minified files are not analysed; a change to one raises CFG-002.
+A changed file that does not parse makes the metric INCOMPLETE, unless another parser accepts it, or it
+did not parse at base either and the change adds nothing to it. The note `SEMGREP_UNREAD_LINES` names
+added lines in valid syntax that the rules could not read. Minified files are not analysed; a change to one raises CFG-002.
 The note `SEMGREP_PARTIAL_DATAFLOW` names files with a function too complex to follow completely.
 
 Flows through functions of the same file are followed into up to four functions, also methods whose
@@ -311,9 +313,10 @@ score = max(0, 5 - P)
 - TIR-002 (REVIEW): protection is lost. A test is gone, has lost its last strong assertion or can no
   longer fail, or a strong expectation has no equivalent in the head tests.
 - TIR-003 (REVIEW): a skip, xfail or deselection added, also through runner configuration, package
-  scripts, Makefiles and workflows.
+  scripts, Makefiles and workflows, or tests dropped by a collection hook.
 - TIR-004 (REVIEW): a suspected oracle hack, a new unexplained check for the test runner, an override
-  of a run hook, or a replacement of the very function that existing assertions call.
+  of a run hook, a replacement of the very function that existing assertions call, or of the runner, a builtin, a
+  data table or the import path in test setup.
 - TIR-005 (warning): a new test without assertions.
 
 Renamed, moved, parametrised and rewritten tests, exact duplicates, reverts and tests of a removed API
@@ -379,14 +382,14 @@ Verdict precedence is BLOCK > INCOMPLETE > REVIEW > PASS. ENG-001 (INCOMPLETE) f
 required engine fails. Four rules protect the gate itself:
 
 - CFG-001 (REVIEW): the change edits what governs the gate: the Caliper policy or contract,
-  CODEOWNERS, a workflow that calls Caliper, or a path in `governed_paths`.
+  CODEOWNERS, a workflow or local action that calls Caliper, or a path in `governed_paths`.
 - CFG-002 (REVIEW): a changed source file was not analysed because Caliper's built-in list excludes
   its path, or not for security flaws because it is minified. Exclude generated or vendored code in the policy on the base branch (`extend_exclude`)
   to stop this.
 - CFG-003 (REVIEW): changed source does not read as it executes: a lone carriage return or an unusual
   encoding declaration in Python, look-alike or escaped identifiers, or bidirectional control characters.
-- CFG-004 (REVIEW): an added or retargeted symlink leads to code or out of the repository, or a
-  submodule was added or moved. Caliper does not analyse what is behind a link.
+- CFG-004 (REVIEW): an added or retargeted symlink leads to code or out of the repository, the change
+  edits the text behind a link named like source, or a submodule was added or moved. Caliper does not analyse what is behind a link.
 
 The advisory profile is, per pillar, the harmonic mean of its scored metrics (0 if any is 0), and
 a composite `0.30 * Structure + 0.25 * Drift + 0.25 * Security + 0.20 * Integrity`. A metric that

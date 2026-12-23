@@ -26,7 +26,8 @@ from caliper.engines.taint.summary import matched
 
 # The engine reports one flow per sink. Each round hides the ones that were judged, so that
 # another value that reaches the same sink comes to light.
-_MAX_ROUNDS = 5
+_MAX_ROUNDS = 8
+_CROWDED = "more values reach this place than were followed"
 # How many functions a value is followed through after the first.
 _MAX_CALLS = 3
 
@@ -141,7 +142,7 @@ class Review:
         accepted: dict[tuple[object, ...], Reviewed] = {}
         contents = dict(self._contents)
         programs = self._programs
-        for _ in range(_MAX_ROUNDS):
+        for remaining in reversed(range(_MAX_ROUNDS)):
             cuts: dict[str, set[Span]] = {}
             again: dict[str, dict[str, Rule]] = {}
             for match in matches:
@@ -151,10 +152,13 @@ class Review:
                     accepted.setdefault(
                         match.key, Reviewed(match, certain=certain, note=judgement.reason)
                     )
+                elif judgement.cut and not remaining:
+                    # Another value may be behind this one, and nothing will look there.
+                    accepted.setdefault(match.key, Reviewed(match, certain=False, note=_CROWDED))
                 if judgement.cut:
                     cuts.setdefault(match.path, set()).update(judgement.cut)
                     again.setdefault(match.path, {})[match.rule.id] = match.rule
-            if not cuts:
+            if not cuts or not remaining:
                 break
             contents |= {p: _blanked(contents[p], sorted(cuts[p])) for p in cuts}
             programs = {**programs, **self._parsed({p: contents[p] for p in cuts})}

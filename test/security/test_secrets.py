@@ -155,6 +155,17 @@ def test_engine_baseline_holds_base_side_results(pull_request, fake):
     assert [i.digest for i in data.baseline] == [i.digest for i in data.issues]
 
 
+def test_token_as_target_of_a_new_link_is_verified(make_repo, fake):
+    repo = make_repo({"README": "x\n", "data": "x\n"})
+    token = fake.checksummed("ghp")
+    (repo.path / "note").symlink_to(token)
+    (repo.path / "plain").symlink_to("data")
+    repo.commit({}, "feat: links")
+    issues = data_of(SecretsEngine().run(build_pr_context(repo.path, "HEAD~1", "HEAD"))).issues
+    assert [(i.path, i.level, i.introduced) for i in issues] == [("note", Level.CRITICAL, True)]
+    assert token not in repr(issues)
+
+
 def test_engine_reports_nothing_to_scan_as_skipped(tree):
     assert SecretsEngine().run(tree({})).status.value == "skipped"
 

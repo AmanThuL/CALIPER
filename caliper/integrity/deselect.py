@@ -22,14 +22,17 @@ from caliper.config.loader import YAML_ERRORS
 from caliper.graph import syntax
 from caliper.graph.imports import load_jsonc
 from caliper.ingest.context import AnalysisContext
-from caliper.integrity import commands
+from caliper.integrity import commands, forced, support
 from caliper.integrity.expand import Workspace
+from caliper.integrity.expr import Expr
 from caliper.integrity.model import IntegrityReport, Issue
+from caliper.integrity.python_tests import py_expr
 from caliper.integrity.support import (
     JS_CONFIG,
     PYTEST_FILES,
     option_values,
     pytest_settings,
+    scannable,
     tokens,
 )
 from caliper.schema.v1_1 import Confidence
@@ -38,6 +41,8 @@ _IGNORE_KEYS = ("testPathIgnorePatterns", "testIgnore", "exclude")
 # Settings that say which files hold tests: glob, regular expression or directory.
 _GLOB_KEYS = ("testMatch", "include", "spec")
 _ROOT_KEYS = ("roots", "testDir", "dir")
+# Settings that say which tests of a file run, and how the pattern reads as an option.
+_NAME_KEYS = {"testNamePattern": "only", "grep": "only", "fgrep": "only", "grepInvert": "not"}
 _IRRELEVANT = ("node_modules", "dist", "build", "coverage", ".next", "out")
 _NAME_DEFAULTS = {"python_files": ("test_*.py", "*_test.py"), "python_classes": ("Test",),
                   "python_functions": ("test",)}  # fmt: skip
@@ -50,6 +55,18 @@ _NOT_RUNNING = frozenset(
      "--help"}
 )  # fmt: skip
 _CORE_PLUGINS = frozenset({"no:python", "no:unittest", "no:main", "no:runner", "no:terminal"})
+# List methods that leave every collected test in the list.
+_KEEPING = frozenset({"sort", "reverse", "append", "extend", "insert", "index", "count", "copy"})
+# Hooks that answer what a file, class or function holds.
+_COLLECTING = frozenset(
+    {"pytest_pycollect_makeitem", "pytest_pycollect_makemodule", "pytest_collect_file",
+     "pytest_collect_directory", "pytest_make_collect_report", "pytest_collection"}
+)  # fmt: skip
+_RUN_OPTIONS = {"markexpr": "marker", "keyword": "keyword", "deselect": "deselect",
+                "ignore": "ignore", "ignore_glob": "ignore"}  # fmt: skip
+_MARK_LOOKUP = re.compile(
+    r"'(\w+)' in \w+\.keywords|(?:get_closest_marker|iter_markers)\((?:name=)?'(\w+)'\)"
+)
 _MAX_STARS = 10
 _MAX_PATTERN = 200
 
@@ -193,7 +210,8 @@ def _script_selection(path: str, root: Node) -> _Selection:
             continue
         key = syntax.text(node.child_by_field_name("key")).strip("'\"")
         value = node.child_by_field_name("value")
-        if key not in (*_IGNORE_KEYS, *_GLOB_KEYS, *_ROOT_KEYS, "testRegex") or value is None:
+        known = (*_IGNORE_KEYS, *_GLOB_KEYS, *_ROOT_KEYS, *_NAME_KEYS, "testRegex")
+        if key not in known or value is None:
             continue
         around = _parents(node)
         # Coverage, bundling and dependency settings use the same words.
@@ -202,6 +220,9 @@ def _script_selection(path: str, root: Node) -> _Selection:
         found = _strings(value)
         if "projects" in around and key not in _IGNORE_KEYS and not _all_projects(node, key):
             continue  # the other projects still run the rest
+        if key in _NAME_KEYS:
+            selection.add("grep", (f"{_NAME_KEYS[key]} {text}" for text in found))
+            continue
         if not found or any(n.type in ("spread_element", "identifier") for n in _walk(value)):
             selection.unknown.add(key)
         selection.add(key, found)
@@ -234,8 +255,10 @@ def _data_selection(path: str, data: bytes) -> tuple[_Selection, dict[str, str]]
         values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
         if values:
             selection.add("exclude" if key == "ignore" else key, (str(v) for v in values))
-    if config.get("invert") and config.get("grep"):
-        selection.add("grep", (f"not {config['grep']}",))
+    for key, reading in _NAME_KEYS.items():
+        if isinstance(config.get(key), str):
+            word = "not" if config.get("invert") else reading
+            selection.add("grep", (f"{word} {config[key]}",))
     return selection, scripts
 
 
@@ -279,58 +302,200 @@ def _fragments(pattern: str) -> list[str]:
     return [f.strip("/") for f in parts if f.strip("./")]
 
 
-def _drops_tests(node: Node) -> bool:
-    """A statement of a collection hook that skips or removes collected tests."""
-    if node.type == "assignment":
-        return syntax.text(node.child_by_field_name("left")) == "items[:]"
-    if node.type != "call":
-        return False
-    function = syntax.text(node.child_by_field_name("function"))
-    owner, _, method = function.rpartition(".")
-    if method == "pytest_deselected" or (owner == "items" and method in ("remove", "pop", "clear")):
-        return True
-    arguments = node.child_by_field_name("arguments")
-    if method != "add_marker" or arguments is None:
-        return False
-    markers = {
-        syntax.text(n.child_by_field_name("attribute"))
-        for n in _walk(arguments)
-        if n.type == "attribute"
-    }
-    return bool(markers & {"skip", "skipif", "xfail"})
+class _Conftest:
+    """What a conftest or plugin module does to the tests that pytest collected."""
 
+    def __init__(self, path: str, root: Node) -> None:
+        self.directory = posixpath.dirname(path)
+        self.root = root
+        self.entries: set[Entry] = set()
+        self.hooks = 0  # places that drop or skip tests, whichever they are
+        self.functions = {
+            syntax.text(n.child_by_field_name("name")): n
+            for n in _walk(root)
+            if n.type == "function_definition"
+        }
 
-def _conftest_entries(path: str, root: Node) -> tuple[set[Entry], int]:
-    """``collect_ignore`` entries and the number of places a hook drops or skips tests."""
-    directory = posixpath.dirname(path)
-    entries: set[Entry] = set()
-    hooks = 0
-    for node in _walk(root):
-        if node.type in ("assignment", "augmented_assignment", "call"):
-            head = syntax.text(
-                node.child_by_field_name("left") or node.child_by_field_name("function")
-            )
-            if head.split(".")[0] in ("collect_ignore", "collect_ignore_glob"):
-                value = node.child_by_field_name("right") or node.child_by_field_name("arguments")
-                if value is not None:
-                    entries.update(
-                        ("ignore", posixpath.normpath(posixpath.join(directory, v)))
-                        for v in _strings(value)
-                    )
-        if node.type == "function_definition":
-            name = syntax.text(node.child_by_field_name("name"))
-            body = node.child_by_field_name("body")
+    def read(self) -> tuple[set[Entry], int]:
+        for node in _walk(self.root):
+            if node.type in ("assignment", "augmented_assignment", "call"):
+                self.setting(node)
+        for name, function in self.functions.items():
+            body = function.child_by_field_name("body")
             if body is None:
                 continue
-            if name == "pytest_collection_modifyitems":
-                hooks += sum(_drops_tests(n) for n in _walk(body))
-            elif name == "pytest_ignore_collect":
+            if not name.startswith("pytest_"):  # a fixture has the items as well
+                self.hooks += self.drops(function, set(), frozenset({name}))
+                continue
+            if name == "pytest_ignore_collect":
                 returns = sum(
                     n.type == "return_statement" and any(c.type == "true" for c in n.named_children)
                     for n in _walk(body)
                 )
-                hooks += returns or 1
-    return entries, hooks
+                self.hooks += returns or 1
+            if name in _COLLECTING:
+                self.hooks += sum(_collects_nothing(n, name) for n in _walk(body))
+            self.hooks += self.drops(function, {"items"}, frozenset({name}))
+        return self.entries, self.hooks
+
+    def setting(self, node: Node) -> None:
+        """``collect_ignore`` and options of the run set from code."""
+        head = syntax.text(node.child_by_field_name("left") or node.child_by_field_name("function"))
+        value = node.child_by_field_name("right") or node.child_by_field_name("arguments")
+        if value is None:
+            return
+        if head.split(".")[0] in ("collect_ignore", "collect_ignore_glob"):
+            self.entries.update(("ignore", _joined(self.directory, v)) for v in _strings(value))
+            return
+        if head == "setattr" and len(syntax.named(value)) == 3:
+            holder, name, value = syntax.named(value)
+            head = f"{syntax.text(holder)}.{py_expr(name).value}"
+        holder_name, _, option = head.rpartition(".")
+        if holder_name.rpartition(".")[2] != "option":
+            return
+        if option in _RUN_OPTIONS:
+            self.entries.update((_RUN_OPTIONS[option], v) for v in _strings(value))
+        elif option == "collectonly" and value.type == "true":
+            self.entries.add(("no-run", "collectonly"))
+
+    def drops(self, function: Node, lists: set[str], seen: frozenset[str]) -> int:
+        """Statements that take tests out of the list or mark them to be skipped.
+
+        ``lists``: the names of the list of collected tests in this function.
+        """
+        body = function.child_by_field_name("body")
+        found = 0
+
+        def is_list(node: Expr) -> bool:
+            rendered = node.render()
+            return rendered in lists or rendered.endswith("session.items")
+
+        for node in _walk(body) if body is not None else ():
+            if node.type in ("assignment", "augmented_assignment"):
+                left, right = (py_expr(node.child_by_field_name(f)) for f in ("left", "right"))
+                if left.kind == "name" and node.type == "assignment":
+                    lists |= {left.value} if is_list(right) else set()
+                    continue
+                grows = node.type == "augmented_assignment" and b"+=" in (node.text or b"")
+                for target in left.args if left.kind in ("tuple", "list") else (left,):
+                    whole = target.args[0] if target.kind == "index" else target
+                    if is_list(whole) and not grows and not self.keeps(right, body, is_list):
+                        found += 1
+            elif node.type == "delete_statement":
+                parts = [py_expr(c) for c in syntax.named(node)]
+                found += any(n.kind == "index" and is_list(n.args[0]) for p in parts for n in p.walk())  # fmt: skip
+            elif node.type == "call":
+                found += self.call(node, is_list, function, seen)
+        return found
+
+    def call(
+        self, node: Node, is_list: Callable[[Expr], bool], function: Node, seen: frozenset[str]
+    ) -> int:
+        in_hook = any(name.startswith("pytest_") for name in seen)
+        call = py_expr(node)
+        target, arguments = call.args[0], call.args[1:]
+        if target.kind == "attr":
+            if target.value == "pytest_deselected":
+                return 1
+            if target.value == "add_marker" and arguments and in_hook:
+                return self.marker(node, arguments[0], function)
+            unbound = target.args[0].render() == "list" and arguments[:1]
+            if is_list(arguments[0] if unbound else target.args[0]):
+                return target.value.strip("_") not in _KEEPING | {"len", "iter", "getitem"}
+        helper = self.functions.get(target.value) if target.kind == "name" else None
+        if helper is None or target.value in seen or not any(map(is_list, arguments)):
+            return 0
+        declared = helper.child_by_field_name("parameters")
+        names = [
+            re.split(r"[:=]", syntax.text(p))[0].strip() for p in syntax.named(declared)
+        ] if declared is not None else []  # fmt: skip
+        inside = {n for n, a in zip(names, arguments, strict=False) if is_list(a)}
+        return self.drops(helper, inside, seen | {target.value})
+
+    def marker(self, node: Node, marker: Expr, function: Node) -> int:
+        """``item.add_marker(skip)``, a deselection if only tests with some mark get it."""
+        if marker.kind == "name":
+            values = [
+                py_expr(n.child_by_field_name("right"))
+                for n in _walk(self.root)
+                if n.type == "assignment" and syntax.text(n.child_by_field_name("left")) == marker.value
+            ]  # fmt: skip
+            marker = values[0] if len(values) == 1 else marker
+        words = {p.value for p in marker.walk() if p.kind in ("attr", "str")}
+        if not words & {"skip", "skipif", "xfail"}:
+            return 0
+        holder = node.parent
+        while holder is not None and holder != function:
+            if holder.type == "if_statement":
+                condition = py_expr(holder.child_by_field_name("condition"))
+                found = _MARK_LOOKUP.search(condition.render())
+                if found and not any(p.value == "not" for p in condition.walk()):
+                    self.entries.add(("marker", f"not {found.group(1) or found.group(2)}"))
+                    return 0
+            holder = holder.parent
+        return 1
+
+    def keeps(self, value: Expr, body: Node | None, is_list: Callable[[Expr], bool]) -> bool:
+        """Whether a list holds every collected test, in whatever order."""
+        if is_list(value):
+            return True
+        if value.kind == "call" and value.callee() in ("sorted", "list", "reversed", "tuple"):
+            return len(value.args) > 1 and self.keeps(value.args[1], body, is_list)
+        if value.kind == "index":
+            return is_list(value.args[0]) and value.args[1].render() in ("slice<>", "slice<-1>")
+        parts = _summands(value)
+        return len(parts) > 1 and (_complementary(parts) or _filled(parts, body, is_list))
+
+
+def _collects_nothing(node: Node, hook: str) -> bool:
+    if node.type == "call":
+        return syntax.text(node.child_by_field_name("function")).endswith(".force_result")
+    if node.type != "return_statement" or not syntax.named(node):
+        return False
+    value = py_expr(syntax.named(node)[0])
+    if hook in ("pytest_collection", "pytest_make_collect_report"):
+        return value.kind != "none"  # pytest itself no longer collects
+    return value.kind in ("list", "tuple") and not value.args
+
+
+def _summands(value: Expr) -> list[Expr]:
+    if value.kind == "op" and value.value == "+" and len(value.args) == 2:
+        return [*_summands(value.args[0]), *_summands(value.args[1])]
+    return [value]
+
+
+def _complementary(parts: list[Expr]) -> bool:
+    """``[i for i in items if c] + [i for i in items if not c]``."""
+    if len(parts) != 2 or any(p.value != "list_comprehension" or len(p.args) != 3 for p in parts):
+        return False
+    one, other = (p.args[2].args[0] for p in parts)
+    if parts[0].args[:2] != parts[1].args[:2]:
+        return False
+    for yes, no in ((one, other), (other, one)):
+        if no == Expr("op", "not", (yes,)):
+            return True
+        if (yes.value, no.value) in (("in", "not in"), ("==", "!=")) and yes.args == no.args:
+            return True
+    return False
+
+
+def _filled(parts: list[Expr], body: Node | None, is_list: Callable[[Expr], bool]) -> bool:
+    """Lists that a loop fills, with an ``else`` for the tests that no condition is for."""
+    names = {p.value for p in parts if p.kind == "name"}
+    for loop in _walk(body) if body is not None else ():
+        if loop.type != "for_statement" or not is_list(py_expr(loop.child_by_field_name("right"))):
+            continue
+        item = syntax.text(loop.child_by_field_name("left"))
+        steps = syntax.named(loop.child_by_field_name("body") or loop)
+        if len(steps) != 1 or steps[0].type != "if_statement":
+            continue
+        clauses = [steps[0], *steps[0].children_by_field_name("alternative")]
+        blocks = [c.child_by_field_name("consequence") or c.child_by_field_name("body") for c in clauses]  # fmt: skip
+        last = [syntax.text(syntax.named(b)[-1]) for b in blocks if b is not None and syntax.named(b)]  # fmt: skip
+        added = {f"{n}.append({item})" for n in names}
+        if clauses[-1].type == "else_clause" and len(last) == len(clauses) and added >= set(last):
+            return True
+    return False
 
 
 def _matches(kind: str, value: str, test_files: list[str]) -> list[str]:
@@ -375,7 +540,11 @@ def _hits_existing(ctx: AnalysisContext, kind: str, value: str, test_files: list
         pattern = (
             rb"mark\." + name + rb"\b"
             if kind == "marker"
-            else rb"(?i:(def|class)\s+\w*" + name + rb")"
+            else rb"(?i:(def|class)\s++\w*"
+            + name
+            + rb"|\b(it|test|describe)[\w.]*+\(\s*+[\"'`][^\"'`\n]*"
+            + name
+            + rb")"
         )
         for path in before:
             if kind == "keyword" and word.lower() in path.lower():
@@ -441,7 +610,7 @@ def _effective(run: _Run, workspace: Workspace, directory: str) -> tuple[str, Ma
         data = workspace.read(path) if path in workspace.files else None
         if data is None:
             continue
-        settings = pytest_settings(name, data)
+        settings = pytest_settings(name, scannable(data))
         if settings is None:
             message = "test configuration could not be parsed"
             run.report.note("TIR_CONFIG_UNREADABLE", message, path)
@@ -545,7 +714,7 @@ def _selection(workspace: Workspace, path: str) -> tuple[_Selection, dict[str, s
         if ir is None:
             return _Selection(path), {}
         return _script_selection(path, ir.tree.root_node), {}  # type: ignore[attr-defined]
-    return _data_selection(path, data)
+    return _data_selection(path, scannable(data))
 
 
 def _chosen(selection: _Selection, path: str) -> bool:
@@ -602,7 +771,7 @@ def _script_config(run: _Run) -> None:
 
 def _automocks(workspace: Workspace, path: str) -> bool:
     data = workspace.read(path) if path in workspace.files else None
-    return bool(data and re.search(rb"\bautomock[\"']?\s*:\s*true", data))
+    return bool(re.search(rb"\bautomock[\"']?\s*+:\s*+true", scannable(data)))
 
 
 def _scripts(run: _Run, path: str, old: dict[str, str], new: dict[str, str]) -> None:
@@ -612,7 +781,7 @@ def _scripts(run: _Run, path: str, old: dict[str, str], new: dict[str, str]) -> 
             continue
         had, now = commands.of_script(before), commands.of_script(after)
         silenced = any(c.forced for c in now) and not any(c.forced for c in had)
-        removed = bool(had) and not now and re.match(r"\s*(echo|true|exit\s+0)\b", after)
+        removed = bool(had) and not now and re.match(r"(echo|true|exit\s+0)\b", after.strip())
         if silenced or removed:
             run.issue(
                 path,
@@ -648,24 +817,48 @@ def _narrowed(
 
 
 def _hooks(run: _Run) -> None:
-    """``conftest.py``: ignored paths and hooks that drop collected tests."""
-    for change in run.ctx.changes.values():
+    """``conftest.py`` and plugins: ignored paths and hooks that drop collected tests."""
+    changed = [c for c in run.ctx.changes.values() if c.path.endswith(".py") and c.status != "deleted"]  # fmt: skip
+    if not changed:
+        return
+    registered = support.entry_points(run.head)
+    plugins = registered | support.loaded(run.head)
+    for change in changed:
         path, old = change.path, change.old_path or change.path
-        if change.status == "deleted" or posixpath.basename(path) != "conftest.py":
+        if path not in plugins and posixpath.basename(path) != "conftest.py":
             continue
         module = run.head.ir(path)
         if module is None:
             continue
-        after, now = _conftest_entries(path, module.tree.root_node)  # type: ignore[attr-defined]
+        after, now = _Conftest(path, module.tree.root_node).read()  # type: ignore[attr-defined]
         before, had = set[Entry](), 0
         previous = run.base.ir(old) if old in run.base.files else None
         if previous is not None:
-            before, had = _conftest_entries(old, previous.tree.root_node)  # type: ignore[attr-defined]
+            before, had = _Conftest(old, previous.tree.root_node).read()  # type: ignore[attr-defined]
         for kind, value in sorted(after - before):
             run.entry(path, kind, value)
         if now > had:
             message = "conftest collection hook now skips or deselects tests"
             run.issue(path, message, "pytest collection hook")
+        if path in registered and not run.ctx.is_test(path):
+            _plugin(run, path, old)
+
+
+def _plugin(run: _Run, path: str, old: str) -> None:
+    """A plugin that the project installs forces success; the project may exist to do that."""
+
+    def hits(workspace: Workspace, file: str, lines: frozenset[int] | None) -> list[forced.Forced]:
+        module = workspace.ir(file) if file in workspace.files else None
+        if module is None:
+            return []
+        imports = workspace.imports(file) or {}
+        return list(forced.find(module, lines, imports, support=True, collected=True))
+
+    known = {(h.message, h.snippet) for h in hits(run.base, old, None)}
+    for hit in hits(run.head, path, run.ctx.changed_lines(path)):
+        if (hit.message, hit.snippet) not in known:
+            run.issue(path, hit.message, hit.snippet, "TIR-004", line=hit.line,
+                      confidence=Confidence.MEDIUM)  # fmt: skip
 
 
 def _commands(run: _Run) -> None:
@@ -744,6 +937,9 @@ def analyze(
         p for p in ctx.all_source_files() if ctx.is_test(p) and ctx.base_path(p) is not None
     ]
     run = _Run(ctx, base, head, report, test_files)
+    for path in ctx.changes:
+        if watches(path) and path in head.files and len(head.read(path) or b"") > support.MAX_TEXT:
+            report.note("TIR_CONFIG_UNREADABLE", "test configuration is too large to be read", path)
     _pytest(run)
     _hooks(run)
     _script_config(run)

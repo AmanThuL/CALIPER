@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from caliper.core.pipeline import analyze
+from caliper.engines.base import find_tool
 from caliper.ingest.context import build_pr_context
 from caliper.schema.v1_1 import Criticality, Verdict
 
@@ -98,3 +101,24 @@ def test_valid_syntax_caliper_cannot_parse_fails_open(make_repo, monkeypatch) ->
     report = gate(repo)
     assert report.incomplete[0].criticality is Criticality.SECURITY
     assert report.enforcement.exit_code == 3
+
+
+@pytest.mark.skipif(find_tool("biome") is None, reason="Biome is not installed")
+def test_valid_syntax_is_never_called_an_error(make_repo) -> None:
+    valid = "export type * from './a';\n"
+    hole = "for (\n// a\n// b\n// c\n  await using x of f()) { x; }\n"
+    repo = make_repo({"a.ts": valid, "b.ts": "const = 1;\n"})
+    repo.write_all({"a.ts": valid + "export const a = 1;\n", "b.ts": "const = 2;\n"})
+    [cause] = gate(repo).incomplete
+    assert cause.criticality is Criticality.ADVISORY
+    assert "has a syntax error: b.ts:1;" in cause.detail
+    assert (
+        "uses valid syntax that Caliper cannot parse; the rest was analysed: a.ts" in cause.detail
+    )
+
+    repo.write("hole.ts", hole)
+    report = gate(repo)
+    assert report.enforcement.exit_code == 3, "nothing has read the hole"
+    details = {c.criticality: c.detail for c in report.incomplete}
+    assert details[Criticality.SECURITY].startswith("uses valid syntax")
+    assert "a large part was not analysed: hole.ts" in details[Criticality.SECURITY]

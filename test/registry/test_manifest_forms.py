@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 
 import pytest
@@ -178,6 +179,9 @@ def test_a_name_completed_at_run_time_is_not_judged() -> None:
         {"pdm.lock": '[[package]]\nname = "wanted"\nversion = "1"\n'},
         {"pylock.toml": 'lock-version = "1.0"\n[[packages]]\nname = "wanted"\nversion = "1"\n'},
         {"reqs.txt": "wanted\n"},
+        {"pyproject.toml": '[tool.hatch.build.hooks.custom]\ndependencies = ["wanted"]\n'},
+        {"pyproject.toml": '[tool.hatch.build.targets.wheel.hooks.x]\ndependencies = ["wanted"]'},
+        {"pyproject.toml": '[tool.uv.extra-build-dependencies]\nx = [{requirement = "wanted"}]'},
         {"conda.yaml": "dependencies:\n  - python\n  - pip:\n    - wanted\n"},
     ],
 )
@@ -293,6 +297,52 @@ def test_catalog_references_mean_what_the_catalog_says() -> None:
 def test_less_common_npm_declarations(files: dict[str, str]) -> None:
     found = {d.name: d.kind for d in parse(files).declarations}
     assert found["wanted"] is SourceKind.REGISTRY
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"package.json": '{"dependencies": {"@std/wanted": "jsr:^1.0.8"}}'},
+        {"package.json": '{"dependencies": {"x": "jsr:@std/wanted@^1.0.8"}}'},
+        {"package.json": '{"overrides": {"a": {"@std/wanted@2": "jsr:3"}}}'},
+        {"package.json": '{"dependencies": {"x": "npm:@jsr/std__wanted@^1"}}'},
+        {"deno.json": '{"imports": {"x": "jsr:@std/wanted@^1/sub"}}'},
+        {"package-lock.json": '{"packages": {"node_modules/@std/wanted": {"name": '
+         '"@jsr/std__wanted", "resolved": "https://npm.jsr.io/~/11/@jsr/std__wanted/1.tgz"}}}'},
+        {"pnpm-lock.yaml": "packages:\n  '@jsr/std__wanted@1.0.8':\n    resolution: {integrity: x}"},
+        {"yarn.lock": '__metadata:\n  version: 8\n"@std/wanted@jsr:^1":\n'
+         '  resolution: "@std/wanted@jsr:1.0.8"\n'},
+    ],
+)  # fmt: skip
+def test_packages_of_jsr_are_none_of_npm(files: dict[str, str]) -> None:
+    (declaration,) = parse(files).declarations
+    assert declaration.name in ("@std/wanted", "@jsr/std__wanted")
+    assert declaration.kind is SourceKind.JSR
+
+
+def test_overrides_count_when_they_change_where_a_package_comes_from() -> None:
+    npm = '{"overrides": {"a": "^2", "b": {"c@1": "github:x/y"}, "p>@s/d": "https://x.io/d.tgz"}}'
+    assert names({"package.json": npm}) == {"c", "@s/d"}
+    uv = '[tool.uv]\noverride-dependencies = ["a>=2", "b @ https://x.io/b.whl"]\n'
+    assert names({"pyproject.toml": uv}) == {"b"}
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("bun.lock", '{"packages": {' + '\\"' * 50_000),
+        ("deno.json", "{" + "/* " * 50_000),
+        ("package.xml", "<package>" + "<name " * 50_000),
+        ("pnpm-lock.yaml", "a:\n  b" + ": {} " * 50_000 + "x\n"),
+        ("requirements.txt", "a b" + "\t" * 50_000 + "x\n" + "a " * 5_000 + "=\n"),
+        ("requirements.txt", "https://x.io/" + "-1" * 50_000 + "\n"),
+        ("setup.py", "setup(install_requires=['a" + " " * 50_000 + "%s' % v])\n"),
+    ],
+)
+def test_reading_takes_time_in_proportion_to_the_text(path: str, text: str) -> None:
+    started = time.process_time()
+    parse({path: text})
+    assert time.process_time() - started < 2
 
 
 def test_linked_packages_of_a_lockfile_are_local() -> None:

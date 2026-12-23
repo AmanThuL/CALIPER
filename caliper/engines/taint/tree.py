@@ -101,6 +101,14 @@ REWORKING = frozenset(
     ]
 )
 
+REQUEST_DATA = (
+    r"(?:(?:flask\.|self\.)?request\.(?:args|form|values|json|data|cookies|headers|view_args|GET"
+    r"|POST|COOKIES|query_params|path_params|match_info|get_json|get_data|query|body|params)\b"
+    r"|req\.(?:query|body|params|headers|cookies|args|form|GET|POST)\b"
+    r"|(?:ctx|c|context)\.req(?:uest)?\.(?:query|param|header|body|json|parseBody)\b)"
+)
+"""Text of an expression, without spaces, that reads what a client has sent."""
+
 text = syntax.text
 
 

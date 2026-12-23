@@ -13,6 +13,7 @@ from caliper.engines.base import EngineResult, EngineStatus
 from caliper.engines.codeql import CodeqlEngine
 from caliper.engines.secrets import SecretsEngine
 from caliper.engines.semgrep import SemgrepEngine
+from caliper.engines.staging import LintReport
 from caliper.schema.v1_1 import Criticality, MetricStatus
 
 HEADER = """\
@@ -310,6 +311,54 @@ def test_repeated_runs_are_identical(tree, svd, fake):
     files = {"web.py": HEADER + OLD + NEW, "k.pem": fake.pem()}
     first, second = (svd(tree(files)).model_dump_json() for _ in range(2))
     assert first == second
+
+
+# -- files that the security rules cannot read --------------------------------
+
+
+class _Biome:
+    """Reads every file."""
+
+    name = "biome"
+
+    def run(self, ctx):
+        return EngineResult(self.name, data=LintReport())
+
+
+_JSX = """\
+export interface Attributes {
+  innerHTML?: string
+  in?: string
+}
+export const x: number = 1
+"""
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "unread"),
+    [
+        ({}, _JSX, "line 3"),
+        ({"a.ts": _JSX}, _JSX.replace("= 1", "= 2"), None),  # the gap is not part of the change
+        ({"a.ts": _JSX}, _JSX.replace("in?: string", "in?: string | null"), "line 3"),
+    ],
+)
+def test_valid_syntax_that_the_rules_cannot_read_does_not_fail(
+    pull_request, svd, base, head, unread
+):
+    result = svd(pull_request(base, {"a.ts": head}), SemgrepEngine(), SecretsEngine(), _Biome())
+    assert result.status is MetricStatus.OK
+    assert [c.criticality for c in result.incomplete] == ([Criticality.ADVISORY] if unread else [])
+    notes = [n.message for n in result.notes if n.code == "SEMGREP_UNREAD_LINES"]
+    assert [n.endswith(unread or "") for n in notes] == ([True] if unread else [])
+
+
+@pytest.mark.parametrize(
+    ("path", "source"), [("a.py", "x = = 1\nimport os\nos.system(x)\n"), ("a.ts", _JSX)]
+)
+def test_a_file_that_no_other_parser_accepts_fails_closed(pull_request, svd, path, source):
+    result = svd(pull_request({}, {path: source}))
+    assert result.status is MetricStatus.INCOMPLETE
+    assert [c.criticality for c in result.incomplete] == [Criticality.SECURITY]
 
 
 # -- engine status -----------------------------------------------------------

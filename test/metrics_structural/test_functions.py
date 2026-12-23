@@ -64,13 +64,26 @@ def test_the_limit_itself_passes(change: Change) -> None:
     assert not of(result, "COC-001")
 
 
-def test_pure_deletion_inside_a_function_modifies_it(change: Change) -> None:
+def test_only_added_complexity_is_reviewed(change: Change) -> None:
     before = nested_ifs("hot", 7, tail="x += 2\n    return x")
-    after = before.replace("    x += 2\n", "")
-    ctx = change({"a.py": before + CALM}, {"a.py": after + CALM})
-    assert ctx.changed_lines("a.py") == frozenset()
-    [finding] = of(run(ctx, "CoC"), "COC-001")
-    assert "it was 28 at base" in finding.message
+    edits = {
+        "same": before.replace("x += 2", "x += 3"),
+        "deletion": before.replace("    x += 2\n", ""),
+        "simpler": before.replace("                            if x > 6:\n", "", 1),
+    }
+    for what, after in edits.items():
+        found = run(change({"a.py": before + CALM}, {"a.py": after + CALM}), "CoC").findings
+        assert [f.rule_id for f in found] == ["COC-002"], what
+        assert "it was 28 at base" in found[0].message
+    worse = before.replace("    x += 2\n", "    x += 2 if x else 3\n")
+    [finding] = of(run(change({"a.py": before}, {"a.py": worse}), "CoC"), "COC-001")
+    assert finding.value == 29 and "it was 28 at base" in finding.message
+
+
+def test_growing_past_the_limit_is_reviewed(change: Change) -> None:
+    head = nested_ifs("warm", 7)
+    [finding] = of(run(change({"a.py": WARM}, {"a.py": head}), "CoC"), "COC-001")
+    assert "it was 21 at base" in finding.message
 
 
 @pytest.mark.parametrize(
@@ -88,21 +101,22 @@ def test_edits_that_do_not_touch_the_code_of_a_function(change: Change, edit) ->
 
 
 def test_reformatting_and_moving_do_not_modify_a_function(change: Change) -> None:
-    reflowed = HOT.replace("        x += 1\n", "        x += (\n            1\n        )\n")
-    moved = change({"a.py": HOT + "\n\n" + CALM}, {"a.py": CALM + "\n\n" + HOT})
-    assert not of(run(moved, "CoC"), "COC-001")
+    long = long_function("long", 70)
+    reflowed = long.replace("v1 = 1\n", "v1 = (\n        1\n    )\n")
+    split = long.replace("def long():", "def long(\n):")
+    head = {"moved": CALM + "\n\n" + long, "split": split + "\n\n" + CALM}
+    for what, after in head.items():
+        ctx = change({"a.py": long + "\n\n" + CALM}, {"a.py": after})
+        assert not run(ctx, "FLOC").findings, what
     # Parentheses are tokens, so this one counts.
-    assert of(run(change({"a.py": HOT}, {"a.py": reflowed}), "CoC"), "COC-001")
-    split = HOT.replace("def hot(x):", "def hot(\n    x\n):")
-    assert not of(run(change({"a.py": HOT}, {"a.py": split}), "CoC"), "COC-001")
+    assert run(change({"a.py": long}, {"a.py": reflowed}), "FLOC").findings
 
 
-def test_dedenting_a_line_modifies_a_function(change: Change) -> None:
-    before = nested_ifs("hot", 7, tail="if x:\n        x = 1\n        if x:\n            x = 2")
-    after = before.replace("        if x:\n            x = 2", "    if x:\n        x = 2")
-    result = run(change({"a.py": before}, {"a.py": after}), "CoC")
-    [finding] = of(result, "COC-001")
-    assert "at base" in finding.message
+def test_indenting_a_line_modifies_a_function(change: Change) -> None:
+    before = nested_ifs("hot", 7, tail="if x:\n        x = 1\n    if x:\n        x = 2")
+    after = before.replace("    if x:\n        x = 2", "        if x:\n            x = 2")
+    [finding] = of(run(change({"a.py": before}, {"a.py": after}), "CoC"), "COC-001")
+    assert "it was 30 at base" in finding.message
 
 
 def test_deleting_the_function_after_it_does_not_modify_it(change: Change) -> None:
@@ -285,13 +299,49 @@ def test_moving_does_not_excuse_other_code(change: Change) -> None:
     base = {"big.py": CALM + LEGACY, "test/test_big.py": nested_ifs("helper", 7)}
     changes = {
         "a copy": {"small.py": LEGACY},
-        "an edit": {"big.py": CALM, "small.py": LEGACY.replace("x += 1", "x += 2")},
+        "a new branch": {
+            "big.py": CALM,
+            "small.py": LEGACY.replace("x += 1", "x += 2 if x else 3"),
+        },
         "two arrivals": {"big.py": CALM, "small.py": LEGACY, "other.py": LEGACY},
         "out of a test": {"test/test_big.py": None, "small.py": nested_ifs("helper", 7)},
     }
     for what, head in changes.items():
         found = of(run(change(base, head), "CoC"), "COC-001")
         assert len(found) == 1, what
+
+
+def test_a_rewritten_function_keeps_its_history(change: Change) -> None:
+    edited = LEGACY.replace("x += 1", "x += 2")
+    renamed = edited.replace("def legacy", "def modern")
+    for what, base, head in (
+        ("moved", {"a.py": CALM + LEGACY}, {"a.py": CALM, "b.py": edited}),
+        ("renamed", {"a.py": CALM + LEGACY}, {"a.py": CALM + renamed}),
+        ("both", {"a.py": CALM + LEGACY}, {"a.py": CALM, "b.py": renamed}),
+        ("callback", {"a.ts": callbacks(6, 7)}, {"a.ts": callbacks(3, 6, 7).replace("n++", "n--")}),
+    ):
+        found = run(change(base, head), "CoC").findings
+        assert "COC-001" not in [f.rule_id for f in found], what
+
+
+def callbacks(*depths: int) -> str:
+    """Anonymous functions, which all have the same name."""
+    return "".join(
+        "on(function (n) {\n" + "".join(f"if (n > {i}) {{\n" for i in range(depth)) + "n++;\n"
+        "}\n" * depth + "});\n"
+        for depth in depths
+    )
+
+
+def test_a_name_or_a_copy_does_not_make_room_for_a_new_function(change: Change) -> None:
+    other = LEGACY.replace("x >", "len(y) ==").replace("(x)", "(y)").replace("x += 1", "y = []")
+    for what, base, head in (
+        ("name freed by a move", {"a.py": LEGACY}, {"a.py": other, "b.py": LEGACY}),
+        ("name freed by renaming", {"a.py": LEGACY}, {"a.py": LEGACY.replace("legacy", "old") + other}),
+        ("unrelated function", {"a.py": CALM + LEGACY}, {"a.py": CALM, "b.py": other}),
+        ("copied callback", {"a.ts": callbacks(7)}, {"a.ts": callbacks(7, 7)}),
+    ):  # fmt: skip
+        assert len(of(run(change(base, head), "CoC"), "COC-001")) == 1, what
 
 
 def test_moving_a_method_into_a_class_is_not_new(change: Change) -> None:

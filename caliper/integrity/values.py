@@ -15,7 +15,7 @@ _PLAIN_TYPES = frozenset(
     {"str", "String", "bytes", "bytearray", "tuple", "list", "set", "frozenset", "Array", "Date",
      "date", "datetime", "time", "timedelta", "Set", "UUID", "Path"}
 )  # fmt: skip
-_CONSTRUCTOR = re.compile(r"^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$")
+_CONSTRUCTOR = re.compile(r"^[A-Z](?=[A-Z0-9]*[a-z])[A-Za-z0-9]*$")
 _FROZEN = frozenset({"MappingProxyType", "freeze", "frozendict", "OrderedDict"})
 _MAPPINGS = frozenset({"dict", "Map", "fromEntries"}) | _FROZEN
 _NUMERIC = re.compile(r"-?\d[\d_]*(\.\d+)?")
