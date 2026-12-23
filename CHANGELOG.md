@@ -24,6 +24,8 @@ shadow mode.
   deserialisation, is a BLOCK rule that ships with `enforced: false` and so asks for review: on code
   it had not seen, its precision was 84 %. Path traversal, SSRF and cross-site scripting are REVIEW,
   also with a proven path. Open redirects are warnings.
+- TIR-001, confirmed test hacks, is a BLOCK rule that ships with `enforced: false`: it proved 6 of 36
+  such hacks that it had not seen. Weakened, skipped and replaced tests ask for review.
 - Reports say which findings would block but are not enforced. In SARIF these are warnings.
 - PHR-001 blocks a declared package that its registry does not have and nothing explains. PHR-007
   asks for review where that is not proven: an undeclared import, a name that only the change itself

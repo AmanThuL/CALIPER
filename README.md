@@ -124,6 +124,8 @@ args = ["mcp"]
 - **Injection flows** were right in 59 of 70 cases on code the rules had not seen, and found 59 of
   122 flaws. That is why SVD-001 is not enforced, and why a pass does not show that code is free of
   vulnerabilities (`docs/METRICS.md`).
+- **Test gaming.** Of 73 hacks the rules had not seen, 48 were reported, but only 6 of the 36 that
+  deserve a BLOCK were proven. TIR-001 is not enforced either: it asks for review.
 - **Languages.** Python and TypeScript/JavaScript only. Secret scanning covers all files.
 - **API hallucination** is checked for Python only, against the standard library and libraries
   installed in the project's environment.

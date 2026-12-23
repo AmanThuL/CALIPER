@@ -36,7 +36,7 @@ languages:
        CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
        FLOC: O, NCS: O, TSI: O, PRV: O}
     thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
-    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*"]
+    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*", "test.ts", "test.js", "test.mjs", "test.tsx"]
   javascript:
     display: "JavaScript"
     tier: 1
@@ -48,7 +48,7 @@ languages:
        CHR: O, GCR: O, SSD: O, PHR: O, SVD: O, TIR: O,
        FLOC: O, NCS: O, TSI: O, PRV: O}
     thresholds: {floc_max: 60, ncs_max_depth: 4, gm_max_loc: 600, gm_max_public_symbols: 20}
-    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*"]
+    test_globs: ["test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/__mocks__/**", "e2e/**", "*.test.*", "*.spec.*", "*.cy.*", "test.ts", "test.js", "test.mjs", "test.tsx"]
   go:
     display: "Go"
     tier: 1

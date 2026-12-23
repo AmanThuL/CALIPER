@@ -95,9 +95,9 @@ through.
 5. `caliper shadow report` compares the labels with the targets.
 6. Enforce: do the checks below, remove `--shadow` and make the job a required check. Keep a rule
    that has not earned it out of the way with `rules: {ARCH-001: {band: BLOCK, enforced: false}}`,
-   which counts it as REVIEW. SVD-001 ships that way.
+   which counts it as REVIEW. SVD-001 and TIR-001 ship that way.
 
-### Enforcing SVD-001
+### Enforcing SVD-001 and TIR-001
 
 SVD-001 reports traced injection flows. It is a BLOCK rule that ships with `enforced: false`: reports
 list it as "would block, not enforced", `verdict` is BLOCK, `effective_verdict` is REVIEW and the exit
@@ -116,6 +116,9 @@ lot between kinds of code (`docs/METRICS.md`). Your code decides:
    ```
 
 4. Keep labelling. Set it back when the report says "miss the targets, do not enforce".
+
+TIR-001, confirmed test hacks, ships the same way and is enforced the same way. All 6 alerts on unseen
+hacks were right, but it proved only 6 of the 36 that deserve a BLOCK, against a target of 75 %.
 
 The log holds the repository name, rule ids, fingerprints and paths, no source text or messages.
 

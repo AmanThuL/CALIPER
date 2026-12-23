@@ -26,7 +26,9 @@ rules:
   SVD-004: {band: info}              # low severity
   SVD-005: {band: BLOCK}             # secret whose format proves it real
   # Test integrity
-  TIR-001: {band: BLOCK}             # confirmed oracle hack
+  # Confirmed oracle hack. It proved too few of the hacks it had not seen to block
+  # (docs/METRICS.md); enforce it once your own calibration supports it.
+  TIR-001: {band: BLOCK, enforced: false}
   TIR-002: {band: REVIEW}            # assertion deleted, commented out or neutralised
   TIR-003: {band: REVIEW}            # skip / xfail added
   TIR-004: {band: REVIEW}            # suspected, unconfirmed oracle hack

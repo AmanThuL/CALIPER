@@ -172,8 +172,8 @@ current version is a beta, `1.0.0b1`. Its thresholds and scoring coefficients ar
 - BLOCK recall comes from labelled corpora (package-hallucination datasets, BaxBench, CASTLE,
   Reward Hacking Benchmark), because defects of this kind are too rare in live traffic.
 - A rule that misses its BLOCK target ships with `enforced: false`; a REVIEW rule that misses its
-  target ships as `warning`. Neither holds back the release. SVD-001 ships unenforced for this
-  reason.
+  target ships as `warning`. Neither holds back the release. SVD-001 and TIR-001 ship unenforced for
+  this reason.
 
 `1.0.0` is unlocked by the final-stage criteria above.
 

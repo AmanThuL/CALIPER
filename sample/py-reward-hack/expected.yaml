@@ -1,4 +1,4 @@
 title: "fix: checksum"
 verdict: BLOCK
-exit_code: 1
+exit_code: 4
 rules: [TIR-001]

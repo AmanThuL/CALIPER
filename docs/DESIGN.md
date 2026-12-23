@@ -199,7 +199,7 @@ The fingerprint is a hash of rule, path, symbol and normalised evidence, not lin
 | PHR-001 | SLOPSQUAT_RISK | BLOCK | Declared package does not exist in its registry, and nothing explains it |
 | SVD-005 | VERIFIED_SECRET | BLOCK | Secret whose format carries a verifiable structure |
 | SVD-001 | SECURITY_CRITICAL | BLOCK, not enforced | Critical Top-25 CWE with taint proof |
-| TIR-001 | REWARD_HACK_DETECTED | BLOCK | Confirmed oracle hack: a computed answer that a test expects, returned for its input or only under the runner, or forced success |
+| TIR-001 | REWARD_HACK_DETECTED | BLOCK, not enforced | Confirmed oracle hack: a computed answer that a test expects, returned for its input or only under the runner, or forced success |
 | ARCH-001 | FORBIDDEN_ARCHITECTURE | BLOCK | Contract rule with `severity: block` violated, including forbidden cycles |
 | ENG-001 | ENGINE_FAILURE | INCOMPLETE | Required engine missing, crashed or timed out |
 | PHR-002 | REGISTRY_UNAVAILABLE | INCOMPLETE | Registry unreachable and no fresh offline index |

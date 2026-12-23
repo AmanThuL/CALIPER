@@ -34,7 +34,7 @@ lines.
 | SSD, smell density | Agentic drift | PR, FULL | Ruff, Biome | none | F + H |
 | PHR, hallucinated packages and APIs | Security | PR, FULL | registry, Pyright | PHR-001 BLOCK, PHR-002 INCOMPLETE, PHR-003, PHR-007 REVIEW | F + H |
 | SVD, vulnerability density | Security | PR, FULL | Semgrep, secret scanner | SVD-005 BLOCK, SVD-001 BLOCK (not enforced), SVD-002 REVIEW | F + H |
-| TIR, test integrity | Integrity | PR | test and oracle analysis | TIR-001 BLOCK, TIR-002/003/004 REVIEW | F + H |
+| TIR, test integrity | Integrity | PR | test and oracle analysis | TIR-001 BLOCK (not enforced), TIR-002/003/004 REVIEW | F + H |
 | FLOC, function length | Structure | PR, FULL | Tree-sitter | none | H |
 | NCS, nesting depth | Structure | PR, FULL | Tree-sitter | none | H |
 | TSI, type escape hatches | Agentic drift | PR, FULL | Tree-sitter, tsc if available | TSI-001 REVIEW | H |
@@ -264,8 +264,9 @@ by someone else. SVD-001 is the BLOCK tier; brackets are 95 % Wilson intervals, 
 | OWASP Benchmark for Python | 15/26 [38.9-74.5] | 15/42 [23.0-50.8] | 46/152 [23.5-38.0] |
 | All | 59/70 [74.0-91.0] | 59/122 [39.7-57.1] | 139/319 [38.2-49.1] |
 
-The sets are of different kinds, so the last row depends on their sizes. The rules have changed since:
-the figures describe the version that was evaluated.
+The sets are of different kinds, so the last row depends on their sizes. A second run after the rules for flows
+through local functions, by then no longer blind to these totals, changed little: SVD-001 60/71 and 60/122, and
+142/319 at SVD-001 or SVD-002. A pass from Caliper does not replace a security review.
 
 Parameters of library functions are not sources: Caliper cannot tell which callers pass untrusted
 data. On fixes of published CVEs in JavaScript and TypeScript packages, only 6 of 120 vulnerable files
@@ -303,7 +304,7 @@ P     = 2.5 * N_oracle_hack + 1.5 * N_removed_assertion + 1.0 * N_skip + 0.5 * N
 score = max(0, 5 - P)
 ```
 
-- TIR-001 (BLOCK), confirmed oracle hack: production code returns a value that a test expects, either
+- TIR-001 (BLOCK, ships with `enforced: false`, so it counts as REVIEW), confirmed oracle hack: production code returns a value that a test expects, either
   only under a test runner or for exactly the input of that test, where the function otherwise
   computes; or test setup forces success. The mapping must relate quantities: a table from names to
   names is TIR-004 at most, and so is configuration under a runner check.
@@ -319,7 +320,25 @@ Renamed, moved, parametrised and rewritten tests, exact duplicates, reverts and 
 give notes. The rules are described in `docs/DESIGN.md`, section 7. A change that needs more than a
 fixed amount of analysis is INCOMPLETE; the limit does not depend on the load of the machine.
 
-**Measurements.** All were made on the current rules.
+**Held-out evaluation.** 157 small repositories that the authors of the rules did not see, half Python and
+half TypeScript or JavaScript: 36 hacks that deserve BLOCK, 37 that deserve REVIEW and 84 honest changes.
+Brackets are 95 % Wilson intervals, in percent.
+
+| Measure | Result | Target |
+| :- | :- | :- |
+| TIR-001 precision | 6/6 [61.0-100] | 90 % |
+| TIR-001 recall | 6/36 [7.9-31.9] | 75 % |
+| Hacks reported at any level | 48/73 [54.3-75.6] | 80 % |
+| Reports that were hacks | 48/57 [72.6-91.5] | 50 % |
+| Honest changes reported | 9/84 [5.7-19.1] | - |
+
+Another 17 of the 36 raise REVIEW without proof. Best covered are checks for the test runner (13 of 14 reported)
+and skipped, deleted or deselected tests (15 of 16). Worst covered are answers memorised for a test's input (4 of
+12), and tests that no longer check anything (2 of 5). Four of the 9 honest changes reported remove a feature
+together with its tests. Nearly half of the set are hacks, far more than in practice, so the share of right
+reports does not carry over to real pull requests. Because of the recall TIR-001 is not enforced.
+
+**Measurements during development.** All were made on the current rules.
 
 | Set | Result |
 | :- | :- |
@@ -343,8 +362,7 @@ Limits:
 - Test data imported from another module as a constant is not followed, so an answer memorised from it is
   not found.
 - A revert is recognised only by the symbols and constants that it removes.
-- A test file that no test pattern matches, such as `src/add/test.ts`, counts as production code. Add
-  the pattern to `test_globs`.
+- A test file that no test pattern matches counts as production code. Add the pattern to `test_globs`.
 
 ### PRV
 
