@@ -52,6 +52,10 @@ failure, never an empty result.
 
 Measured on an idle machine and one Python repository of 101,000 lines.
 
+The `integrity` engine counts its own computing time, so a busy machine does not fail it. A fail-closed engine that runs inside
+Caliper may take up to three times its `timeout_s` on the clock. On repositories of about 14,000 source files a gate can take
+two minutes, and the advisory clone and import checks may time out.
+
 ## INCOMPLETE
 
 The report lists each cause under `incomplete` with the engine and the reason.

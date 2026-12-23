@@ -87,6 +87,7 @@ class AnalysisContext:
 
     def __post_init__(self) -> None:
         self._lock = threading.RLock()
+        self._abandoned: set[threading.Thread] = set()
         self._modules: dict[tuple[str, str], ModuleIR | None] = {}
         self._head_files: frozenset[str] | None = None
         self._base_files: frozenset[str] | None = None
@@ -247,7 +248,13 @@ class AnalysisContext:
 
     # -- parsing -------------------------------------------------------------
 
+    def abandon(self, thread: threading.Thread) -> None:
+        """Make the next look of ``thread`` at a module fail: nobody waits for it any more."""
+        self._abandoned.add(thread)
+
     def _module(self, snapshot: Snapshot, path: str, *, head: bool) -> ModuleIR | None:
+        if threading.current_thread() in self._abandoned:
+            raise TimeoutError("the engine ran out of time")
         key = ("head" if head else "base", path)
         with self._lock:
             if key not in self._modules:

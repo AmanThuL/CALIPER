@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from tree_sitter import Node, Tree
 
 from caliper.graph import syntax
-from caliper.graph.frontend import grammar_for, is_test_path
+from caliper.graph.frontend import grammar_for, is_declaration, is_test_path
 from caliper.graph.ir import ClassIR, FunctionIR, ModuleIR
 from caliper.graph.python_frontend import dotted_name, module_symbols
 
@@ -1049,7 +1049,7 @@ def find_dead_code(
 
     spans: list[DeadSpan] = []
     for path, module in sorted(targets.items()):
-        if path.endswith((".pyi", ".d.ts", ".d.mts", ".d.cts")):
+        if is_declaration(path):
             continue
         refs = collected[path]
         test = is_test(path)

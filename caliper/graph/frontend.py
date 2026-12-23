@@ -40,6 +40,11 @@ def is_test_path(path: str) -> bool:
     return _TEST_FILE.search(path) is not None
 
 
+def is_declaration(path: str) -> bool:
+    """Whether a file only declares types, so that none of it runs."""
+    return path.endswith((".pyi", ".d.ts", ".d.mts", ".d.cts"))
+
+
 def language_of(path: str) -> Lang | None:
     dot = path.rfind(".")
     return _LANGUAGES.get(path[dot:].lower()) if dot >= 0 else None

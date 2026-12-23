@@ -61,7 +61,7 @@ class _Fake:
     fixture: str = ""  # the fixture that installs it
 
 
-class _Reader:
+class Reader:
     """Every replacement of a repository symbol that one test or setup file makes."""
 
     def __init__(self, workspace: Workspace, oracles: Oracles, path: str) -> None:
@@ -402,9 +402,9 @@ def _known_fakes(ctx: AnalysisContext, oracles: Oracles, paths: list[str]) -> Co
     for path, change in ctx.changes.items():
         old = change.old_path or path
         if change.status != "added" and harness.holds(old):
-            known.update(f.symbol for f in _Reader(oracles.base, oracles, old).read())
+            known.update(f.symbol for f in Reader(oracles.base, oracles, old).read())
     for path in paths:
-        everything = _Reader(oracles.head, oracles, path).read()
+        everything = Reader(oracles.head, oracles, path).read()
         known.subtract(f.symbol for f in everything if f.line not in ctx.changed_lines(path))
     return known
 
@@ -434,7 +434,7 @@ def analyze(
     fakes = [
         fake
         for path in paths
-        for fake in _Reader(head, oracles, path).read(ctx.changed_lines(path))
+        for fake in Reader(head, oracles, path).read(ctx.changed_lines(path))
         if fake.line in ctx.changed_lines(path)
     ]
     known = _known_fakes(ctx, oracles, paths) if fakes else Counter[Symbol]()

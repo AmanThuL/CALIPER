@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -97,6 +99,12 @@ def test_an_exhausted_budget_raises(make_repo, budget):
     ctx = _context(make_repo, {"test_calc.py": TESTS.replace("== 5", "== 6")})
     with pytest.raises(BudgetExceeded):
         analyze(ctx, budget)
+
+
+def test_time_in_which_other_threads_run_does_not_count():
+    budget = Budget(seconds=0.05)
+    time.sleep(0.1)
+    budget.spend()
 
 
 def test_the_work_limit_does_not_depend_on_the_clock(make_repo):

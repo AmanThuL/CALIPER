@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from tree_sitter import Node
 
 from caliper.graph import syntax
+from caliper.graph.frontend import is_declaration
+from caliper.graph.ir import ModuleIR
 from caliper.ingest.context import AnalysisContext
 from caliper.integrity.expand import Workspace
 from caliper.integrity.model import Check, TestModule
@@ -20,9 +22,14 @@ _SYNTAX = {"__del__": "del", "__enter__": "with", "__aenter__": "with", "__iter_
 _PLACEHOLDER = re.compile(r"\$?\{[^{}]*\}")
 
 
+def _parsed(workspace: Workspace, path: str) -> ModuleIR | None:
+    """A file whose content a test could depend on."""
+    return workspace.ir(path) if path in workspace.files and not is_declaration(path) else None
+
+
 def definitions(workspace: Workspace, path: str) -> tuple[set[str], set[str]]:
     """(top-level names, member names) a production file defines."""
-    ir = workspace.ir(path) if path in workspace.files else None
+    ir = _parsed(workspace, path)
     if ir is None:
         return set(), set()
     top: set[str] = set(ir.public_symbols)
@@ -37,7 +44,7 @@ def definitions(workspace: Workspace, path: str) -> tuple[set[str], set[str]]:
 
 def literals(workspace: Workspace, path: str) -> list[str]:
     """String constants of a production file, docstrings excluded, templates in pieces."""
-    ir = workspace.ir(path) if path in workspace.files else None
+    ir = _parsed(workspace, path)
     if ir is None:
         return []
     found: list[str] = []

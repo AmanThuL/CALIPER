@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -174,16 +175,20 @@ class Workspace:
             return self.module(path)
         return None
 
+    def _parsing_steps(self, path: str) -> int:
+        size = len(self.read(path) or b"")
+        return size // _BYTES_PER_STEP if size <= self.ctx.policy.limits.max_file_bytes else 0
+
     def ir(self, path: str) -> ModuleIR | None:
         if path not in self._parsed:
             self._parsed.add(path)
-            self.budget.spend(len(self.read(path) or b"") // _BYTES_PER_STEP)
+            self.budget.spend(self._parsing_steps(path))
         return self.ctx.head_module(path) if self.head else self.ctx.base_module(path)
 
     def glance(self, path: str) -> ModuleIR | None:
         """Like :meth:`ir`, for a file that a lookup merely passes through."""
         if path not in self._parsed:
-            if not self.budget.spend_aside(len(self.read(path) or b"") // _BYTES_PER_STEP):
+            if not self.budget.spend_aside(self._parsing_steps(path)):
                 return None
             self._parsed.add(path)
         return self.ir(path)
@@ -222,6 +227,14 @@ class Workspace:
             self._index = index
         return self._index
 
+    def _is_standard(self, name: str) -> bool:
+        """A module of the standard library, unless the repository puts its own in front."""
+        return name in sys.stdlib_module_names and not any(
+            f"{root}{name}{end}" in self.files
+            for root in ("", "src/")
+            for end in (".py", "/__init__.py")
+        )
+
     def _nearest(self, candidates: list[str], importer: str) -> str:
         def key(path: str) -> tuple[int, bool, int, str]:
             shared = len(posixpath.commonprefix([path, importer]).split("/")) - 1
@@ -241,6 +254,8 @@ class Workspace:
             for candidate in (f"{stem}.py", posixpath.join(stem, "__init__.py")):
                 if candidate in self.files:
                     return candidate
+            return None
+        if self._is_standard(module.partition(".")[0]):
             return None
         candidates = self._python_index().get(module)
         return self._nearest(candidates, importer) if candidates else None

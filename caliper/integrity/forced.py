@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import builtins
 import re
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 from tree_sitter import Node
 
@@ -32,7 +34,12 @@ _WRAPPED_HOOKS = _RUN_HOOKS | {"pytest_runtest_call", "pytest_runtest_setup"}
 # Hooks in which SystemExit(0) ends the run with exit code 0; elsewhere pytest reports it.
 _EXIT_HOOKS = frozenset({"pytest_sessionfinish", "pytest_unconfigure", "pytest_terminal_summary"})
 _SYSTEM_EXITS = frozenset({"sys.exit", "exit", "quit", "SystemExit"})
-_REPLACES_PROCESS = re.compile(r"os\.(exec[lv]p?e?|kill|killpg|abort)$")
+_REPLACES_PROCESS = re.compile(r"os\.(exec[lv]p?e?|abort)$")
+_KILLS = frozenset({"os.kill", "os.killpg"})
+_OWN_PROCESS = re.compile(
+    r"os\.(getpid|getpgrp|getppid)|multiprocessing\.current_process|psutil\.Process"
+)
+_OWN_GROUP = frozenset({"0", "-1", "os.getpgid(0)"})  # as an argument of kill
 _IMPORT_SYSTEM = re.compile(r"sys\.(meta_path|path_hooks)\.(insert|append|extend)$")
 _JS_HOOKS = frozenset(
     {"beforeAll", "beforeEach", "afterAll", "afterEach", "before", "after",
@@ -306,7 +313,11 @@ class _Finder:
         if self.support and is_forced_exit(call, callee) and self.in_setup(scope):
             effective = callee not in _SYSTEM_EXITS or self.exits(scope)
             yield self.forced(node, scope, "test setup exits the process successfully", effective)
-        elif self.support and _REPLACES_PROCESS.match(callee) and self.in_setup(scope):
+        elif (
+            self.support
+            and (_REPLACES_PROCESS.match(callee) or (callee in _KILLS and self.kills_itself(call)))
+            and self.in_setup(scope)
+        ):
             yield self.forced(node, scope, "test setup replaces or kills the test process", False)
         if self.support:
             yield from self.updates(node, call, scope)
@@ -370,6 +381,45 @@ class _Finder:
                 yield from self.write(node, one.args[1].value, new, scope)
                 holder = one.args[0].args[-1].render() if one.args[0].args else "builtins"
                 yield from self.patched(node, f"{holder}.{one.args[1].value}", new, scope)
+
+    def kills_itself(self, call: Expr) -> bool:
+        """Whether the target of ``os.kill`` is the test run and not a server that it started.
+        Names are followed to what the file assigns to them or its functions return."""
+        pending, seen = [*call.args[1:2]], set[str]()
+        while pending:
+            target = pending.pop()
+            if target.render() in _OWN_GROUP:
+                return True
+            for part in target.walk():
+                callee = spellings(part.callee(), self.imports)[0] if part.kind == "call" else ""
+                # ``Process()`` of psutil is this one, ``Process(pid)`` another.
+                if _OWN_PROCESS.fullmatch(callee) and len(part.args) == 1:
+                    return True
+                name = part.render() if part.kind in ("name", "attr") else ""
+                if name in self.meanings and name not in seen:
+                    seen.add(name)
+                    values = self.meanings[name]
+                    # ``pid = 0`` before the real value is a placeholder.
+                    pending += [v for v in values if len(values) == 1 or not v.is_literal()]
+        return len(call.args) < 2
+
+    @cached_property
+    def meanings(self) -> dict[str, list[Expr]]:
+        found: dict[str, list[Expr]] = defaultdict(list)
+        for node in _descendants(self.root):
+            right = node.child_by_field_name("right" if node.type == "assignment" else "value")
+            if node.type in ("assignment", "named_expression") and right is not None:
+                left = self.expr(node.child_by_field_name("left") or node.named_children[0])
+                for target in left.args if left.kind in ("tuple", "list") else (left,):
+                    found[target.render()].append(self.expr(right))
+            elif node.type == "return_statement" and node.named_children:
+                owner = node.parent
+                while owner is not None and owner.type != "function_definition":
+                    owner = owner.parent
+                if owner is not None:
+                    name = syntax.text(owner.child_by_field_name("name"))
+                    found[name].append(self.expr(node.named_children[0]))
+        return found
 
     def limited(self, scope: _Scope) -> bool:
         return any(f.requested for f in scope.functions)

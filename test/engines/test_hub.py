@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -102,6 +103,40 @@ def test_engine_exceeding_its_budget_times_out(tmp_path, monkeypatch) -> None:
     release.set()
     assert result.status is EngineStatus.TIMEOUT and result.data is None
     assert hub.run("ruff") is result
+
+
+def test_only_an_engine_that_must_not_fail_outlasts_the_others(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(hub_module, "_GRACE_S", 0.0)
+    policy = "engines: {clones: {timeout_s: 0.2}, integrity: {timeout_s: 0.2}}"
+
+    def slow(name):
+        def action():
+            time.sleep(0.35)
+            return EngineResult(name)
+
+        return Fake(name, action)
+
+    hub = EngineHub(context(tmp_path, policy), [slow("clones"), slow("integrity")])
+    results = hub.run_many(["clones", "integrity"])
+    assert results["clones"].status is EngineStatus.TIMEOUT
+    assert results["integrity"].status is EngineStatus.OK
+
+
+def test_an_engine_that_timed_out_stops_at_the_next_file(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(hub_module, "_GRACE_S", 0.0)
+    ctx, stopped = context(tmp_path, "engines: {clones: {timeout_s: 0.1}}"), threading.Event()
+
+    def parse_for_ever():
+        try:
+            while True:
+                ctx.head_module("a.py")
+        finally:
+            stopped.set()
+
+    hub = EngineHub(ctx, [Fake("clones", parse_for_ever)])
+    assert hub.run("clones").status is EngineStatus.TIMEOUT
+    assert stopped.wait(10)
+    assert ctx.head_module("a.py") is None  # others go on
 
 
 def test_duplicate_registration(tmp_path) -> None:

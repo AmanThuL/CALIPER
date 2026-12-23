@@ -18,6 +18,7 @@ from functools import cached_property
 from tree_sitter import Node
 
 from caliper.graph import syntax
+from caliper.graph.frontend import is_declaration
 from caliper.graph.ir import ModuleIR
 from caliper.ingest.context import AnalysisContext
 from caliper.ingest.diff import FileChange
@@ -663,7 +664,8 @@ def analyze(
         budget.spend(50)
         ir = ctx.head_module(path)
         if ir is None:
-            report.unanalysed.append(path)
+            if not is_declaration(path):
+                report.unanalysed.append(path)
             continue
         added = ctx.changed_lines(path)
         sources[path] = now.source(path, added, frozenset())

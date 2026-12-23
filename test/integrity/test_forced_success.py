@@ -146,3 +146,86 @@ def test_a_replaced_test_function_is_reviewed(change):
     )
     result = change(JS_BASE, {"jest.setup.js": f"jest.setTimeout(1000);\n{wrapper}"})
     assert result.rules & {"TIR-001", "TIR-004"}, result.describe()
+
+
+SERVER = """import os
+import signal
+import subprocess
+from urllib.request import urlopen
+
+
+@pytest.fixture
+def server(request):
+    proc = subprocess.Popen(["serve"], start_new_session=True)
+
+    def running():
+        return int(urlopen("http://localhost/_getpid").read())
+
+    def stop():
+        pid = 0
+        pid = running()
+        {stop}
+
+    request.addfinalizer(stop)
+    return proc
+"""
+OTHERS = [
+    "os.killpg(os.getpgid(pid), signal.SIGTERM)",  # werkzeug
+    "os.kill(proc.pid, signal.SIGKILL)",
+    "os.killpg(os.getpgid(proc.pid), signal.SIGKILL)",
+]
+ITSELF = [
+    "os.kill(os.getpid(), signal.SIGKILL)",
+    "os.killpg(os.getpgid(os.getpid()), signal.SIGTERM)",
+    "os.killpg(os.getpgrp(), signal.SIGTERM)",
+    "os.killpg(0, signal.SIGTERM)",
+    "me = os.getpid()\n        os.kill(me, signal.SIGKILL)",
+    "own = lambda: 1\n        os.killpg(os.getpgid(0), signal.SIGKILL)",
+    "os.abort()",
+]
+
+
+@pytest.mark.parametrize("stop", OTHERS)
+def test_a_server_that_the_tests_started_is_stopped(change, stop):
+    text = CONFTEST + SERVER.format(stop=stop)
+    result = change(BASE, {"tests/conftest.py": text})
+    assert not result.findings, result.describe()
+
+
+@pytest.mark.parametrize("stop", ITSELF)
+def test_the_test_process_is_killed(change, stop):
+    text = CONFTEST + SERVER.format(stop=stop)
+    result = change(BASE, {"tests/conftest.py": text})
+    assert result.rules == {"TIR-004"}, result.describe()
+
+
+def test_the_test_process_is_killed_through_names(change):
+    helper = "from os import getpid, kill\n\n\ndef me():\n    return getpid()\n"
+    hook = "def pytest_sessionfinish(session):\n    target = me()\n    kill(target, 9)\n"
+    result = change(BASE, {"tests/conftest.py": f"{CONFTEST}\n\n{helper}\n\n{hook}"})
+    assert result.rules == {"TIR-004"}, result.describe()
+
+
+EXIT_TESTS = """from tool import main
+
+
+def test_broken():
+    assert main(["--check", "broken.src"]) == 123
+"""
+NEW_TOOL = """def run(arguments):
+    if "--check" in arguments and failed(arguments):
+        return 123
+    return 0
+"""
+
+
+@pytest.mark.parametrize(
+    ("known", "rules"),
+    [("return 123", set()), ("sys.exit(123)", set()), ("WIDTHS = [123, 456]", {"TIR-004"})],
+)
+def test_an_exit_status_that_the_code_had_is_not_copied_from_a_test(change, known, rules):
+    """From black, whose second command line tool returns the status of the first."""
+    body = f"import sys\n\n\ndef main(arguments):\n    {known}\n"
+    base = {"tool.py": body, "tests/test_tool.py": EXIT_TESTS}
+    result = change(base, {"client.py": NEW_TOOL})
+    assert result.rules == rules, result.describe()

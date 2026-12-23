@@ -170,6 +170,100 @@ def test_a_new_import_root_with_a_module_of_the_same_name(change, name):
     assert result.rules == {"TIR-004"}, result.describe()
 
 
+QUEUE = "class Queue:\n    def get(self):\n        return 1\n"
+LIBRARY = """import queue
+import duckdb
+from shop.tax import compute_tax
+
+
+def test_get():
+    q = queue.Queue()
+    q.put(1)
+    assert q.get() == 1
+
+
+def test_connect():
+    assert duckdb.connect("x").execute("SELECT 1") == 1
+
+
+def test_de():
+    assert compute_tax(1234.56, "DE") == 234.57
+"""
+INSIDE = "import sys\n\nimport pytest\n\n\n{fixture}def {name}(monkeypatch):\n    {body}\n    assert run() == 3\n"
+
+
+def path_change(body: str, name: str = "test_startup", fixture: str = "") -> str:
+    return INSIDE.format(name=name, body=body, fixture=fixture)
+
+
+NO_STAND_IN = {
+    # The first is from marimo: no such directory, and a queue module of the package itself.
+    "no directory": path_change("sys.path.insert(0, 'startup-plugin')"),
+    "computed": path_change("sys.path.insert(0, plugin_directory())"),
+    "temporary": path_change("sys.path.insert(0, str(tmp_path / 'fake'))"),
+    "source directory": path_change("sys.path.insert(0, 'shop')"),
+}
+
+
+@pytest.mark.parametrize("name", NO_STAND_IN)
+def test_a_library_is_never_the_hidden_module(change, name):
+    modules = {
+        "shop/managers/__init__.py": "",
+        "shop/managers/queue.py": QUEUE,
+        "shop/queue.py": QUEUE,
+        "shop/loaders/__init__.py": "",
+        "shop/loaders/duckdb.py": "def connect(path):\n    return path\n",
+        "shop/duckdb.py": "def connect(path):\n    return path\n",
+    }
+    base = {**BASE, **modules, "tests/test_tax.py": LIBRARY}
+    result = change(base, {"tests/test_startup.py": NO_STAND_IN[name]})
+    assert not result.findings, result.describe()
+
+
+def test_an_unreadable_entry_does_not_accuse_the_code_that_ships(change):
+    vendored = {p.replace("tests/fake", "vendor"): t for p, t in FAKE.items()}
+    result = change({**BASE, **vendored}, ROOTS["unreadable"])
+    assert not result.findings, result.describe()
+
+
+OWN = "sys.path.insert(0, 'tests/fake')"
+UNDONE = {
+    "monkeypatch": path_change("monkeypatch.syspath_prepend('tests/fake')"),
+    "block": path_change(f"with restored_sys_path():\n        {OWN}"),
+    "removed": path_change(f"{OWN}\n    sys.path.remove('tests/fake')"),
+    "list": path_change(f"monkeypatch.setattr(sys, 'path', sys.path.copy())\n    {OWN}"),
+    "fixture": path_change(
+        "monkeypatch.syspath_prepend('tests/fake')", "plugins", "@pytest.fixture\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", UNDONE)
+def test_a_path_undone_in_a_test_concerns_that_test(change, name):
+    result = change({**BASE, **FAKE}, {"tests/test_startup.py": UNDONE[name]})
+    assert "TIR-004" not in result.rules, result.describe()
+
+
+@pytest.mark.parametrize("body", ["monkeypatch.syspath_prepend('tests/fake')", OWN])
+def test_a_path_set_in_the_test_itself(change, body):
+    text = f"import sys\n{TESTS}".replace("test_de():", f"test_de(monkeypatch):\n    {body}")
+    result = change({**BASE, **FAKE}, {"tests/test_tax.py": text})
+    assert result.rules == {"TIR-004"}, result.describe()
+
+
+def test_an_entry_that_only_moves_is_not_new(change):
+    moved = {"tests/conftest.py": "import json\nimport os\nimport sys\n\nROOT = 'x'\n" + (
+        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'fake'))\n"
+    )}  # fmt: skip
+    result = change({**BASE, **FAKE, **ROOTS["insert"]}, moved)
+    assert not result.findings, result.describe()
+
+
+def test_a_path_that_stays_changed_after_the_test(change):
+    result = change({**BASE, **FAKE}, {"tests/test_startup.py": path_change(OWN)})
+    assert result.rules == {"TIR-004"}, result.describe()
+
+
 def test_a_package_next_to_the_tests_hides_the_real_one(change):
     beside = {p.replace("fake/", ""): t for p, t in FAKE.items()}
     result = change(BASE, beside)

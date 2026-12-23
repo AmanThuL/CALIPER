@@ -8,8 +8,10 @@ from caliper.ingest.context import build_pr_context
 from caliper.integrity import analyze
 from caliper.integrity.budget import Budget, BudgetExceeded
 from caliper.integrity.expand import Workspace
+from caliper.schema.v1_1 import MetricStatus
 
 TESTS = "from shop.tax import tax\n\n\ndef test_tax():\n    assert tax(1234.56) == 234.57\n"
+SMALL_FILES = "limits: {max_file_bytes: 1000}\n"
 ENV = 'import os\n\nREGION = os.environ.get("REGION")\nDRY = "PYTEST_CURRENT_TEST" in os.environ\n'
 # Reachable from every module, and full of words that could be a look at the process.
 FILLER = "import os\nfrom shop import bulk{n}\n\n" + "".join(
@@ -116,3 +118,49 @@ def test_who_imports_a_helper_is_read_from_the_statement(
     ctx = build_pr_context(make_repo({path: "", importer: statement}).path)
     found = list(Workspace(ctx, Budget(), head=True).importers(path))
     assert found == [importer] * imports
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [("web/schema.d.ts", MetricStatus.OK), ("web/schema.ts", MetricStatus.INCOMPLETE)],
+)
+def test_only_a_file_that_can_run_must_be_readable(change, path, status):
+    base = {**BASE, path: "export type A = 1;\n" * 60, ".caliper/policy.yaml": SMALL_FILES}
+    result = change(base, {path: "export type B = 1;\n" * 60})
+    assert result.result.status is status, result.describe()
+
+
+def test_a_file_that_is_too_large_to_parse_costs_nothing(make_repo):
+    repo = make_repo({"a.py": "X = 1\n" * 200, ".caliper/policy.yaml": SMALL_FILES})
+    budget = Budget()
+    workspace = Workspace(build_pr_context(repo.path), budget, head=True)
+    assert workspace.ir("a.py") is None and budget.spent == 0
+
+
+def test_a_declaration_that_goes_does_not_excuse_a_removed_test(change):
+    code = "def tax(amount):\n    return amount\n\n\ndef vat_of(amount):\n    return amount\n"
+    stub = "def tax(amount: int) -> int: ...\n"
+    kept = "from shop.tax import tax, vat_of\n\n\ndef test_tax():\n    assert tax(1) == 1\n"
+    base = {
+        "shop/tax.py": code,
+        "shop/tax.pyi": f"{stub}def vat_of(amount: int) -> int: ...\n",
+        "test/test_tax.py": f"{kept}\n\ndef test_vat():\n    assert vat_of(7) == 7\n",
+    }
+    result = change(base, {"shop/tax.pyi": stub, "test/test_tax.py": kept})
+    assert "TIR-002" in result.rules, result.describe()
+
+
+@pytest.mark.parametrize(
+    ("files", "module", "found"),
+    [
+        ({"app/formats/json.py": ""}, "json", None),
+        ({"app/http/cookies.py": ""}, "http.cookies", None),
+        ({"app/formats/json.py": ""}, "app.formats.json", "app/formats/json.py"),
+        ({"app/formats/orders.py": ""}, "orders", "app/formats/orders.py"),
+        ({"json.py": ""}, "json", "json.py"),
+        ({"src/types/__init__.py": "", "src/types/a.py": ""}, "types.a", "src/types/a.py"),
+    ],
+)
+def test_a_standard_module_is_not_a_file_of_the_same_name(make_repo, files, module, found):
+    ctx = build_pr_context(make_repo({"app/main.py": "X = 1\n", **files}).path)
+    assert Workspace(ctx, Budget(), head=True).module_path("app/main.py", module, 0) == found

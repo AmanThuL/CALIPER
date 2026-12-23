@@ -1,7 +1,8 @@
 """A deterministic limit on the work one analysis may do.
 
 The verdict must not depend on how busy the machine is, so the limit counts steps. The
-clock is only a last safety net against a step that costs far more than it should.
+clock is only a last safety net against a step that costs far more than it should. It counts
+the time of this thread alone, because other engines share the interpreter with it.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ class Budget:
         self.side = side
         self.cut_short = False
         """Some unchanged files that code leads to were left out."""
-        self._deadline = None if seconds is None else time.monotonic() + seconds
+        self._deadline = None if seconds is None else time.thread_time() + seconds
         self._next_look = -side
 
     def spend(self, units: int = 1) -> None:
@@ -55,5 +56,5 @@ class Budget:
     def _watch_clock(self) -> None:
         if self._deadline is not None and self.spent - self.side >= self._next_look:
             self._next_look = self.spent - self.side + _CLOCK_INTERVAL
-            if time.monotonic() > self._deadline:
+            if time.thread_time() > self._deadline:
                 raise BudgetExceeded("test analysis ran out of time")

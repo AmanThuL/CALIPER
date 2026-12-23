@@ -101,7 +101,8 @@ def _values(node: Expr) -> set[str]:
 
 
 class _Vocabulary:
-    """Strings the shipped code of the base uses anyway, such as ``"chunked"``."""
+    """Strings the shipped code of the base uses anyway, such as ``"chunked"``, and numbers it
+    already answers with, such as an exit status. Any other number proves nothing."""
 
     def __init__(self, ctx: AnalysisContext, base: Workspace) -> None:
         self.ctx, self.base = ctx, base
@@ -112,9 +113,12 @@ class _Vocabulary:
 
     def _text(self, text: str) -> bool:
         if text not in self._known:
-            needles = [f"{q}{text}{q}".encode() for q in "\"'"]
+            needle = text.encode()
+            known = re.compile(
+                rb"([\"'])%b\1|\b(?:return\s|exit\()\s*+%b(?![\w.])" % ((re.escape(needle),) * 2)
+            )
             self._known[text] = any(
-                any(n in (self.base.read(path) or b"") for n in needles)
+                needle in (data := self.base.read(path) or b"") and known.search(data)
                 for path in sorted(self.base.files)
                 if not self.ctx.is_test(path) and self.ctx.is_supported(path)
             )
