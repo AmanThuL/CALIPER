@@ -111,6 +111,19 @@ jobs:
       - name: Build the wheel, install it on its own and run it
         run: ./build_tools/build_wheel.sh
 
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the Docker image
+        run: |
+          docker build -f build_tools/Dockerfile -t caliper:ci .
+          docker run --rm caliper:ci doctor
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" caliper:ci gate --shadow --base HEAD
+
   release-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
