@@ -56,4 +56,10 @@ shadow mode.
 - API symbols are checked for Python only.
 - Not published to PyPI.
 
+### Gate behaviour
+
+- [minor] Indirect Python dynamic imports (aliases of `importlib`, `import_module`,
+  `builtins.__import__`, `sys.modules["importlib"]`, and `getattr(...)`) and aliased JS/TS
+  `createRequire` now feed import-graph rules (`ARCH-001`, `AEI-001`, `MCD-001`).
+
 [Unreleased]: https://github.com/AmanThuL/CALIPER/commits/main

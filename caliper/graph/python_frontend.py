@@ -16,16 +16,22 @@ from tree_sitter import Node, Tree
 from caliper.graph import cognitive, syntax
 from caliper.graph.ir import ClassIR, FunctionIR, ImportIR
 
-_BY_NAME = """
-(call function: [(identifier) @_callee (attribute attribute: (identifier) @_callee)]
- (#any-of? @_callee "import_module" "__import__")) @node
-"""
-_QUERY = f"""
+_QUERY = """
 [(function_definition) (class_definition) (decorated_definition) (if_statement)
  (try_statement) (with_statement) (import_statement) (import_from_statement)
  (future_import_statement)] @node
-(comment) @comment
-{_BY_NAME}"""
+(comment) @comment"""
+
+_IMPORT_ONLY_QUERY = """
+[(function_definition) (class_definition) (if_statement) (try_statement) (with_statement)
+ (import_statement) (import_from_statement) (future_import_statement)] @node"""
+
+_ALIAS_QUERY = (
+    "[(import_statement) (import_from_statement) (assignment) (function_definition)] @node"
+)
+_CALL_QUERY = "(call) @call"
+_DYNAMIC_HINTS = (b"importlib", b"__import__", b"import_module", b"__builtins__")
+_MAX_ALIAS_ROUNDS = 8
 
 _TYPE_CHECKING = frozenset({"TYPE_CHECKING", "typing.TYPE_CHECKING", "t.TYPE_CHECKING"})
 _IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
@@ -166,18 +172,163 @@ def _string_value(node: Node | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _imports_by_name(function: Node | None) -> bool:
-    if function is None or function.type != "attribute":
-        return syntax.text(function) in ("import_module", "__import__")
-    parts = [syntax.text(function.child_by_field_name(f)) for f in ("object", "attribute")]
-    return parts == ["importlib", "import_module"]
+def _unwrap_parens(node: Node | None) -> Node | None:
+    while node is not None and node.type == "parenthesized_expression":
+        named = syntax.named(node)
+        node = named[0] if named else None
+    return node
 
 
-def _import_arguments(call: Node) -> dict[str, Node | None]:
+def _is_sys_modules_ref(node: Node, target: str) -> bool:
+    if node.type == "subscript":
+        owner = node.child_by_field_name("value")
+        index = node.child_by_field_name("subscript")
+        return syntax.text(owner) == "sys.modules" and _string_value(index) == target
+    if (
+        node.type == "call"
+        and syntax.text(node.child_by_field_name("function")) == "sys.modules.get"
+    ):
+        arguments = node.child_by_field_name("arguments")
+        args = syntax.named(arguments) if arguments is not None else []
+        return bool(args) and _string_value(args[0]) == target
+    return False
+
+
+def _bound_alias(node: Node) -> tuple[str, str]:
+    """(imported name, local binding) for an import item."""
+    if node.type == "aliased_import":
+        original = dotted_name(node.child_by_field_name("name"))
+        alias = syntax.text(node.child_by_field_name("alias"))
+        return original, alias or original
+    name = dotted_name(node)
+    return name, name
+
+
+@dataclass
+class _DynamicAliases:
+    importlib_names: set[str] = field(default_factory=lambda: {"importlib"})
+    builtins_names: set[str] = field(default_factory=lambda: {"builtins", "__builtins__"})
+    callable_names: set[str] = field(default_factory=lambda: {"__import__", "import_module"})
+
+    def is_importlib(self, node: Node | None) -> bool:
+        node = _unwrap_parens(node)
+        if node is None:
+            return False
+        if node.type == "identifier" and syntax.text(node) in self.importlib_names:
+            return True
+        return _is_sys_modules_ref(node, "importlib")
+
+    def is_builtins(self, node: Node | None) -> bool:
+        node = _unwrap_parens(node)
+        if node is None:
+            return False
+        if node.type == "identifier" and syntax.text(node) in self.builtins_names:
+            return True
+        return _is_sys_modules_ref(node, "builtins")
+
+    def is_callee(self, node: Node | None) -> bool:
+        node = _unwrap_parens(node)
+        if node is None:
+            return False
+        if node.type == "identifier":
+            return syntax.text(node) in self.callable_names
+        if node.type == "attribute":
+            owner = node.child_by_field_name("object")
+            attr = syntax.text(node.child_by_field_name("attribute"))
+            return (attr == "import_module" and self.is_importlib(owner)) or (
+                attr == "__import__" and self.is_builtins(owner)
+            )
+        if node.type == "subscript":
+            owner = node.child_by_field_name("value")
+            index = node.child_by_field_name("subscript")
+            return self.is_builtins(owner) and _string_value(index) == "__import__"
+        if node.type == "call" and syntax.text(node.child_by_field_name("function")) == "getattr":
+            arguments = node.child_by_field_name("arguments")
+            args = syntax.named(arguments) if arguments is not None else []
+            if len(args) >= 2:
+                attr = _string_value(args[1])
+                return (attr == "import_module" and self.is_importlib(args[0])) or (
+                    attr == "__import__" and self.is_builtins(args[0])
+                )
+        return False
+
+
+def _assignment_rhs(node: Node) -> Node | None:
+    right = node.child_by_field_name("right")
+    while right is not None and right.type == "assignment":
+        right = right.child_by_field_name("right")
+    return _unwrap_parens(right)
+
+
+def _collect_dynamic_aliases(root: Node) -> _DynamicAliases:
+    """Resolve module and function aliases pointing at importlib or builtins.__import__."""
+    aliases = _DynamicAliases()
+    found = syntax.captures("python", _ALIAS_QUERY, root)
+    assignments: list[Node] = []
+    for node, _ in syntax.ordered(found, "node"):
+        kind = node.type
+        if kind == "assignment":
+            assignments.append(node)
+        elif kind == "function_definition":
+            name = syntax.text(node.child_by_field_name("name"))
+            if name in ("import_module", "__import__", "importlib", "builtins"):
+                aliases.callable_names.discard(name)
+                aliases.importlib_names.discard(name)
+                aliases.builtins_names.discard(name)
+        elif kind == "import_statement":
+            for item in node.children_by_field_name("name"):
+                original, local = _bound_alias(item)
+                if original == "importlib":
+                    aliases.importlib_names.add(local)
+                elif original == "builtins":
+                    aliases.builtins_names.add(local)
+                elif local in ("importlib", "builtins", "import_module", "__import__"):
+                    aliases.importlib_names.discard(local)
+                    aliases.builtins_names.discard(local)
+                    aliases.callable_names.discard(local)
+        elif kind == "import_from_statement":
+            module, level = source_module(node)
+            for item in node.children_by_field_name("name"):
+                original, local = _bound_alias(item)
+                if level == 0 and (
+                    (module == "importlib" and original == "import_module")
+                    or (module == "builtins" and original == "__import__")
+                ):
+                    aliases.callable_names.add(local)
+                elif local in ("importlib", "builtins", "import_module", "__import__"):
+                    aliases.importlib_names.discard(local)
+                    aliases.builtins_names.discard(local)
+                    aliases.callable_names.discard(local)
+
+    for _ in range(_MAX_ALIAS_ROUNDS):
+        changed = False
+        for node in assignments:
+            left = node.child_by_field_name("left")
+            if left is None or left.type != "identifier":
+                continue
+            target = syntax.text(left)
+            rhs = _assignment_rhs(node)
+            if rhs is None:
+                continue
+            if aliases.is_importlib(rhs) and target not in aliases.importlib_names:
+                aliases.importlib_names.add(target)
+                changed = True
+            elif aliases.is_builtins(rhs) and target not in aliases.builtins_names:
+                aliases.builtins_names.add(target)
+                changed = True
+            elif aliases.is_callee(rhs) and target not in aliases.callable_names:
+                aliases.callable_names.add(target)
+                changed = True
+        if not changed:
+            break
+    return aliases
+
+
+def _import_arguments(call: Node, aliases: _DynamicAliases) -> dict[str, Node | None]:
     """``name`` and ``package`` of a call that imports by name, empty for any other call."""
     arguments = call.child_by_field_name("arguments")
     given: dict[str, Node | None] = {}
-    if arguments is None or not _imports_by_name(call.child_by_field_name("function")):
+    if arguments is None or not aliases.is_callee(call.child_by_field_name("function")):
         return given
     for position, value in enumerate(syntax.named(arguments)):
         if value.type == "keyword_argument":
@@ -190,20 +341,25 @@ def _import_arguments(call: Node) -> dict[str, Node | None]:
 
 def computed_imports(root: Node) -> list[int]:
     """Lines that import a module whose name is not written there."""
-    calls = syntax.captures("python", _BY_NAME, root).get("node", ())
+    raw = root.text or b""
+    if not any(hint in raw for hint in _DYNAMIC_HINTS):
+        return []
+    aliases = _collect_dynamic_aliases(root)
+    calls = syntax.captures("python", _CALL_QUERY, root).get("call", ())
     return [
         syntax.start_line(call)
         for call in calls
-        if (name := _import_arguments(call).get("name")) is not None and _string_value(name) is None
+        if (name := _import_arguments(call, aliases).get("name")) is not None
+        and _string_value(name) is None
     ]
 
 
-def _dynamic_import(call: Node, scope: _Scope) -> ImportIR | None:
+def _dynamic_import(call: Node, scope: _Scope, aliases: _DynamicAliases) -> ImportIR | None:
     """``importlib.import_module("a.b")`` and ``__import__("a.b")`` with a literal name.
 
     Marked optional: code that imports by name usually copes with the module's absence.
     """
-    given = _import_arguments(call)
+    given = _import_arguments(call, aliases)
     name = _string_value(given.get("name"))
     if not name:
         return None
@@ -359,8 +515,11 @@ def _is_public(definition: _Definition, exported: list[str] | None) -> bool:
 class _Extractor:
     """Walks the captured statements in pre-order, tracking the enclosing scopes."""
 
-    def __init__(self, source: bytes, noncode: list[tuple[int, int]]) -> None:
+    def __init__(
+        self, source: bytes, noncode: list[tuple[int, int]], aliases: _DynamicAliases | None = None
+    ) -> None:
         self.noncode = noncode  # comment and docstring spans
+        self.aliases = aliases
         self.definitions: list[_Definition] = []
         self.imports: list[ImportIR] = []
         self.decorated: dict[int, tuple[int, tuple[str, ...]]] = {}
@@ -374,9 +533,10 @@ class _Extractor:
         if kind.endswith("import_statement") or kind == "import_from_statement":
             self.imports.extend(_imports(node, outer))
         elif kind == "call":
-            item = _dynamic_import(node, outer)
-            if item is not None:
-                self.imports.append(item)
+            if self.aliases is not None:
+                item = _dynamic_import(node, outer, self.aliases)
+                if item is not None:
+                    self.imports.append(item)
         elif kind == "decorated_definition":
             self.decorators(node)
         elif kind in ("function_definition", "class_definition"):
@@ -492,6 +652,46 @@ def _function_ir(
     )
 
 
+def _merged_nodes(root: Node, base_nodes: list[Node], include_calls: bool) -> list[Node]:
+    if not include_calls:
+        return base_nodes
+    calls = list(syntax.captures("python", _CALL_QUERY, root).get("call", ()))
+    if not calls:
+        return base_nodes
+    return sorted([*base_nodes, *calls], key=lambda n: (n.start_byte, -n.end_byte))
+
+
+def analyze_imports(tree: Tree, source: bytes) -> list[ImportIR]:
+    """Extract only imports (with scope flags), skipping complexity and symbol analysis."""
+    has_dynamic = any(hint in source for hint in _DYNAMIC_HINTS)
+    if not has_dynamic and b"import" not in source:
+        return []
+    root = tree.root_node
+    found = syntax.captures("python", _IMPORT_ONLY_QUERY, root)
+    aliases = _collect_dynamic_aliases(root) if has_dynamic else None
+    ordered_nodes = _merged_nodes(root, [n for n, _ in syntax.ordered(found, "node")], has_dynamic)
+    imports: list[ImportIR] = []
+    stack = [_Scope(end=len(source) + 1)]
+    for node in ordered_nodes:
+        while len(stack) > 1 and node.start_byte >= stack[-1].end:
+            stack.pop()
+        outer = stack[-1]
+        kind = node.type
+        if kind.endswith("import_statement") or kind == "import_from_statement":
+            imports.extend(_imports(node, outer))
+        elif kind == "call":
+            if aliases is not None:
+                item = _dynamic_import(node, outer, aliases)
+                if item is not None:
+                    imports.append(item)
+        else:
+            scope = _block_scope(node, outer)
+            if kind == "function_definition":
+                scope.in_function = True
+            stack.append(scope)
+    return imports
+
+
 def analyze(tree: Tree, source: bytes) -> Parts:
     root = tree.root_node
     found = syntax.captures("python", _QUERY, root)
@@ -499,8 +699,11 @@ def analyze(tree: Tree, source: bytes) -> Parts:
     module_doc = docstring_of(root)
     if module_doc is not None:
         noncode.append(syntax.span(module_doc))
-    extractor = _Extractor(source, noncode)
-    for node, _ in syntax.ordered(found, "node"):
+    has_dynamic = any(hint in source for hint in _DYNAMIC_HINTS)
+    aliases = _collect_dynamic_aliases(root) if has_dynamic else None
+    extractor = _Extractor(source, noncode, aliases)
+    ordered_nodes = _merged_nodes(root, [n for n, _ in syntax.ordered(found, "node")], has_dynamic)
+    for node in ordered_nodes:
         extractor.visit(node)
 
     lines = syntax.code_lines(source, noncode)

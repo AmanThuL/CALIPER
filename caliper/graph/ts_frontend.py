@@ -84,6 +84,21 @@ def _query(grammar: str) -> str:
     return pattern
 
 
+@cache
+def _import_query(grammar: str) -> str:
+    kinds = [
+        "import_statement",
+        "export_statement",
+        "call_expression",
+        "variable_declarator",
+        "try_statement",
+        *sorted(_FUNCTIONS),
+    ]
+    if grammar != "javascript":
+        kinds += [*sorted(_NAMESPACES), *sorted(_TYPE_CONTEXTS)]
+    return "[" + " ".join(f"({kind})" for kind in kinds) + "] @node\n"
+
+
 @dataclass(slots=True)
 class _Scope:
     end: int
@@ -274,6 +289,8 @@ class _Extractor:
         self.test = test
         self.imports: list[ImportIR] = []
         self.requirers = {"require"}  # names of a ``require`` function
+        self.create_requirers = {"createRequire"}
+        self.module_namespaces: set[str] = set()
         self.functions: list[_Record] = []
         self.classes: list[_Record] = []
         self.bindings: dict[tuple[int, int], _Binding] = {}
@@ -358,6 +375,8 @@ class _Extractor:
             self.required[syntax.span(value)] = _required_names(pattern)
         if pattern.type == "identifier" and self.requires(value):
             self.requirers.add(syntax.text(pattern))
+        if pattern.type == "identifier" and self._is_create_require(value):
+            self.create_requirers.add(syntax.text(pattern))
         if pattern.type != "identifier":
             return False
         return self.bind(node, scope, syntax.text(pattern), "value")
@@ -496,6 +515,8 @@ class _Extractor:
         clause = next((c for c in node.named_children if c.type == "import_clause"), None)
         names: list[str] = []
         typed: list[bool] = []
+        module = _literal(source) or ""
+        is_node_module = module in ("module", "node:module")
         for child in syntax.named(clause) if clause is not None else []:
             if child.type == "identifier":
                 names.append("default")
@@ -503,12 +524,20 @@ class _Extractor:
             elif child.type == "namespace_import":
                 names.append("*")
                 typed.append(False)
+                if is_node_module:
+                    ns = next((c for c in syntax.named(child) if c.type == "identifier"), None)
+                    if ns is not None:
+                        self.module_namespaces.add(syntax.text(ns))
             elif child.type == "named_imports":
-                for local, _, is_type in _specifiers(child):
+                for local, outer, is_type in _specifiers(child):
                     names.append(local)
                     typed.append(is_type)
+                    if is_node_module and local == "createRequire":
+                        self.create_requirers.add(outer)
+                    elif outer == "createRequire" and not is_node_module:
+                        self.create_requirers.discard("createRequire")
         type_only = syntax.has_token(node, "type") or (bool(typed) and all(typed))
-        self.add_import(node, scope, _literal(source) or "", tuple(names), type_only)
+        self.add_import(node, scope, module, tuple(names), type_only)
 
     def exported_require(self, node: Node, scope: _Scope) -> None:
         """``export import a = require("a")``, which the grammar reads as two statements."""
@@ -555,10 +584,22 @@ class _Extractor:
                     f"{label}.<callback>" if label else "<callback>"
                 )
 
+    def _is_create_require(self, node: Node) -> bool:
+        if node.type == "identifier":
+            return syntax.text(node) in self.create_requirers
+        if node.type == "member_expression":
+            owner = syntax.text(node.child_by_field_name("object"))
+            prop = syntax.text(node.child_by_field_name("property"))
+            return prop == "createRequire" and (owner in self.module_namespaces or bool(owner))
+        return False
+
     def requires(self, callee: Node) -> bool:
         """Whether a callee is CommonJS ``require``, under any of its usual spellings."""
         if callee.type == "call_expression":
-            return _makes_require(callee)
+            target = callee.child_by_field_name("function")
+            return target is not None and (
+                self._is_create_require(_called(target)) or _makes_require(callee)
+            )
         if callee.type == "identifier":
             return syntax.text(callee) in self.requirers
         return _is_module_require(callee)
@@ -705,6 +746,25 @@ def _bases(node: Node) -> tuple[str, ...]:
         else:
             bases.append(syntax.text(child))
     return tuple(bases)
+
+
+def analyze_imports(tree: Tree, source: bytes, grammar: str) -> list[ImportIR]:
+    """Extract only imports (with scope flags), skipping complexity and symbol analysis."""
+    if b"import" not in source and b"require" not in source and b"export" not in source:
+        return []
+    root = tree.root_node
+    found = syntax.captures(grammar, _import_query(grammar), root)
+    extractor = _Extractor(source, test=False)
+    for node, _ in syntax.ordered(found, "node"):
+        if node.type in _FUNCTIONS:
+            while len(extractor.stack) > 1 and node.start_byte >= extractor.stack[-1].end:
+                extractor.stack.pop()
+            extractor.stack.append(
+                replace(extractor.stack[-1], end=node.end_byte, in_function=True)
+            )
+        else:
+            extractor.visit(node)
+    return extractor.imports
 
 
 def analyze(tree: Tree, source: bytes, grammar: str, *, test: bool = False) -> Parts:

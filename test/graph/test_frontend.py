@@ -467,6 +467,58 @@ def test_typescript_imports_in_disguise(parse, source):
 @pytest.mark.parametrize(
     "source",
     [
+        'import importlib as il\nil.import_module("infra.db")\n',
+        'import importlib\nil = importlib\nil.import_module("infra.db")\n',
+        'from importlib import import_module as im\nim("infra.db")\n',
+        'import importlib\nim = importlib.import_module\nim("infra.db")\n',
+        'import builtins as b\nb.__import__("infra.db")\n',
+        'from builtins import __import__ as imp\nimp("infra.db")\n',
+        '__builtins__["__import__"]("infra.db")\n',
+        'import importlib\ngetattr(importlib, "import_module")("infra.db")\n',
+        'import importlib as il\ngetattr(il, "import_module")("infra.db")\n',
+        'import sys\nsys.modules["importlib"].import_module("infra.db")\n',
+        'import importlib\na = importlib\nb = a\nf = b.import_module\nf("infra.db")\n',
+    ],
+)
+def test_python_indirect_dynamic_imports(parse, source):
+    assert "infra.db" in [i.module for i in parse(source).imports]
+
+
+def test_python_aliased_computed_import(parse):
+    module = parse("import importlib as il\nil.import_module(name)\n")
+    assert python_frontend.computed_imports(module.tree.root_node) == [2]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'registry.import_module("not.this")\n',
+        'import other as il\nil.import_module("not.this")\n',
+        'from other import import_module as im\nim("not.this")\n',
+        'from other import import_module\nimport_module("not.this")\n',
+        'getattr(other, "import_module")("not.this")\n',
+        'import importlib\ngetattr(importlib, "reload")("not.this")\n',
+    ],
+)
+def test_python_non_dynamic_imports_ignored(parse, source):
+    assert "not.this" not in [i.module for i in parse(source).imports]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import { createRequire as cr } from 'node:module';\ncr(import.meta.url)('../infra/db');",
+        "import * as m from 'node:module';\nm.createRequire(import.meta.url)('../infra/db');",
+        "import { createRequire as cr } from 'module';\nconst r = cr(import.meta.url);\nr('../infra/db');",
+    ],
+)
+def test_js_aliased_create_require(parse, source):
+    assert "../infra/db" in [i.module for i in parse(source, "a.mjs").imports]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
         "load('../infra/db');",
         "a.require('../infra/db');",
         "(load as any)('../infra/db');",

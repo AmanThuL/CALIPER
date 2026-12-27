@@ -407,3 +407,20 @@ def test_a_new_target_brings_an_old_import_to_life(change: Change) -> None:
     head = {"backend/app/infra/cache.py": "def get():\n    return 1\n"}
     [finding] = run(change(base, head), "AEI").findings
     assert (finding.rule_id, finding.path) == ("ARCH-001", source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import importlib as il\nil.import_module("app.db.session")\n',
+        'from importlib import import_module as im\nim("fastapi")\n',
+    ],
+)
+def test_indirect_dynamic_import_triggers_block(change: Change, source: str) -> None:
+    result = run(change(BASE, {"app/domain/user.py": source}), "AEI")
+    assert [(f.rule_id, f.severity) for f in result.findings] == [("ARCH-001", "block")]
+
+
+def test_unrelated_alias_does_not_trigger_block(change: Change) -> None:
+    source = 'import other as il\nil.import_module("app.db.session")\n'
+    assert not run(change(BASE, {"app/domain/user.py": source}), "AEI").findings
