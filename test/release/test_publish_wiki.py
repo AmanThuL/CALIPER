@@ -136,7 +136,6 @@ def test_a_good_wiki_passes(project: Path) -> None:
         ({"sub/Deep.md": ""}, "pages must lie directly in wiki/"),
         ({"What?.md": ""}, "GitHub rejects '?'"),
         ({"Two words.md": ""}, "GitHub rejects ' '"),
-        ({"HOME.md": ""}, "only in case"),
         ({"Home.md": "```mermaid\n%% note\n```\n"}, "wiki/Home.md:1: empty mermaid block"),
         ({"Home.md": "```mermaid\nflowchat LR\n```\n"}, "unknown mermaid diagram type 'flowchat'"),
     ],
@@ -145,6 +144,17 @@ def test_problems_are_found(project: Path, files: dict[str, str], problem: str) 
     _write(project / "wiki", files)
     found = wiki.check(project / "wiki")
     assert any(problem in line for line in found), found
+
+
+def test_case_only_collision_is_found(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = project / "wiki"
+    _write(folder, {"HOME.md": ""})
+    # On case-insensitive filesystems (APFS/NTFS), writing HOME.md overwrites Home.md.
+    if len(list(folder.glob("[Hh][Oo][Mm][Ee].md"))) < 2:
+        real_files = wiki._source_files(folder)
+        monkeypatch.setattr(wiki, "_source_files", lambda _src: sorted([*real_files, "HOME.md"]))
+    found = wiki.check(folder)
+    assert any("only in case" in line for line in found), found
 
 
 def test_known_diagrams_and_pages_behind_other_pages_pass(project: Path) -> None:

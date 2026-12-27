@@ -332,12 +332,16 @@ class GitRepo:
 
     def _read_object(self, oid: str) -> bytes | None:
         try:
-            return self._reader.read(oid)
+            data = self._reader.read(oid)
         except GitError as exc:
             # In a partial clone git gives up on a missing object instead of saying so.
             if self.is_partial_clone():
                 raise self.missing_object(oid) from exc
             raise
+        if data is None and self.is_partial_clone():
+            # Newer git prints "<oid> missing" under GIT_NO_LAZY_FETCH=1 instead of aborting.
+            raise self.missing_object(oid)
+        return data
 
     def read_blobs(self, oids: Iterable[str]) -> dict[str, bytes]:
         """Contents of the blobs that exist, read through one git process."""
