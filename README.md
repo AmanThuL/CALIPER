@@ -122,7 +122,6 @@ Other clients and a text for your `CLAUDE.md`: [Coding Agents](wiki/Coding-Agent
 - **Smell density** is a static count, not the logit-based Propensity Smelly Score.
 - **Network.** Package checks need the public registries, or offline filters younger than 7 days.
   Without either, the gate is INCOMPLETE.
-- **Licence.** None has been chosen yet, so no rights to use or redistribute are granted.
 - A gate is not a review. A PASS means no rule fired, not that the change is correct.
 
 ## Documentation
@@ -136,3 +135,7 @@ to the GitHub wiki with `uv run python build_tools/publish_wiki.py --push`.
 | Understand it | [How It Works](wiki/How-It-Works.md), [Accuracy](wiki/Accuracy.md), [Releases](wiki/Releases.md) |
 | Look things up | [Metrics](wiki/Metrics-Reference.md), [Operations](wiki/Operations-Reference.md), [Versioning](wiki/Versioning-Standard.md), [Design](wiki/Design-Decisions.md), [report schema changes](docs/SCHEMA_CHANGELOG.md) |
 | Work on it | [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md) |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

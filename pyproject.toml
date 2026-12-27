@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,8 @@ name = "caliper-quality"
 dynamic = ["version"]
 description = "Evidence-first code-quality, architecture and integrity gate for AI-agent pull requests"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 # CI runs the test suite with exactly these minimums (job lowest-dependencies).
 dependencies = [
@@ -61,6 +63,7 @@ include = [
     "wiki",
     "README.md",
     "CHANGELOG.md",
+    "LICENSE",
     "pyproject.toml",
 ]
 

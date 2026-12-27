@@ -46,6 +46,7 @@ shadow mode.
 - A release versioning standard (`wiki/Versioning-Standard.md`) and `build_tools/release.py`, which compares
   every default and public interface with the last release and refuses a number that is too small.
 - `build_tools/refresh_registry_data.py`, which regenerates the lists of popular packages.
+- Licensed under the Apache License, Version 2.0 (`LICENSE`).
 
 ### Known limitations
 
@@ -53,6 +54,6 @@ shadow mode.
 - The optional CodeQL adapter is not exercised with a real CodeQL installation.
 - Semantic clone detection is limited to an optional structural stage.
 - API symbols are checked for Python only.
-- Not published to PyPI, and no licence has been chosen.
+- Not published to PyPI.
 
 [Unreleased]: https://github.com/AmanThuL/CALIPER/commits/main
