@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 356 96" width="356" height="96" role="img" aria-label="Caliper logo">
+  <!-- Precision caliper emblem -->
+  <g fill="#f8fafc">
+    <!-- Graduated scale ticks along top beam -->
+    <g fill="#94a3b8">
+      <rect x="28" y="13" width="2" height="5" rx="0.5"/>
+      <rect x="35" y="14.5" width="1.5" height="3.5" rx="0.5"/>
+      <rect x="42" y="13" width="2" height="5" rx="0.5"/>
+      <rect x="49" y="14.5" width="1.5" height="3.5" rx="0.5"/>
+      <rect x="56" y="13" width="2" height="5" rx="0.5"/>
+    </g>
+    <!-- Horizontal scale beam -->
+    <rect x="10" y="18" width="80" height="9" rx="2"/>
+    <!-- Left fixed jaw (outer tapered, flat inner measuring face at x=26) -->
+    <path d="M10 25 H26 V83 L23 83 L10 66 Z"/>
+    <!-- Upper left fixed nib -->
+    <path d="M10 10 L17 10 L21 18 L10 18 Z"/>
+    <!-- Right sliding vernier carriage and jaw (flat inner measuring face at x=70) -->
+    <rect x="64" y="14" width="22" height="17" rx="2.5"/>
+    <rect x="72" y="9" width="6" height="5" rx="1.5" fill="#94a3b8"/>
+    <path d="M70 30 H86 V66 L73 83 L70 83 Z"/>
+    <!-- Three verdict / evidence bars inside caliper gap -->
+    <rect x="33" y="41" width="30" height="7" rx="3.5" fill="#22c55e"/>
+    <rect x="33" y="53" width="21" height="7" rx="3.5" fill="#f59e0b"/>
+    <rect x="33" y="65" width="12" height="7" rx="3.5" fill="#ef4444"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="110" y="62" fill="#f8fafc" font-family="system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="8">CALIPER</text>
+</svg>
