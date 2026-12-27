@@ -1,0 +1,4 @@
+# Protect Caliper's gate policy, architecture contract, and workflows.
+/.github/ @AmanThuL
+/caliper.policy.yaml @AmanThuL
+/caliper.arch.yaml @AmanThuL
