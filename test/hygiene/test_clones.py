@@ -283,3 +283,39 @@ def test_a_copy_is_always_found_and_renaming_changes_nothing(tmp_path_factory, b
     assert exact.duplicated["a.py"] == lines
     assert renamed.duplicated.get("b.py", set()) <= lines
     assert renamed == run({"b.py": build(body, "_x"), "a.py": original})
+
+
+def test_prefilter_matches_unfiltered_on_large_repo(monkeypatch, make_repo) -> None:
+    import caliper.engines.clones as clones_mod
+    from caliper.ingest.context import build_pr_context
+
+    base_files = {
+        f"mod_{i}.py": f"def unique_{i}(v):\n    return v + {i * 3} * 7\n" for i in range(120)
+    }
+    base_files["target_exact.py"] = function("alpha")
+    base_files["target_type2.py"] = function("beta", "item", "acc", "uid")
+    base_files["target_fstr.py"] = (
+        function("gamma", "rec", "out", "cid") + 'def note(x):\n    return f"id={x}"\n'
+    )
+    repo = make_repo(base_files)
+    repo.commit(
+        {
+            "changed_exact.py": function("alpha"),
+            "changed_type2.py": function("delta", "entry", "sum_v", "eid")
+            .replace("0", "5")
+            .replace("2", "4"),
+            "changed_fstr.py": function("epsilon", "row", "total", "id")
+            + 'def tag(v):\n    return f"id={v}"\n',
+        }
+    )
+    ctx_filtered = build_pr_context(repo.path, "HEAD~1", "HEAD")
+    filtered = detect(ctx_filtered)
+
+    monkeypatch.setattr(clones_mod, "_PREFILTER_MIN_OTHERS", 10_000)
+    ctx_full = build_pr_context(repo.path, "HEAD~1", "HEAD")
+    unfiltered = detect(ctx_full)
+
+    assert filtered.pairs == unfiltered.pairs
+    assert filtered.duplicated == unfiltered.duplicated
+    assert filtered.new == unfiltered.new
+    assert filtered.compared_files < unfiltered.compared_files

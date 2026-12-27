@@ -24,7 +24,7 @@ from .conftest import Change, run
 
 def test_unchanged_files_are_parsed_once(change: Change, monkeypatch: pytest.MonkeyPatch) -> None:
     parsed: Counter[str] = Counter()
-    real = caliper.graph.parse_module
+    real = caliper.graph.parse_imports
 
     def counting(path: str, source: bytes, lang):
         parsed[path] += 1
@@ -32,7 +32,7 @@ def test_unchanged_files_are_parsed_once(change: Change, monkeypatch: pytest.Mon
 
     base = {"a.py": "import b\n", "b.py": "x = 1\n", "c.py": "y = 1\n", "d.py": "z = 1\nw = 2\n"}
     ctx = change(base, {"a.py": "import c\n", "d.py": None, "e.py": "z = 1\nw = 2\n"})
-    monkeypatch.setattr(caliper.graph, "parse_module", counting)
+    monkeypatch.setattr(caliper.graph, "parse_imports", counting)
     result = ImportGraphEngine().run(ctx)
     assert result.status is EngineStatus.OK
     assert parsed == {"a.py": 2, "b.py": 1, "c.py": 1, "e.py": 1}
@@ -141,7 +141,7 @@ def test_same_inputs_same_result(change: Change) -> None:
 def test_findings_survive_a_parser_crash_elsewhere(
     change: Change, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = caliper.graph.parse_module
+    real = caliper.graph.parse_imports
 
     def fragile(path: str, source: bytes, lang):
         if path == "broken.py":
@@ -155,7 +155,7 @@ def test_findings_survive_a_parser_crash_elsewhere(
         "broken.py": "x = 1\n",
     }
     ctx = change(base, {"domain/a.py": "import os\n"})
-    monkeypatch.setattr(caliper.graph, "parse_module", fragile)
+    monkeypatch.setattr(caliper.graph, "parse_imports", fragile)
     result = run(ctx, "AEI")
     assert result.status is MetricStatus.INCOMPLETE
     assert [f.rule_id for f in result.findings] == ["ARCH-001"]

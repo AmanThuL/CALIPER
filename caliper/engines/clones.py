@@ -95,6 +95,50 @@ _NAME_TEXT = re.compile(
 )
 _BLANKS = re.compile(rb"[ \t\r]+")
 
+# Lossless PR_DIFF candidate pre-filter (gate profile on large repos).
+_PREFILTER_MIN_OTHERS = 100
+_ANCHOR_LEN = 12
+_UNSAFE_BYTES = (b'f"', b"f'", b'F"', b"F'", b"${", b"\\u")
+_WORD_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
+_PY_KEYWORDS = frozenset(
+    {
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    }
+)  # fmt: skip
+_ECMA_KEYWORDS = frozenset(
+    {
+        "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+        "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false",
+        "finally", "for", "from", "function", "if", "implements", "import", "in", "instanceof",
+        "interface", "let", "new", "null", "of", "package", "private", "protected", "public",
+        "return", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof",
+        "undefined", "var", "void", "while", "with", "yield",
+    }
+)  # fmt: skip
+_PY_LEX = re.compile(
+    rb"#[^\n]*"
+    rb'|[rRbBuU]{0,2}(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')'
+    rb"|\b\d[\w.]*"
+    rb"|[A-Za-z_]\w*"
+    rb"|\*\*=|//=|<<=|>>=|\*\*|//|<<|>>|==|!=|<=|>=|->|:=|[+\-*/%&|^@]="
+    rb"|[^\s]"
+)
+_ECMA_LEX = re.compile(
+    rb"//[^\n]*|/\*[\s\S]*?\*/"
+    rb'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|`(?:[^`\\]|\\.)*`'
+    rb"|\b\d[\w.]*"
+    rb"|[A-Za-z_$][\w$]*"
+    rb"|===|!==|>>>=|>>>|<<=|>>=|&&=|\|\|=|\?\?=|=>|\.\.\.|==|!=|<=|>=|<<|>>|&&|\|\||\?\?|\?\.|\+\+|--|[+\-*/%&|^]="
+    rb"|[^\s]"
+)
+_IDENT_MARKER = b"\x01"
+_STR_MARKER = b"\x02"
+_NUM_MARKER = b"\x03"
+_ANCHOR_SEP = b"\x00"
+
 
 @dataclass(frozen=True, order=True)
 class Region:
@@ -238,18 +282,18 @@ class _Corpus:
         raw: list[str] = []
         norm: list[str] = []
         lines: list[int] = []
-        for token in module.tokens():
-            if token.line in skipped:
+        for kind, text, line in module.raw_tokens():
+            if line in skipped:
                 continue
-            identity = ids.get(token.text)
+            identity = ids.get(text)
             if identity is None:
-                identity = ids[token.text] = chr(len(ids) + 1)
-            shape = shapes.get(token.kind)
+                identity = ids[text] = chr(len(ids) + 1)
+            shape = shapes.get(kind)
             if shape is None:
-                shape = shapes[token.kind] = self._shape(token.kind)
+                shape = shapes[kind] = self._shape(kind)
             raw.append(identity)
             norm.append(shape or identity)
-            lines.append(token.line)
+            lines.append(line)
         exact, renamed = "".join(raw), "".join(norm)
         exact_at, renamed_at = _compress(exact), _compress(renamed)
         return _Stream(
@@ -641,6 +685,90 @@ def _candidates(ctx: AnalysisContext, scope: Sequence[str], others: Sequence[str
     return sorted(sorted(rank, key=lambda p: (-rank[p], p))[:_MCP_CANDIDATES])
 
 
+def _lex_normalized(data: bytes, *, python: bool) -> list[bytes]:
+    """Fast C-regex byte tokenizer aligned with ``_norm_from_module``."""
+    pattern = _PY_LEX if python else _ECMA_LEX
+    keywords = _PY_KEYWORDS if python else _ECMA_KEYWORDS
+    comment_prefix = b"#" if python else b"/"
+    out: list[bytes] = []
+    append = out.append
+    for raw in pattern.findall(data):
+        first = raw[0]
+        if first == comment_prefix[0] and (python or raw[:2] in (b"//", b"/*")):
+            continue
+        if (first in (34, 39, 96)) or (
+            python and first in (114, 82, 98, 66, 117, 85) and raw[-1] in (34, 39)
+        ):
+            append(_STR_MARKER)
+        elif 48 <= first <= 57:
+            append(_NUM_MARKER)
+        elif (65 <= first <= 90) or (97 <= first <= 122) or first in (95, 36):
+            append(raw if raw.decode("ascii", "replace") in keywords else _IDENT_MARKER)
+        else:
+            append(raw)
+    return out
+
+
+def _scope_anchors(ctx: AnalysisContext, scope: Sequence[str]) -> tuple[set[bytes], set[bytes]]:
+    """Anchor n-grams from ``scope`` modules, split into (python, ecma)."""
+    py_anchors: set[bytes] = set()
+    ecma_anchors: set[bytes] = set()
+    span = _ANCHOR_LEN
+    sep = _ANCHOR_SEP
+    for path in scope:
+        module = ctx.head_module(path)
+        if module is None:
+            continue
+        is_py = module.lang == "python"
+        keywords = _PY_KEYWORDS if is_py else _ECMA_KEYWORDS
+        skipped = _import_lines(module)
+        tokens: list[bytes] = []
+        for kind, text, line in module.raw_tokens():
+            if line in skipped:
+                continue
+            if kind in _STRINGS:
+                tokens.append(_STR_MARKER)
+            elif kind in _NUMBERS:
+                tokens.append(_NUM_MARKER)
+            elif _WORD_RE.match(text):
+                tokens.append(text.encode("utf-8") if text in keywords else _IDENT_MARKER)
+            else:
+                tokens.append(text.encode("utf-8"))
+        target = py_anchors if is_py else ecma_anchors
+        for i in range(len(tokens) - span + 1):
+            target.add(sep.join(tokens[i : i + span]))
+    return py_anchors, ecma_anchors
+
+
+def _prefilter_candidates(
+    ctx: AnalysisContext, scope: Sequence[str], others: Sequence[str], min_tokens: int
+) -> list[str]:
+    """Drop unchanged files that cannot share a ``min_tokens`` clone with ``scope``."""
+    py_anchors, ecma_anchors = _scope_anchors(ctx, scope)
+    if not py_anchors and not ecma_anchors:
+        return []
+    kept: list[str] = []
+    span = _ANCHOR_LEN
+    sep = _ANCHOR_SEP
+    for path in others:
+        is_py = ctx.language(path) == "python"
+        anchors = py_anchors if is_py else ecma_anchors
+        if not anchors:
+            continue
+        data = ctx.head.read(path) or b""
+        if len(data) < min_tokens:
+            continue
+        if not data.isascii() or any(marker in data for marker in _UNSAFE_BYTES):
+            kept.append(path)
+            continue
+        tokens = _lex_normalized(data, python=is_py)
+        if len(tokens) < min_tokens:
+            continue
+        if any(sep.join(tokens[i : i + span]) in anchors for i in range(len(tokens) - span + 1)):
+            kept.append(path)
+    return kept
+
+
 class CloneEngine:
     name = "clones"
 
@@ -654,13 +782,20 @@ class CloneEngine:
             for p in ctx.all_source_files(tests=ctx.policy.includes_tests("SC"))
             if ctx.language(p) in _LANGUAGES and p not in ctx.changes
         ]
+        changed = [p for p in ctx.changes if ctx.is_supported(p)]
         if ctx.mode is not Scope.PR_DIFF:
             measured = set(scope)
             others = [p for p in others if p not in measured]
         elif ctx.profile == "mcp":
             others = _candidates(ctx, scope, others)
+        elif (
+            not settings.semantic_enabled
+            and len(others) > _PREFILTER_MIN_OTHERS
+            and settings.min_tokens >= 16
+        ):
+            others = _prefilter_candidates(ctx, scope, others, settings.min_tokens)
         corpus = _Corpus(ctx, settings.min_tokens)
-        corpus.build([*scope, *others], [p for p in ctx.changes if ctx.is_supported(p)])
+        corpus.build([*scope, *others], changed)
         found = _Found()
         corpus.token_matches(found, scope, renamed=False)
         corpus.token_matches(found, scope, renamed=True)

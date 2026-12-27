@@ -56,6 +56,37 @@ def grammar_for(path: str, lang: Lang) -> str:
     return lang
 
 
+def parse_imports(path: str, source: bytes, lang: Lang) -> ModuleIR:
+    """Parse a module extracting only imports and the syntax tree (for ``import_graph``)."""
+    grammar = grammar_for(path, lang)
+    tree = syntax.parse_tree(grammar, source)
+    syntax.check_budget(tree.root_node)
+    has_syntax_error = tree.root_node.has_error
+    if syntax.is_wreck(tree.root_node):
+        tree = syntax.parse_tree(grammar, b"\n" * source.count(b"\n"))
+    source, tree, aliases = resolve_names(grammar, source, tree)
+    if lang == "python":
+        imports = python_frontend.analyze_imports(tree, source)
+    else:
+        imports = ts_frontend.analyze_imports(tree, source, grammar)
+    loc = source.count(b"\n") + bool(source and not source.endswith(b"\n"))
+    return ModuleIR(
+        path=path,
+        lang=lang,
+        source=source,
+        loc=loc,
+        sloc=0,
+        functions=[],
+        classes=[],
+        imports=imports,
+        public_symbols=[],
+        code_lines=frozenset(),
+        has_syntax_error=has_syntax_error,
+        tree=tree,
+        aliases=aliases,
+    )
+
+
 def parse_module(path: str, source: bytes, lang: Lang) -> ModuleIR:
     grammar = grammar_for(path, lang)
     tree = syntax.parse_tree(grammar, source)

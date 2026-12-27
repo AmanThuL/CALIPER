@@ -89,6 +89,7 @@ class AnalysisContext:
         self._lock = threading.RLock()
         self._abandoned: set[threading.Thread] = set()
         self._modules: dict[tuple[str, str], ModuleIR | None] = {}
+        self._import_modules: dict[tuple[str, str], ModuleIR | None] = {}
         self._head_files: frozenset[str] | None = None
         self._base_files: frozenset[str] | None = None
         self._parse_failures: set[str] = set()
@@ -288,6 +289,54 @@ class AnalysisContext:
             self._parse_failures.add(path)
             self.add_note("PARSE_FAILED", f"{type(exc).__name__}: {exc}", path=path)
             return None
+
+    def _imports_only(self, snapshot: Snapshot, path: str, *, head: bool) -> ModuleIR | None:
+        if threading.current_thread() in self._abandoned:
+            raise TimeoutError("the engine ran out of time")
+        key = ("head" if head else "base", path)
+        with self._lock:
+            if key in self._modules:
+                return self._modules[key]
+            if key not in self._import_modules:
+                self._import_modules[key] = self._parse_imports(snapshot, path, head=head)
+            return self._import_modules[key]
+
+    def _parse_imports(self, snapshot: Snapshot, path: str, *, head: bool) -> ModuleIR | None:
+        language = self.language(path)
+        if language not in ("python", "typescript", "javascript"):
+            return None
+        if not self.languages.is_active(language) or path not in self._files(snapshot, head=head):
+            return None
+        data = snapshot.read(path)
+        if data is None:
+            return None
+        if len(data) > self.policy.limits.max_file_bytes:
+            if head:
+                self._too_large.add(path)
+            self.add_note("FILE_TOO_LARGE", "source file exceeds limits.max_file_bytes", path=path)
+            return None
+        from caliper.graph import parse_imports
+
+        try:
+            return self.cache.get(
+                ("imports", path, language, data),
+                len(data) * _MODULE_BYTES,
+                lambda: parse_imports(path, data, language),
+            )
+        except Exception as exc:
+            self._parse_failures.add(path)
+            self.add_note("PARSE_FAILED", f"{type(exc).__name__}: {exc}", path=path)
+            return None
+
+    def head_imports(self, path: str) -> ModuleIR | None:
+        """Lightweight head parse containing imports and syntax tree only."""
+        return self._imports_only(self.head, path, head=True)
+
+    def base_imports(self, path: str) -> ModuleIR | None:
+        """Lightweight base parse containing imports and syntax tree only."""
+        if self.base is None:
+            return None
+        return self._imports_only(self.base, path, head=False)
 
     def head_module(self, path: str) -> ModuleIR | None:
         """Parsed head file, memoised. None if absent, unsupported, too large or failed."""

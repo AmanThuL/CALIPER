@@ -94,13 +94,11 @@ class ModuleIR:
             self._facts[name] = make(self)
         return self._facts[name]
 
-    def tokens(self) -> list[Token]:
-        """Leaf tokens in document order, without comments, docstrings or whitespace."""
-        return list(self._iter_tokens())
-
-    def _iter_tokens(self) -> Iterator[Token]:
+    def raw_tokens(self) -> Iterator[tuple[str, str, int]]:
+        """Leaf ``(kind, text, line)`` tuples without allocating ``Token`` objects."""
         tree: Any = self.tree
         cursor = tree.walk()
+        code_lines = self.code_lines
         while True:
             node = cursor.node
             kind = node.type
@@ -111,12 +109,10 @@ class ModuleIR:
             elif atomic or node.child_count == 0:
                 line = node.start_point[0] + 1
                 # A string on a line that holds no code is a docstring.
-                if node.end_byte > node.start_byte and (
-                    kind != "string" or line in self.code_lines
-                ):
+                if node.end_byte > node.start_byte and (kind != "string" or line in code_lines):
                     text = node.text.decode("utf-8", "replace")
                     if not text.isspace():
-                        yield Token(kind, text, line)
+                        yield (kind, text, line)
             else:
                 descend = True
             if descend and cursor.goto_first_child():
@@ -124,6 +120,14 @@ class ModuleIR:
             while not cursor.goto_next_sibling():
                 if not cursor.goto_parent():
                     return
+
+    def tokens(self) -> list[Token]:
+        """Leaf tokens in document order, without comments, docstrings or whitespace."""
+        return [Token(kind, text, line) for kind, text, line in self.raw_tokens()]
+
+    def _iter_tokens(self) -> Iterator[Token]:
+        for kind, text, line in self.raw_tokens():
+            yield Token(kind, text, line)
 
 
 @dataclass(frozen=True)

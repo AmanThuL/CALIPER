@@ -128,8 +128,16 @@ def example_cycle(
     return min(loops, key=lambda loop: (len(loop), loop), default=[])
 
 
-def base_loader(ctx: AnalysisContext, renames: Mapping[str, str]) -> Load:
+def base_loader(
+    ctx: AnalysisContext,
+    renames: Mapping[str, str],
+    *,
+    load_head: Load | None = None,
+    load_base: Load | None = None,
+) -> Load:
     """Base modules by base path, taken from the head parse where the content is equal."""
+    head_fn = load_head or ctx.head_module
+    base_fn = load_base or ctx.base_module
 
     def load(path: str) -> ModuleIR | None:
         now = renames.get(path, path)
@@ -140,8 +148,8 @@ def base_loader(ctx: AnalysisContext, renames: Mapping[str, str]) -> Load:
             and posixpath.splitext(path)[1] == posixpath.splitext(now)[1]
         )
         # None when the head tree has no such file, e.g. it became excluded.
-        head = ctx.head_module(now) if same else None
-        return head if head is not None else ctx.base_module(path)
+        head = head_fn(now) if same else None
+        return head if head is not None else base_fn(path)
 
     return load
 
@@ -282,7 +290,9 @@ class ImportGraphEngine:
             return None
 
         renames = {c.old_path: c.path for c in ctx.changes.values() if c.old_path}
-        load_base = base_loader(ctx, renames)
+        load_base = base_loader(
+            ctx, renames, load_head=ctx.head_imports, load_base=ctx.base_imports
+        )
         limit = ctx.policy.limits.max_file_bytes
 
         def graph(snapshot: Snapshot, files: list[str], load: Load) -> ImportGraph:
@@ -295,7 +305,7 @@ class ImportGraphEngine:
             )
             return _with_builtins(found, load)
 
-        data = ImportGraphData(graph(ctx.head, head_files, ctx.head_module), None, renames)
+        data = ImportGraphData(graph(ctx.head, head_files, ctx.head_imports), None, renames)
         unread = set(data.head.unread_configs)
         if base is not None:
             data.base = graph(base, base_files, load_base)
