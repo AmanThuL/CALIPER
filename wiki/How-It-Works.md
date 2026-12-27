@@ -31,4 +31,4 @@ flowchart TD
 Only the names of newly added packages, sent to PyPI or npm to see if they exist. Names you list as
 private stay local, and `--offline` sends nothing.
 
-More: [Design Decisions](Design-Decisions.md) and the original [Design Document](Design-Document.md).
+More: [Design Decisions](Design-Decisions.md).

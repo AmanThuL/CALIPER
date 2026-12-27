@@ -1,5 +1,4 @@
-> **The original literature matrix (v1.1, December 2026)**, companion to the
-> [design document](Design-Document.md). For a shorter version by metric, see
+> **Literature matrix (v1.1, December 2026).** For a shorter version by metric, see
 > [Research Behind the Metrics](Research-Behind-The-Metrics.md).
 
 **Version:** 1.1 (Revised Post-Design Review)

@@ -36,7 +36,7 @@ shadow mode.
   shadow log.
 - Report schema `1.1`, with `text`, `json`, `markdown`, `sarif`, `html` and `prometheus` output.
 - A wiki, written in `wiki/` and published with `build_tools/publish_wiki.py`: short pages with
-  diagrams, reference pages, the design document and the literature matrix.
+  diagrams, reference pages and the literature matrix.
 - MCP server (`caliper mcp`, `caliper-mcp`) with five tools.
 - `caliper init` (starter policy, contract and shadow-mode GitHub workflow; `--package-spec` writes a
   pinned source of Caliper into it, which pull requests from forks need), `doctor`, `registry

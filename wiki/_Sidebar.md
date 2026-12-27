@@ -19,7 +19,4 @@
 - [Versioning Standard](Versioning-Standard.md)
 - [Design Decisions](Design-Decisions.md)
 - [Research by Metric](Research-Behind-The-Metrics.md)
-
-**Original documents**
-- [Design Document (SDD)](Design-Document.md)
 - [Literature Matrix](Literature-Matrix.md)
